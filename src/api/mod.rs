@@ -14,6 +14,7 @@ pub mod calls;
 pub mod streams;
 pub mod extras;
 pub mod read_states;
+pub mod recurrence;
 pub mod polls;
 pub mod soundboard;
 pub mod stage;

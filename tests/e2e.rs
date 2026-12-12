@@ -3023,3 +3023,119 @@ async fn thread_list_sync() {
     assert_eq!(sync["channel_ids"], json!([sid]), "{sync}");
     assert_eq!(sync["threads"][0]["id"], hidden_t["id"]);
 }
+
+#[tokio::test]
+async fn recurring_scheduled_events() {
+    use chrono::{Datelike, Duration, Timelike};
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("rec_owner").await;
+    let (b, b_id) = s.user("rec_member").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+
+    // A Wednesday at 18:00 UTC, at least two days away.
+    let mut first = (chrono::Utc::now() + Duration::days(2)).with_hour(18).unwrap().with_minute(0).unwrap().with_second(0).unwrap().with_nanosecond(0).unwrap();
+    while first.weekday() != chrono::Weekday::Wed {
+        first += Duration::days(1);
+    }
+    let at = |d: i64, h: u32| (first + Duration::days(d)).with_hour(h).unwrap().to_rfc3339();
+    let base = json!({"name": "Weekly sync", "entity_type": 3, "privacy_level": 2, "entity_metadata": {"location": "Online"},
+        "scheduled_start_time": at(0, 18), "scheduled_end_time": at(0, 19)});
+
+    // Rules outside what clients may set are refused.
+    let mut bad = base.clone();
+    bad["recurrence_rule"] = json!({"start": at(0, 18), "frequency": 2, "interval": 1, "by_weekday": [1, 2]});
+    let (st, err) = s.post(&format!("/guilds/{gid}/scheduled-events"), &a, bad).await;
+    assert_eq!(st, 400, "{err}");
+    assert!(err["errors"]["recurrence_rule"].is_object(), "{err}");
+
+    let mut body = base.clone();
+    body["recurrence_rule"] = json!({"start": at(0, 18), "frequency": 2, "interval": 1, "by_weekday": [2]});
+    let (st, ev) = s.post(&format!("/guilds/{gid}/scheduled-events"), &a, body).await;
+    assert_eq!(st, 200, "{ev}");
+    let eid = ev["id"].as_str().unwrap().to_string();
+    assert_eq!(ev["recurrence_rule"]["frequency"], 2);
+    assert_eq!(ev["recurrence_rule"]["by_weekday"], json!([2]));
+    assert_eq!(ev["guild_scheduled_event_exceptions"], json!([]));
+    gb.wait("GUILD_SCHEDULED_EVENT_CREATE").await;
+    s.req(reqwest::Method::PUT, &format!("/guilds/{gid}/scheduled-events/{eid}/users/@me"), Some(&b), None).await;
+    gb.wait("GUILD_SCHEDULED_EVENT_USER_ADD").await;
+
+    // Exceptions: only real occurrences, and only by those who manage the event.
+    let exc = format!("/guilds/{gid}/scheduled-events/{eid}/exceptions");
+    let (st, _) = s.post(&exc, &a, json!({"original_scheduled_start_time": at(1, 18), "is_canceled": true})).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.post(&exc, &b, json!({"original_scheduled_start_time": at(7, 18), "is_canceled": true})).await;
+    assert_eq!(st, 403);
+    let (st, skip) = s.post(&exc, &a, json!({"original_scheduled_start_time": at(7, 18), "is_canceled": true})).await;
+    assert_eq!(st, 200, "{skip}");
+    assert_eq!(skip["is_canceled"], true);
+    let skip_id = skip["event_exception_id"].as_str().unwrap().to_string();
+    let created = gb.wait("GUILD_SCHEDULED_EVENT_EXCEPTION_CREATE").await;
+    assert_eq!((created["event_exception_id"].clone(), created["guild_id"].clone()), (json!(skip_id), json!(gid)));
+    let (_, moved) = s.post(&exc, &a, json!({"original_scheduled_start_time": at(14, 18), "scheduled_start_time": at(14, 20)})).await;
+    let moved_id = moved["event_exception_id"].as_str().unwrap().to_string();
+    gb.wait("GUILD_SCHEDULED_EVENT_EXCEPTION_CREATE").await;
+    let (st, moved) = s.req(reqwest::Method::PATCH, &format!("{exc}/{moved_id}"), Some(&a), Some(json!({"scheduled_end_time": at(14, 21)}))).await;
+    assert_eq!(st, 200, "{moved}");
+    assert!(moved["scheduled_end_time"].as_str().unwrap().starts_with(&(first + Duration::days(14)).format("%Y-%m-%dT21:00:00").to_string()), "{moved}");
+    gb.wait("GUILD_SCHEDULED_EVENT_EXCEPTION_CREATE").await;
+    let (_, got) = s.get(&format!("/guilds/{gid}/scheduled-events/{eid}"), &b).await;
+    assert_eq!(got["guild_scheduled_event_exceptions"].as_array().unwrap().len(), 2, "{got}");
+
+    // Bob skips the moved occurrence; the counts and lists follow.
+    let occ = format!("/guilds/{gid}/scheduled-events/{eid}/{moved_id}/users");
+    let (st, r) = s.req(reqwest::Method::PUT, &format!("{occ}/@me"), Some(&b), Some(json!({"response": 0}))).await;
+    assert_eq!(st, 200, "{r}");
+    let add = gb.wait("GUILD_SCHEDULED_EVENT_USER_ADD").await;
+    assert_eq!((add["guild_scheduled_event_exception_id"].clone(), add["response"].clone()), (json!(moved_id), json!(0)));
+    let (_, counts) = s.get(&format!("/guilds/{gid}/scheduled-events/{eid}/users/counts?guild_scheduled_event_exception_ids={moved_id}&guild_scheduled_event_exception_ids={skip_id}"), &b).await;
+    assert_eq!(counts["guild_scheduled_event_count"], 2, "{counts}");
+    assert_eq!(counts["guild_scheduled_event_exception_counts"][&moved_id], 1, "{counts}");
+    assert_eq!(counts["guild_scheduled_event_exception_counts"][&skip_id], 2, "{counts}");
+    let (_, users) = s.get(&occ, &b).await;
+    let ids: Vec<&str> = users.as_array().unwrap().iter().map(|u| u["user_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![a_id.as_str()], "{users}");
+    let (_, mine) = s.get(&format!("/users/@me/scheduled-events?guild_ids={gid}"), &b).await;
+    assert!(mine.as_array().unwrap().iter().any(|m| m["guild_scheduled_event_exception_id"] == moved_id && m["response"] == 0), "{mine}");
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("{occ}/@me"), Some(&b), None).await;
+    assert_eq!(st, 204);
+    let rm = gb.wait("GUILD_SCHEDULED_EVENT_USER_REMOVE").await;
+    assert_eq!(rm["user_id"], b_id);
+    let (_, counts) = s.get(&format!("/guilds/{gid}/scheduled-events/{eid}/users/counts?guild_scheduled_event_exception_ids={moved_id}"), &b).await;
+    assert_eq!(counts["guild_scheduled_event_exception_counts"][&moved_id], 2, "{counts}");
+
+    // Finishing an occurrence moves the series on: next week is canceled, so
+    // the one after, at its moved time.
+    let ev_path = format!("/guilds/{gid}/scheduled-events/{eid}");
+    s.req(reqwest::Method::PATCH, &ev_path, Some(&a), Some(json!({"status": 2}))).await;
+    gb.wait("GUILD_SCHEDULED_EVENT_UPDATE").await;
+    let (st, next) = s.req(reqwest::Method::PATCH, &ev_path, Some(&a), Some(json!({"status": 3}))).await;
+    assert_eq!(st, 200, "{next}");
+    assert_eq!(next["status"], 1, "{next}");
+    let want = (first + Duration::days(14)).format("%Y-%m-%dT20:00:00").to_string();
+    assert!(next["scheduled_start_time"].as_str().unwrap().starts_with(&want), "{next}");
+    assert!(next["scheduled_end_time"].as_str().unwrap().starts_with(&(first + Duration::days(14)).format("%Y-%m-%dT21:00:00").to_string()), "{next}");
+    assert_eq!(gb.wait("GUILD_SCHEDULED_EVENT_UPDATE").await["status"], 1);
+
+    // Deleting one exception, then changing the rule, clears them.
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("{exc}/{skip_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    assert_eq!(gb.wait("GUILD_SCHEDULED_EVENT_EXCEPTION_DELETE").await["event_exception_id"], skip_id);
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("{exc}/{skip_id}"), Some(&a), None).await;
+    assert_eq!(st, 404);
+    let (st, up) = s
+        .req(reqwest::Method::PATCH, &ev_path, Some(&a), Some(json!({"recurrence_rule": {"start": at(0, 18), "frequency": 3, "interval": 1, "by_weekday": [0, 1, 2, 3, 4]}})))
+        .await;
+    assert_eq!(st, 200, "{up}");
+    assert_eq!(up["guild_scheduled_event_exceptions"], json!([]), "{up}");
+    let cleared = gb.wait("GUILD_SCHEDULED_EVENT_EXCEPTIONS_DELETE").await;
+    assert_eq!((cleared["event_id"].clone(), cleared["guild_id"].clone()), (json!(eid), json!(gid)));
+
+    // Without a rule, exceptions don't apply.
+    s.req(reqwest::Method::PATCH, &ev_path, Some(&a), Some(json!({"recurrence_rule": null}))).await;
+    let (st, _) = s.post(&exc, &a, json!({"original_scheduled_start_time": at(7, 18), "is_canceled": true})).await;
+    assert_eq!(st, 400);
+}
