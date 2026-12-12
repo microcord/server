@@ -4,18 +4,28 @@ A self-hosted backend that speaks Discord's client API: REST under `/api/v6`–`
 the WebSocket gateway, and a small CDN. Written in Rust (axum, tokio, sqlx) on Postgres.
 The API reference used throughout is Discord Userdoccers.
 
-**Status: stages 1 to 5 built; video and screen share are signalled and relayed but untested.** Accounts, guilds, channels, roles and
-permissions, members, bans, invites, messages, replies, mentions, pins, typing, read
-states, DMs and group DMs, friends and blocks, presence, the lazy member list, RESUME, and
-JSON/ETF with zlib-stream or zstd-stream compression. From stage 2: avatars, banners,
-guild and group DM icons, attachments (both the upload-slot flow and multipart), custom
-emojis, stickers, reactions, per-guild member avatars and link previews (with a guard
-against fetching private addresses). From stage 3: incoming webhooks (create, execute by
-token with files, edit and delete their messages), the audit log with reasons, threads
-(public, private and announcement, with members, archiving, locking and auto-archive) and
-forum channels (posts with tags, the post search the client's forum view uses), message search with Discord's filters, and scheduled events with "interested" users.
-From stage 4: several processes can share one database (see below). From stage 5: voice
-channels and stages (see Voice below).
+**Status: stages 1 to 5 built, plus a compatibility pass. Not yet tried with the official
+Discord app, and voice has no end-to-end encryption (DAVE).**
+
+What works, roughly in the order it was built:
+
+- **Text:** accounts, guilds, channels, roles and permissions, members, bans, invites,
+  messages, replies, mentions, pins, typing, read states, DMs and group DMs, friends and
+  blocks, notes on users, presence, the lazy member list, RESUME, JSON/ETF with
+  zlib-stream or zstd-stream compression.
+- **Files:** avatars, banners, guild and group DM icons, attachments (upload slots and
+  multipart), custom emojis, stickers, reactions (normal and burst), member avatars, link
+  previews (with a guard against fetching private addresses).
+- **Community:** webhooks (including ones that start forum posts with `thread_name` and
+  `applied_tags`), announcement channels that other servers follow and publish into,
+  threads and forums, the audit log, message search (the old query form and the newer
+  tabbed form), member search for moderators, scheduled events, polls, AutoMod (keyword,
+  regex and mention rules that block, alert or time out), server templates, welcome screen,
+  onboarding, widget, saved messages, notification settings.
+- **Voice:** voice channels, stages and stage instances, the soundboard, calls in DMs and
+  group DMs (ringing, `CALL_CREATE`/`CALL_UPDATE`), and Go Live streams.
+
+[`COVERAGE.md`](COVERAGE.md) lists which documented routes answer and which don't.
 
 ## Run it
 
@@ -45,16 +55,25 @@ Every setting is in [`config.example.toml`](config.example.toml), with comments.
 be overridden by an environment variable: `DCB__SECTION__KEY`, for example
 `DCB__REGISTRATION__MODE=invite`.
 
-When you run more than one process, give each a unique `snowflake.worker_id` /
-`snowflake.process_id` pair. Spreading the gateway over several nodes also needs a shared
-event bus, which is planned but not built; today `bus.kind = "memory"` means one process.
+The default `bus.kind = "memory"` is for one process. For several, see "Run several
+processes" below.
+
+`api.stub_unknown_routes = true` answers routes dcb doesn't know with `200 {}` instead of
+a 404. The official app calls many store, analytics and experiment routes on start; with
+this on, it doesn't stop at one of those.
 
 ## Point a client at it
 
 A client finds its servers through four values in its environment: `API_ENDPOINT`
-(`//your-host:8080/api`), `GATEWAY_ENDPOINT` (`ws://your-host:8081`), `CDN_HOST` and
-`MEDIA_PROXY_ENDPOINT` (`your-host:8082`). How you change them depends on the client you
+(`//your-host/api`), `GATEWAY_ENDPOINT` (`wss://your-host-gateway`), `CDN_HOST` and
+`MEDIA_PROXY_ENDPOINT` (`your-host-cdn`). How you change them depends on the client you
 use; dcb does not ship or patch any client.
+
+The official app expects HTTPS and WSS everywhere, so put a reverse proxy with TLS in front
+of the API (:8080), the gateway (:8081), the CDN (:8082) and the voice WebSocket (:8083).
+Then set `api.public_url`, `gateway.public_url`, `cdn.public_url` and `voice.endpoints` to
+the addresses clients see, and `voice.udp_public_ip` to the address that reaches UDP port
+`voice.udp_bind`.
 
 Bot libraries work by changing their base URLs. `scripts/discordpy_probe.py` does this for
 discord.py: it logs in, receives the guild, sends a message and a file, reacts, gets a
@@ -90,8 +109,14 @@ own `voice.this_endpoint`; a channel always lands on the same one. Set
 `voice.udp_public_ip` to the address clients can reach. Clients connect with
 `wss://<endpoint>`, so put TLS in front of the voice WebSocket (any reverse proxy).
 
-Not yet: end-to-end encryption (DAVE is not offered; discord.py accepts that, the official
-client is untested), voice in DMs and group DMs, Go Live streams, and RTCP passthrough. `scripts/compat/dpy_voice.py`
+Calls in DMs and group DMs use the same server: joining the DM's voice starts the call
+and rings the others. Go Live streams (gateway opcodes 18 to 22) get their own voice
+session on the same endpoint; `voice.max_stream_viewers` caps the audience.
+
+Not yet: end-to-end encryption and RTCP passthrough. dcb offers DAVE protocol version 0,
+which bots and discord.py accept. Discord's own app requires DAVE on Discord's servers;
+whether it still joins a server that offers version 0 is untested. Adding DAVE means an
+MLS implementation (for example openmls) and the DAVE frame format. `scripts/compat/dpy_voice.py`
 checks that two discord.py clients can join a channel and hear each other.
 
 ## Tests
@@ -107,14 +132,17 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 
 ## Layout
 
-- `src/api/`: REST routes (`auth`, `users`, `guilds`, `channels`, `invites`, `misc`)
+- `src/api/`: REST routes, one file per area (`auth`, `users`, `guilds`, `channels`,
+  `threads`, `webhooks`, `announce`, `search`, `lookups`, `templates`, `automod`, `polls`,
+  `calls`, `streams`, `stage`, `soundboard`, ...)
 - `src/gateway/`: sessions, READY, ETF, compression, presence, member list
 - `src/permissions.rs`: Discord's permission math, with overwrites and timeouts
 - `src/bus.rs`: event fan-out between the REST side and gateway sessions
 - `src/cdn.rs`: serves stored files at Discord CDN paths, takes direct uploads
 - `src/voice/`: voice WebSocket, transport encryption, UDP relay; `src/api/voice.rs`: voice states
 - `src/storage.rs`: where files live (local disk), image checks; `src/s3.rs`: S3-compatible storage
-- `migrations/`: the Postgres schema
+- `migrations/`: the Postgres schema (never edit an applied migration; add a new file)
+- `scripts/compat/route_coverage.py`: rebuilds `COVERAGE.md` from a Userdoccers checkout
 
 ## Roadmap
 
@@ -122,4 +150,7 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 2. Avatars, icons, attachments, reactions, custom emojis, stickers, member avatars, link previews (done)
 3. Threads, forums, webhooks, audit log, search, scheduled events (done)
 4. Shared event bus and horizontal scaling: Postgres bus, shared rate limits and cross-node RESUME done
-5. Voice and stages (done); video, Go Live, DAVE and DM calls next
+5. Voice and stages, DM calls, Go Live, soundboard (done)
+6. Compatibility pass (in progress): templates, announcements, search tabs, notes, AutoMod
+   events done. Next: DAVE, MFA (TOTP and security keys), account disable and delete,
+   join requests, application commands and interactions, then trying the official app
