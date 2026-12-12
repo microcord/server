@@ -5652,3 +5652,39 @@ async fn lobbies_in_ready() {
     assert!(ready.get("lobbies").is_none());
     assert_eq!(g2.wait("LOBBY_CREATE").await["id"], json!(lid));
 }
+
+#[tokio::test]
+async fn guild_integration_routes() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("int_owner").await;
+    let (b, _) = s.user("int_member").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let (_, app) = s.post("/applications", &a, json!({"name": "Int App"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let (st, r) = s.post(&format!("/oauth2/authorize?client_id={app_id}&scope=bot"), &a, json!({"authorize": true, "guild_id": gid, "permissions": "0"})).await;
+    assert_eq!(st, 200, "{r}");
+    let (st, v) = s.get("/users/@me/guilds/integration-application-ids", &b).await;
+    assert_eq!(st, 200);
+    assert_eq!(v[&gid], json!([app_id.clone()]));
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/integrations/{app_id}"), Some(&a), Some(json!({"expire_grace_period": 7}))).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/integrations/{app_id}"), Some(&a), Some(json!({"expire_grace_period": 5}))).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.post(&format!("/guilds/{gid}/integrations/{app_id}/sync"), &b, json!({})).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.post(&format!("/guilds/{gid}/integrations/{app_id}/sync"), &a, json!({})).await;
+    assert_eq!(st, 204);
+    let (st, v) = s.post(&format!("/guilds/{gid}/integrations/1/sync"), &a, json!({})).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10005)));
+    let (st, v) = s.post(&format!("/guilds/{gid}/migrate-command-scope"), &a, json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["integration_ids_with_app_commands"], json!([]));
+    let (st, _) = s.post(&format!("/guilds/{gid}/integrations"), &a, json!({"type": "twitch", "id": "1"})).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.get(&format!("/channels/{ch}/integrations"), &a).await;
+    assert_eq!(st, 400);
+    let (st, v) = s.post("/integrations/1/join", &a, json!({})).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10005)));
+}

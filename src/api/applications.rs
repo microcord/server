@@ -680,7 +680,7 @@ async fn guild_integrations(AxState(state): AxState<State>, Auth(me): Auth, Path
 }
 
 /// An installed app as an integration object.
-async fn integration_json(state: &State, a: &AppRow, installer: i64, scopes: &[String]) -> ApiResult<Value> {
+pub(crate) async fn integration_json(state: &State, a: &AppRow, installer: i64, scopes: &[String]) -> ApiResult<Value> {
     let bot = bot_of(state, a).await?;
     let user = crate::db::user(&state.db, installer).await?;
     Ok(json!({

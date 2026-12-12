@@ -35,6 +35,7 @@ pub mod small_routes;
 pub mod commerce;
 pub mod unsupported;
 pub mod forum_extras;
+pub mod integrations;
 pub mod member_guide;
 pub mod service_webhooks;
 pub mod misc;
@@ -198,6 +199,7 @@ fn routes() -> Router<State> {
         .merge(commerce::routes())
         .merge(unsupported::routes())
         .merge(forum_extras::routes())
+        .merge(integrations::routes())
         .merge(member_guide::routes())
         .merge(misc::routes())
         .merge(reactions::routes())
