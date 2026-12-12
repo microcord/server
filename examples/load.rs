@@ -29,6 +29,8 @@ use tokio_tungstenite::tungstenite::Message;
 struct Args {
     #[arg(long, default_value = "http://127.0.0.1:8080")]
     api: String,
+    /// Gateway URL, or several separated by commas (one per process): connection i
+    /// uses the i-th, and a RESUME goes to the next one, to test handover between nodes.
     #[arg(long, default_value = "ws://127.0.0.1:8081")]
     gateway: String,
     /// Gateway connections (one user each).
@@ -322,21 +324,27 @@ impl Decoder {
     }
 }
 
+fn gateway_for(args: &Args, i: usize) -> String {
+    let all: Vec<&str> = args.gateway.split(',').map(str::trim).collect();
+    all[i % all.len()].to_string()
+}
+
 /// Opens one gateway connection. With `resume`, sends RESUME instead of IDENTIFY.
 /// Returns once READY (or RESUMED) arrived; the task returns the session for a later resume.
 async fn connect(
     args: &Args,
+    gateway: &str,
     stats: &Arc<Stats>,
     token: &str,
     resume: Option<(String, u64)>,
     lazy: Option<(String, String)>,
 ) -> anyhow::Result<Client> {
     let url = if args.compress == "none" {
-        format!("{}/?v=9&encoding=json", args.gateway)
+        format!("{gateway}/?v=9&encoding=json")
     } else {
         format!(
             "{}/?v=9&encoding=json&compress={}",
-            args.gateway, args.compress
+            gateway, args.compress
         )
     };
     let t0 = Instant::now();
@@ -527,7 +535,7 @@ async fn main() -> anyhow::Result<()> {
         futures::stream::iter(cache.tokens.iter().cloned().enumerate())
             .map(|(i, tok)| {
                 let (args, stats, lazy) = (args.clone(), stats.clone(), lazy.clone());
-                async move { (i, connect(&args, &stats, &tok, None, lazy).await) }
+                async move { (i, connect(&args, &gateway_for(&args, i), &stats, &tok, None, lazy).await) }
             })
             .buffer_unordered(args.connect_concurrency)
             .collect()
@@ -748,7 +756,8 @@ async fn main() -> anyhow::Result<()> {
                 let _ = c.tx.send(Cmd::Drop);
                 let session = c.task.await.ok().flatten();
                 let resume = if i % 2 == 0 { session } else { None };
-                match connect(&args, &stats, &cache.tokens[idx], resume, lazy.clone()).await {
+                let gw = gateway_for(&args, if resume.is_some() { idx + 1 } else { idx });
+                match connect(&args, &gw, &stats, &cache.tokens[idx], resume, lazy.clone()).await {
                     Ok(c) => clients[idx] = Some(c),
                     Err(e) => stats.err(format!("reconnect: {e}")),
                 }

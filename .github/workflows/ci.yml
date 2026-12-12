@@ -56,3 +56,24 @@ jobs:
             echo "::error::end-to-end tests were skipped: no test database"
             exit 1
           fi
+      - name: Random-input tests, more rounds
+        run: FUZZ_ITERS=20000 cargo test --locked --lib fuzz_tests
+      - name: Load smoke test and clean shutdown
+        shell: bash
+        run: |
+          set -euo pipefail
+          PGPASSWORD=dcb psql -h 127.0.0.1 -U dcb -d dcb_test -c "CREATE DATABASE dcb_load"
+          target/debug/dcb --config scripts/load/dcb-load.toml > server.log 2>&1 &
+          PID=$!
+          for _ in $(seq 1 150); do curl -fs http://127.0.0.1:18080/readyz >/dev/null && break; sleep 0.2; done
+          curl -fs http://127.0.0.1:18081/healthz
+          curl -fs http://127.0.0.1:18080/metrics | grep '^dcb_gateway'
+          # Exits non-zero on any unexpected close or error; the second round drops and resumes 10% of clients.
+          DCB_PID=$PID target/debug/examples/load --api http://127.0.0.1:18080 --gateway ws://127.0.0.1:18081 \
+            --users 100 --duration 15 --soak 2 --messages-per-sec 5 --presence-per-sec 2 --lazy --rest-burst 100
+          kill -TERM $PID
+          wait $PID
+          grep -q "stopped cleanly" server.log
+      - name: Server log of the load test
+        if: failure()
+        run: tail -n 100 server.log || true

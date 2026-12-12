@@ -284,6 +284,11 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 CI (`.github/workflows/ci.yml`) runs both against a Postgres service on every pull request
 and push to `main`, and fails if the end-to-end tests skip.
 
+`src/fuzz_tests.rs` feeds random and mutated input to every parser that reads client
+or remote bytes (ETF, RTP/RTCP, SRTP, STUN, SDP, DAVE, voice JSON, settings protos,
+uploaded images, link previews): `FUZZ_ITERS=200000 cargo test --release --lib fuzz_tests`
+digs deeper, and a failure prints a `FUZZ_SEED` that replays it.
+
 Load and soak tests drive real clients against a release build:
 
 ```sh
@@ -294,7 +299,8 @@ scripts/load/run.sh --users 500 --soak 10 --duration 60   # 10 rounds; 10% of cl
 
 It prints READY, send, fan-out and reconnect latencies, and the server's memory, open
 files and database connections every 10 seconds; `cargo run --release --example load -- --help`
-lists every option.
+lists every option. `--gateway` takes several URLs separated by commas, one per process:
+clients spread over them and RESUME on the next one, to test handover between nodes.
 
 ## Layout
 
