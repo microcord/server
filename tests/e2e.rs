@@ -917,3 +917,131 @@ async fn webhooks_and_audit_log() {
     let r = s.http.post(&url).json(&json!({"content": "x"})).send().await.unwrap();
     assert_eq!(r.status(), 404);
 }
+
+#[tokio::test]
+async fn threads_and_forums() {
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("thread_owner").await;
+    let (b, b_id) = s.user("thread_member").await;
+    let (c, _) = s.user("thread_bystander").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    s.join(&a, &ch, &c).await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+    let mut gc = Gw::connect(&s, "v=9").await;
+    gc.identify(&c, 0).await;
+
+    // A public thread from a message.
+    let (_, m) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "start here"})).await;
+    let mid = m["id"].as_str().unwrap().to_string();
+    let (st, t) = s.post(&format!("/channels/{ch}/messages/{mid}/threads"), &a, json!({"name": "Side talk"})).await;
+    assert_eq!(st, 200, "{t}");
+    assert_eq!(t["id"], mid);
+    assert_eq!(t["type"], 11);
+    assert_eq!(t["parent_id"], ch);
+    assert_eq!(t["thread_metadata"]["archived"], false);
+    assert_eq!(t["member"]["user_id"], a_id);
+    let ev = gb.wait("THREAD_CREATE").await;
+    assert_eq!((ev["id"].clone(), ev["newly_created"].clone()), (json!(mid), json!(true)));
+    let up = gb.wait("MESSAGE_UPDATE").await;
+    assert_eq!(up["thread"]["id"], mid);
+    assert_eq!(up["flags"].as_i64().unwrap() & 32, 32);
+    let (st, _) = s.post(&format!("/channels/{ch}/messages/{mid}/threads"), &a, json!({"name": "again"})).await;
+    assert_eq!(st, 400);
+
+    // Posting joins the thread and counts the message.
+    let (st, tm) = s.post(&format!("/channels/{mid}/messages"), &b, json!({"content": "in the thread"})).await;
+    assert_eq!(st, 200, "{tm}");
+    assert_eq!(gb.wait("MESSAGE_CREATE").await["channel_id"], mid);
+    let (_, members) = s.get(&format!("/channels/{mid}/thread-members"), &a).await;
+    assert_eq!(members.as_array().unwrap().len(), 2);
+    let (_, msgs) = s.get(&format!("/channels/{mid}/messages"), &a).await;
+    let starter = msgs.as_array().unwrap().iter().find(|m| m["type"] == 21).expect("starter message");
+    assert_eq!(starter["referenced_message"]["content"], "start here");
+    let (_, active) = s.get(&format!("/guilds/{gid}/threads/active"), &c).await;
+    let found = active["threads"].as_array().unwrap().iter().find(|t| t["id"] == mid).expect("active thread").clone();
+    assert_eq!(found["message_count"], 1);
+    assert_eq!(found["member_count"], 2);
+
+    // A fresh READY lists the active thread with the viewer's membership.
+    let mut gb2 = Gw::connect(&s, "v=9").await;
+    let ready = gb2.identify(&b, 0).await;
+    let g = ready["guilds"].as_array().unwrap().iter().find(|g| g["id"] == gid).unwrap().clone();
+    let rt = g["threads"].as_array().unwrap().iter().find(|t| t["id"] == mid).expect("thread in READY").clone();
+    assert_eq!(rt["member"]["user_id"], b_id);
+
+    // Members can't lock it; the owner can archive and anyone can't post in a locked one.
+    let (st, _) = s.req(reqwest::Method::PATCH, &format!("/channels/{mid}"), Some(&b), Some(json!({"locked": true}))).await;
+    assert_eq!(st, 403);
+    let (st, p) = s.req(reqwest::Method::PATCH, &format!("/channels/{mid}"), Some(&a), Some(json!({"archived": true, "locked": true}))).await;
+    assert_eq!(st, 200, "{p}");
+    assert_eq!(p["thread_metadata"]["locked"], true);
+    assert_eq!(gc.wait("THREAD_UPDATE").await["thread_metadata"]["archived"], true);
+    let (st, _) = s.post(&format!("/channels/{mid}/messages"), &b, json!({"content": "nope"})).await;
+    assert_eq!(st, 403);
+    let (_, arch) = s.get(&format!("/channels/{ch}/threads/archived/public"), &c).await;
+    assert!(arch["threads"].as_array().unwrap().iter().any(|t| t["id"] == mid));
+
+    // Private threads stay hidden from people who aren't in them.
+    let (st, pt) = s.post(&format!("/channels/{ch}/threads"), &b, json!({"name": "secret", "type": 12})).await;
+    assert_eq!(st, 200, "{pt}");
+    let pid = pt["id"].as_str().unwrap().to_string();
+    assert_eq!(pt["type"], 12);
+    assert!(gc.none_within(500, "THREAD_CREATE").await);
+    let (st, _) = s.get(&format!("/channels/{pid}/messages"), &c).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/channels/{pid}/thread-members/@me"), Some(&c), None).await;
+    assert_eq!(st, 403);
+    // b invites c, who then sees it.
+    let c_id = s.get("/users/@me", &c).await.1["id"].as_str().unwrap().to_string();
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/channels/{pid}/thread-members/{c_id}"), Some(&b), None).await;
+    assert_eq!(st, 204);
+    assert_eq!(gc.wait("THREAD_CREATE").await["id"], pid);
+    let (st, _) = s.post(&format!("/channels/{pid}/messages"), &c, json!({"content": "thanks"})).await;
+    assert_eq!(st, 200);
+    // c leaves, and the private thread disappears for them.
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{pid}/thread-members/@me"), Some(&c), None).await;
+    assert_eq!(st, 204);
+    assert_eq!(gc.wait("THREAD_DELETE").await["id"], pid);
+    let (st, _) = s.get(&format!("/channels/{pid}/messages"), &c).await;
+    assert_eq!(st, 403);
+
+    // Forums: posts carry their first message and tags.
+    let (st, forum) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Help Forum", "type": 15, "available_tags": [{"name": "bug"}, {"name": "staff", "moderated": true}], "default_auto_archive_duration": 1440})).await;
+    assert_eq!(st, 200, "{forum}");
+    let fid = forum["id"].as_str().unwrap().to_string();
+    assert_eq!(forum["name"], "help-forum");
+    let tags = forum["available_tags"].as_array().unwrap().clone();
+    assert_eq!(tags.len(), 2);
+    let bug = tags.iter().find(|t| t["name"] == "bug").unwrap()["id"].as_str().unwrap().to_string();
+    let staff = tags.iter().find(|t| t["name"] == "staff").unwrap()["id"].as_str().unwrap().to_string();
+    let (st, _) = s.post(&format!("/channels/{fid}/messages"), &b, json!({"content": "not here"})).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.post(&format!("/channels/{fid}/threads"), &b, json!({"name": "No body"})).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.post(&format!("/channels/{fid}/threads"), &b, json!({"name": "Mod tag", "applied_tags": [staff], "message": {"content": "x"}})).await;
+    assert_eq!(st, 403);
+    let (st, post) = s.post(&format!("/channels/{fid}/threads"), &b, json!({"name": "App crashes", "applied_tags": [bug], "message": {"content": "It crashes on start"}})).await;
+    assert_eq!(st, 200, "{post}");
+    let post_id = post["id"].as_str().unwrap().to_string();
+    assert_eq!(post["message"]["id"], post_id);
+    assert_eq!(post["message"]["content"], "It crashes on start");
+    assert_eq!(post["applied_tags"][0], bug);
+    assert_eq!(post["thread_metadata"]["auto_archive_duration"], 1440);
+    let (st, found) = s.get(&format!("/channels/{fid}/threads/search?archived=false&sort_by=last_message_time&sort_order=desc&limit=25&tag={bug}"), &c).await;
+    assert_eq!(st, 200, "{found}");
+    assert_eq!(found["threads"][0]["id"], post_id);
+    assert_eq!(found["first_messages"][0]["content"], "It crashes on start");
+    let (_, none) = s.get(&format!("/channels/{fid}/threads/search?tag={staff}"), &c).await;
+    assert_eq!(none["threads"].as_array().unwrap().len(), 0);
+
+    // Deleting a thread needs Manage Threads.
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{post_id}"), Some(&b), None).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{post_id}"), Some(&a), None).await;
+    assert_eq!(st, 200);
+    assert_eq!(gc.wait("THREAD_DELETE").await["id"], post_id);
+    let (st, _) = s.get(&format!("/channels/{post_id}"), &a).await;
+    assert_eq!(st, 404);
+}

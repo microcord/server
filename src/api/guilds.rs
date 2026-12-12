@@ -358,6 +358,63 @@ pub struct ChannelBody {
     pub bitrate: Option<i32>,
     pub user_limit: Option<i32>,
     pub permission_overwrites: Option<Vec<Overwrite>>,
+    // Forum and thread defaults.
+    pub available_tags: Option<Vec<Value>>,
+    #[serde(default, with = "double_option")]
+    pub default_reaction_emoji: Option<Option<Value>>,
+    #[serde(default, with = "double_option")]
+    pub default_sort_order: Option<Option<i16>>,
+    pub default_forum_layout: Option<i16>,
+    pub default_thread_rate_limit_per_user: Option<i32>,
+    pub default_auto_archive_duration: Option<i32>,
+}
+
+/// Saves the forum and thread-default fields of a channel body.
+pub async fn apply_channel_defaults(state: &State, cid: i64, kind: i16, b: &ChannelBody) -> ApiResult<()> {
+    if let Some(d) = b.default_auto_archive_duration {
+        if ![60, 1440, 4320, 10080].contains(&d) {
+            return Err(ApiError::field("default_auto_archive_duration", "BASE_TYPE_CHOICES", "Value must be one of {60, 1440, 4320, 10080}."));
+        }
+        sqlx::query("UPDATE channels SET default_auto_archive_duration = $2 WHERE id = $1").bind(cid).bind(d).execute(&state.db).await?;
+    }
+    if let Some(r) = b.default_thread_rate_limit_per_user {
+        sqlx::query("UPDATE channels SET default_thread_rate_limit_per_user = $2 WHERE id = $1").bind(cid).bind(r.clamp(0, 21600)).execute(&state.db).await?;
+    }
+    if !channel_type::is_forum(kind) {
+        return Ok(());
+    }
+    if let Some(tags) = &b.available_tags {
+        if tags.len() > 20 {
+            return Err(ApiError::field("available_tags", "BASE_TYPE_MAX_LENGTH", "Must be 20 or fewer in length."));
+        }
+        let mut out = vec![];
+        for t in tags {
+            let name: String = t["name"].as_str().unwrap_or("").trim().chars().take(20).collect();
+            if name.is_empty() {
+                return Err(ApiError::field("available_tags", "BASE_TYPE_REQUIRED", "Tag name is required."));
+            }
+            let id = t["id"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or_else(|| state.next_id());
+            out.push(json!({
+                "id": id.to_string(),
+                "name": name,
+                "moderated": t["moderated"].as_bool().unwrap_or(false),
+                "emoji_id": t["emoji_id"].as_str(),
+                "emoji_name": t["emoji_name"].as_str(),
+            }));
+        }
+        sqlx::query("UPDATE channels SET available_tags = $2 WHERE id = $1").bind(cid).bind(Value::Array(out)).execute(&state.db).await?;
+    }
+    if let Some(e) = &b.default_reaction_emoji {
+        let e = e.as_ref().filter(|v| !v.is_null()).map(|v| json!({"emoji_id": v["emoji_id"].as_str(), "emoji_name": v["emoji_name"].as_str()}));
+        sqlx::query("UPDATE channels SET default_reaction_emoji = $2 WHERE id = $1").bind(cid).bind(e).execute(&state.db).await?;
+    }
+    if let Some(o) = &b.default_sort_order {
+        sqlx::query("UPDATE channels SET default_sort_order = $2 WHERE id = $1").bind(cid).bind(o.map(|v| v.clamp(0, 1))).execute(&state.db).await?;
+    }
+    if let Some(l) = b.default_forum_layout {
+        sqlx::query("UPDATE channels SET default_forum_layout = $2 WHERE id = $1").bind(cid).bind(l.clamp(0, 2)).execute(&state.db).await?;
+    }
+    Ok(())
 }
 
 pub fn validate_channel_name(name: &str, kind: i16, max: usize, errs: &mut FormErrors) -> String {
@@ -435,6 +492,8 @@ async fn create_channel(
     .bind(sqlx::types::Json(&overwrites))
     .fetch_one(&state.db)
     .await?;
+    apply_channel_defaults(&state, ch.id, ch.kind, &b).await?;
+    let ch = crate::db::channel(&state.db, ch.id).await?.ok_or_else(ApiError::unknown_channel)?;
     crate::db::bump_guild_version(&state.db, g.id).await?;
     let v = ch.json(true);
     state.dispatch(Target::Guild { guild_id: g.id, channel_id: Some(ch.id) }, "CHANNEL_CREATE", v.clone());

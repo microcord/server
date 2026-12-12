@@ -8,6 +8,7 @@ pub mod invites;
 pub mod misc;
 pub mod reactions;
 pub mod stickers;
+pub mod threads;
 pub mod webhooks;
 pub mod audit;
 pub mod uploads;
@@ -78,6 +79,7 @@ fn routes() -> Router<State> {
         .merge(reactions::routes())
         .merge(emojis::routes())
         .merge(stickers::routes())
+        .merge(threads::routes())
         .merge(webhooks::routes())
         .merge(audit::routes())
 }

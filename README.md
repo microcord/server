@@ -11,8 +11,10 @@ JSON/ETF with zlib-stream or zstd-stream compression. From stage 2: avatars, ban
 guild and group DM icons, attachments (both the upload-slot flow and multipart), custom
 emojis, stickers, reactions, per-guild member avatars and link previews (with a guard
 against fetching private addresses). From stage 3: incoming webhooks (create, execute by
-token with files, edit and delete their messages) and the audit log with reasons. Voice
-is stage 5.
+token with files, edit and delete their messages), the audit log with reasons, threads
+(public, private and announcement, with members, archiving, locking and auto-archive) and
+forum channels (posts with tags, the post search the client's forum view uses). Voice is
+stage 5.
 
 ## Run it
 
@@ -82,6 +84,6 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 
 1. Text MVP (this)
 2. Avatars, icons, attachments, reactions, custom emojis, stickers, member avatars, link previews (done)
-3. Threads, forums, webhooks, audit log, search, scheduled events
+3. Threads, forums, webhooks, audit log (done); search, scheduled events
 4. Shared event bus and horizontal scaling, Redis-backed rate limits
 5. Voice and video

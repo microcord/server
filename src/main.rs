@@ -71,6 +71,11 @@ async fn main() -> anyhow::Result<()> {
                 t.tick().await;
                 state.ratelimit.sweep(Duration::from_secs(600));
                 ticks += 1;
+                match dcb::api::threads::auto_archive(&state).await {
+                    Ok(n) if n > 0 => tracing::debug!("archived {n} idle threads"),
+                    Err(e) => tracing::warn!("archiving idle threads failed: {e}"),
+                    _ => {}
+                }
                 if ticks % 10 == 0 {
                     match state.storage.sweep("pending", Duration::from_secs(2 * 3600)).await {
                         Ok(n) if n > 0 => tracing::info!("removed {n} abandoned uploads"),

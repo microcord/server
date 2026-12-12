@@ -100,7 +100,7 @@ pub async fn role(db: &PgPool, guild_id: i64, role_id: i64) -> sqlx::Result<Opti
 
 pub async fn channels(db: &PgPool, guild_id: i64) -> sqlx::Result<Vec<ChannelRow>> {
     sqlx::query_as::<_, ChannelRow>(&format!(
-        "SELECT {CHANNEL_COLUMNS} FROM channels WHERE guild_id = $1 ORDER BY position, id"
+        "SELECT {CHANNEL_COLUMNS} FROM channels WHERE guild_id = $1 AND type NOT IN (10, 11, 12) ORDER BY position, id"
     ))
     .bind(guild_id)
     .fetch_all(db)
@@ -115,7 +115,7 @@ pub async fn channel(db: &PgPool, id: i64) -> sqlx::Result<Option<ChannelRow>> {
 }
 
 pub async fn channel_count(db: &PgPool, guild_id: i64) -> sqlx::Result<i64> {
-    sqlx::query_scalar("SELECT count(*) FROM channels WHERE guild_id = $1").bind(guild_id).fetch_one(db).await
+    sqlx::query_scalar("SELECT count(*) FROM channels WHERE guild_id = $1 AND type NOT IN (10, 11, 12)").bind(guild_id).fetch_one(db).await
 }
 
 pub async fn private_channels(db: &PgPool, user_id: i64) -> sqlx::Result<Vec<ChannelRow>> {
@@ -212,6 +212,53 @@ impl PermContext {
             .max()
             .unwrap_or(0)
     }
+}
+
+/// Permissions in any guild channel, threads included. A thread uses its parent's
+/// overwrites; posting in it needs SEND_MESSAGES_IN_THREADS (reported as
+/// SEND_MESSAGES); a private thread is visible only to its members and to those
+/// with MANAGE_THREADS; a locked thread takes posts only from MANAGE_THREADS.
+pub async fn channel_perms(db: &PgPool, ctx: &PermContext, ch: &ChannelRow) -> sqlx::Result<u64> {
+    use crate::models::channel_type;
+    if !channel_type::is_thread(ch.kind) {
+        return Ok(ctx.channel(ch));
+    }
+    let Some(parent) = (match ch.parent_id {
+        Some(p) => channel(db, p).await?,
+        None => None,
+    }) else {
+        return Ok(0);
+    };
+    let mut p = ctx.channel(&parent);
+    if p & permissions::VIEW_CHANNEL == 0 {
+        return Ok(0);
+    }
+    let manage = p & permissions::MANAGE_THREADS != 0;
+    if ch.kind == channel_type::PRIVATE_THREAD && !manage && thread_member(db, ch.id, ctx.user_id).await?.is_none() {
+        return Ok(0);
+    }
+    if p & permissions::SEND_MESSAGES_IN_THREADS != 0 {
+        p |= permissions::SEND_MESSAGES;
+    } else {
+        p &= !permissions::SEND_MESSAGES;
+    }
+    if ch.locked && !manage {
+        p &= !permissions::SEND_MESSAGES;
+    }
+    Ok(p)
+}
+
+/// (join_timestamp, flags) when the user is in the thread.
+pub async fn thread_member(db: &PgPool, thread_id: i64, user_id: i64) -> sqlx::Result<Option<(chrono::DateTime<chrono::Utc>, i32)>> {
+    sqlx::query_as("SELECT join_timestamp, flags FROM thread_members WHERE thread_id = $1 AND user_id = $2").bind(thread_id).bind(user_id).fetch_optional(db).await
+}
+
+/// Active (unarchived) threads of a guild.
+pub async fn active_threads(db: &PgPool, guild_id: i64) -> sqlx::Result<Vec<ChannelRow>> {
+    sqlx::query_as::<_, ChannelRow>(&format!("SELECT {CHANNEL_COLUMNS} FROM channels WHERE guild_id = $1 AND type IN (10, 11, 12) AND NOT archived ORDER BY id DESC"))
+        .bind(guild_id)
+        .fetch_all(db)
+        .await
 }
 
 /// Returns `None` when the user is not a member of the guild.

@@ -44,6 +44,13 @@ pub async fn gateway_guild(
     }
 
     let channels_json: Vec<Value> = channels.iter().map(|c| c.json(false)).collect();
+    let active = crate::db::active_threads(db, g.id).await?;
+    let (mut threads_json, _) = crate::api::threads::visible_threads(state, g.id, viewer, active).await?;
+    for t in &mut threads_json {
+        if let Some(o) = t.as_object_mut() {
+            o.remove("guild_id");
+        }
+    }
     let roles_json: Vec<Value> = roles.iter().map(|r| r.json()).collect();
     let props = g.properties_json(&state.cfg.features.guild_features);
 
@@ -55,7 +62,7 @@ pub async fn gateway_guild(
         "member_count": member_count,
         "premium_subscription_count": 0,
         "channels": channels_json,
-        "threads": [],
+        "threads": threads_json,
         "roles": roles_json,
         "emojis": crate::api::emojis::guild_emojis_json(db, g.id).await?,
         "stickers": crate::api::stickers::guild_stickers_json(db, g.id).await?,
@@ -101,8 +108,13 @@ pub async fn messages_json(state: &State, msgs: &[MessageRow]) -> ApiResult<Vec<
     let mut out = Vec::with_capacity(msgs.len());
     for m in msgs {
         let mut v = m.json(&users);
-        if m.kind == 19 {
+        if m.kind == 19 || m.kind == 21 {
             v["referenced_message"] = referenced(state, m).await?;
+        }
+        if m.flags & crate::api::threads::HAS_THREAD != 0 {
+            if let Some(t) = crate::db::channel(&state.db, m.id).await?.filter(|t| crate::models::channel_type::is_thread(t.kind)) {
+                v["thread"] = t.json(true);
+            }
         }
         out.push(v);
     }
@@ -114,7 +126,8 @@ async fn referenced(state: &State, m: &MessageRow) -> ApiResult<Value> {
     let Some(mid) = r.0.get("message_id").and_then(|v| v.as_str()).and_then(|s| s.parse::<i64>().ok()) else {
         return Ok(Value::Null);
     };
-    let Some(refd) = state.messages.get(m.channel_id, mid).await? else { return Ok(Value::Null) };
+    let cid = r.0.get("channel_id").and_then(|v| v.as_str()).and_then(|s| s.parse::<i64>().ok()).unwrap_or(m.channel_id);
+    let Some(refd) = state.messages.get(cid, mid).await? else { return Ok(Value::Null) };
     let users = message_users(state, std::slice::from_ref(&refd)).await?;
     Ok(refd.json(&users))
 }

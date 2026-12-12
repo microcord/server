@@ -54,7 +54,6 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/premium/subscriptions", empty_list())
         .route("/guilds/{guild_id}/integrations", empty_list())
         .route("/guilds/{guild_id}/scheduled-events", empty_list())
-        .route("/channels/{channel_id}/threads/archived/public", get(|| async { Json(json!({"threads": [], "members": [], "has_more": false})) }))
 }
 
 async fn gateway(AxState(state): AxState<State>) -> Json<Value> {

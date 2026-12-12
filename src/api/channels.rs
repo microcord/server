@@ -86,7 +86,7 @@ pub async fn channel_access(state: &State, channel_id: &str, user_id: i64) -> Ap
     match ch.guild_id {
         Some(gid) => {
             let ctx = crate::db::perm_context(&state.db, gid, user_id).await?.ok_or_else(ApiError::unknown_channel)?;
-            let perms = ctx.channel(&ch);
+            let perms = crate::db::channel_perms(&state.db, &ctx, &ch).await?;
             if perms & perm::VIEW_CHANNEL == 0 {
                 return Err(ApiError::missing_access());
             }
@@ -133,9 +133,15 @@ async fn patch_channel(
     Auth(me): Auth,
     AuditReason(reason): AuditReason,
     Path(channel_id): Path<String>,
-    Json(b): Json<PatchChannel>,
+    Json(raw): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let a = channel_access(&state, &channel_id, me.id).await?;
+    let bad = |e: serde_json::Error| ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("The request body contains invalid JSON. ({e})"));
+    if channel_type::is_thread(a.ch.kind) {
+        let b: super::threads::ThreadPatch = serde_json::from_value(raw).map_err(bad)?;
+        return super::threads::patch(&state, me.id, &a, b, reason.as_deref()).await;
+    }
+    let b: PatchChannel = serde_json::from_value(raw).map_err(bad)?;
     let cid = a.ch.id;
     let b_icon = b.icon;
     let b = b.base;
@@ -230,6 +236,7 @@ async fn patch_channel(
     }
     sqlx::query("UPDATE guilds SET version = version + 1 WHERE id = $1").bind(gid).execute(&mut *tx).await?;
     tx.commit().await?;
+    super::guilds::apply_channel_defaults(&state, cid, a.ch.kind, &b).await?;
     let ch = crate::db::channel(&state.db, cid).await?.ok_or_else(ApiError::unknown_channel)?;
     let v = ch.json(true);
     // Overwrite edits can hide the channel from members, so send to the whole guild.
@@ -241,6 +248,9 @@ async fn patch_channel(
 async fn delete_channel(AxState(state): AxState<State>, Auth(me): Auth,
     AuditReason(reason): AuditReason, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {
     let a = channel_access(&state, &channel_id, me.id).await?;
+    if channel_type::is_thread(a.ch.kind) {
+        return super::threads::delete(&state, me.id, &a, reason.as_deref()).await;
+    }
     let v = channel_json(&state, &a, me.id).await?;
     match a.ch.guild_id {
         Some(gid) => {
@@ -688,6 +698,9 @@ async fn create_message(
         }
     }
     state.dispatch(a.target(), "MESSAGE_CREATE", event);
+    if channel_type::is_thread(a.ch.kind) {
+        super::threads::on_message(&state, &a.ch, me.id).await?;
+    }
     if a.ch.guild_id.is_none() || a.has(perm::EMBED_LINKS) {
         crate::unfurl::spawn(&state, a.target(), a.ch.guild_id, a.ch.id, row.id, row.content.clone(), row.flags as i64);
     }
@@ -799,6 +812,9 @@ async fn delete_message(
     sqlx::query("DELETE FROM reactions WHERE message_id = $1").bind(mid).execute(&state.db).await?;
     super::uploads::delete_files(&state, a.ch.id, m.attachments.0.as_array().map(|v| v.as_slice()).unwrap_or(&[])).await;
     state.dispatch(a.target(), "MESSAGE_DELETE", ev);
+    if channel_type::is_thread(a.ch.kind) {
+        super::threads::on_message_deleted(&state, a.ch.id, 1).await?;
+    }
     if let (Some(gid), true) = (a.ch.guild_id, m.author_id != me.id) {
         super::audit::log_with(&state, gid, me.id, 72, Some(m.author_id), reason.as_deref(), json!([]), Some(json!({"channel_id": a.ch.id.to_string(), "count": "1"}))).await;
     }
@@ -836,6 +852,9 @@ async fn bulk_delete(
     }
     let deleted = state.messages.bulk_delete(a.ch.id, &ids).await?;
     sqlx::query("DELETE FROM reactions WHERE message_id = ANY($1)").bind(&deleted).execute(&state.db).await?;
+    if channel_type::is_thread(a.ch.kind) {
+        super::threads::on_message_deleted(&state, a.ch.id, deleted.len() as i64).await?;
+    }
     state.dispatch(
         a.target(),
         "MESSAGE_DELETE_BULK",

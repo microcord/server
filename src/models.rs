@@ -112,6 +112,9 @@ pub mod channel_type {
     pub const GROUP_DM: i16 = 3;
     pub const GUILD_CATEGORY: i16 = 4;
     pub const GUILD_NEWS: i16 = 5;
+    pub const ANNOUNCEMENT_THREAD: i16 = 10;
+    pub const PUBLIC_THREAD: i16 = 11;
+    pub const PRIVATE_THREAD: i16 = 12;
     pub const GUILD_STAGE_VOICE: i16 = 13;
     pub const GUILD_FORUM: i16 = 15;
     pub const GUILD_MEDIA: i16 = 16;
@@ -123,7 +126,13 @@ pub mod channel_type {
         matches!(t, GUILD_VOICE | GUILD_STAGE_VOICE)
     }
     pub fn is_text_based(t: i16) -> bool {
-        matches!(t, GUILD_TEXT | DM | GUILD_VOICE | GROUP_DM | GUILD_NEWS | GUILD_STAGE_VOICE)
+        matches!(t, GUILD_TEXT | DM | GUILD_VOICE | GROUP_DM | GUILD_NEWS | GUILD_STAGE_VOICE) || is_thread(t)
+    }
+    pub fn is_thread(t: i16) -> bool {
+        matches!(t, ANNOUNCEMENT_THREAD | PUBLIC_THREAD | PRIVATE_THREAD)
+    }
+    pub fn is_forum(t: i16) -> bool {
+        matches!(t, GUILD_FORUM | GUILD_MEDIA)
     }
     /// Types a client may create in a guild for now.
     pub fn creatable(t: i16) -> bool {
@@ -375,9 +384,24 @@ pub struct ChannelRow {
     pub icon: Option<String>,
     pub flags: i32,
     pub permission_overwrites: sqlx::types::Json<Vec<Overwrite>>,
+    pub archived: bool,
+    pub archive_timestamp: Option<DateTime<Utc>>,
+    pub auto_archive_duration: Option<i32>,
+    pub locked: bool,
+    pub invitable: Option<bool>,
+    pub message_count: i32,
+    pub total_message_sent: i32,
+    pub member_count: i32,
+    pub applied_tags: Vec<i64>,
+    pub available_tags: sqlx::types::Json<Value>,
+    pub default_auto_archive_duration: Option<i32>,
+    pub default_thread_rate_limit_per_user: i32,
+    pub default_reaction_emoji: Option<sqlx::types::Json<Value>>,
+    pub default_sort_order: Option<i16>,
+    pub default_forum_layout: i16,
 }
 
-pub const CHANNEL_COLUMNS: &str = "id, type, guild_id, position, name, topic, nsfw, last_message_id, last_pin_timestamp, bitrate, user_limit, rate_limit_per_user, parent_id, owner_id, icon, flags, permission_overwrites";
+pub const CHANNEL_COLUMNS: &str = "id, type, guild_id, position, name, topic, nsfw, last_message_id, last_pin_timestamp, bitrate, user_limit, rate_limit_per_user, parent_id, owner_id, icon, flags, permission_overwrites, archived, archive_timestamp, auto_archive_duration, locked, invitable, message_count, total_message_sent, member_count, applied_tags, available_tags, default_auto_archive_duration, default_thread_rate_limit_per_user, default_reaction_emoji, default_sort_order, default_forum_layout";
 
 impl ChannelRow {
     pub fn overwrites(&self) -> &[Overwrite] {
@@ -398,6 +422,33 @@ impl ChannelRow {
             }
         }
         o.insert("flags".into(), json!(self.flags));
+        if is_thread(self.kind) {
+            o.insert("name".into(), json!(self.name));
+            o.insert("parent_id".into(), opt_id_str(self.parent_id));
+            o.insert("owner_id".into(), opt_id_str(self.owner_id));
+            o.insert("rate_limit_per_user".into(), json!(self.rate_limit_per_user));
+            o.insert("last_message_id".into(), opt_id_str(self.last_message_id));
+            if let Some(t) = &self.last_pin_timestamp {
+                o.insert("last_pin_timestamp".into(), json!(ts(t)));
+            }
+            o.insert("message_count".into(), json!(self.message_count));
+            o.insert("total_message_sent".into(), json!(self.total_message_sent));
+            o.insert("member_count".into(), json!(self.member_count));
+            o.insert("applied_tags".into(), json!(ids(&self.applied_tags)));
+            let created = crate::snowflake::to_datetime(self.id);
+            let mut meta = json!({
+                "archived": self.archived,
+                "auto_archive_duration": self.auto_archive_duration.unwrap_or(4320),
+                "archive_timestamp": ts(self.archive_timestamp.as_ref().unwrap_or(&created)),
+                "locked": self.locked,
+                "create_timestamp": ts(&created),
+            });
+            if self.kind == PRIVATE_THREAD {
+                meta["invitable"] = json!(self.invitable.unwrap_or(true));
+            }
+            o.insert("thread_metadata".into(), meta);
+            return v;
+        }
         if is_guild(self.kind) {
             o.insert("name".into(), json!(self.name));
             o.insert("position".into(), json!(self.position));
@@ -409,6 +460,15 @@ impl ChannelRow {
             }
             if matches!(self.kind, GUILD_TEXT | GUILD_NEWS | GUILD_FORUM | GUILD_MEDIA) {
                 o.insert("topic".into(), json!(self.topic));
+                o.insert("default_auto_archive_duration".into(), json!(self.default_auto_archive_duration));
+                o.insert("default_thread_rate_limit_per_user".into(), json!(self.default_thread_rate_limit_per_user));
+            }
+            if is_forum(self.kind) {
+                o.insert("available_tags".into(), self.available_tags.0.clone());
+                o.insert("default_reaction_emoji".into(), self.default_reaction_emoji.as_ref().map(|e| e.0.clone()).unwrap_or(Value::Null));
+                o.insert("default_sort_order".into(), json!(self.default_sort_order));
+                o.insert("default_forum_layout".into(), json!(self.default_forum_layout));
+                o.insert("last_message_id".into(), opt_id_str(self.last_message_id));
             }
             if is_voice(self.kind) {
                 o.insert("bitrate".into(), json!(self.bitrate.unwrap_or(64000)));

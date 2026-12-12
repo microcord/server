@@ -501,7 +501,7 @@ fn broadcast_presence(state: &State, sess: &Session) {
 
 /// Events that can change who sees which channel.
 const VISIBILITY_EVENTS: &[&str] =
-    &["GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE", "GUILD_ROLE_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE", "GUILD_MEMBER_UPDATE", "GUILD_UPDATE"];
+    &["GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE", "GUILD_ROLE_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE", "GUILD_MEMBER_UPDATE", "GUILD_UPDATE", "THREAD_CREATE", "THREAD_UPDATE", "THREAD_DELETE", "THREAD_MEMBERS_UPDATE"];
 
 /// Events that change a lazy member list.
 const LIST_EVENTS: &[&str] = &[
@@ -556,7 +556,7 @@ async fn can_view(state: &State, sess: &Session, guild_id: i64, channel_id: i64)
         // Deleted channels: let the delete through.
         None => true,
         Some(ch) => match crate::db::perm_context(&state.db, guild_id, sess.user_id).await.ok().flatten() {
-            Some(ctx) => ctx.channel(&ch) & crate::permissions::VIEW_CHANNEL != 0,
+            Some(ctx) => crate::db::channel_perms(&state.db, &ctx, &ch).await.unwrap_or(0) & crate::permissions::VIEW_CHANNEL != 0,
             None => false,
         },
     };
