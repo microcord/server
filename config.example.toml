@@ -117,6 +117,7 @@ attachment_max_bytes = 26214400        # each attachment
 attachments_per_message = 10
 emoji_max_bytes = 262144               # each custom emoji image
 emojis_per_guild = 50                  # static, and separately animated
+emojis_per_application = 2000
 sticker_max_bytes = 524288              # PNG, APNG, GIF or Lottie JSON
 stickers_per_guild = 60
 webhooks_per_channel = 15

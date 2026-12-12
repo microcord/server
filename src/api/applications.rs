@@ -200,7 +200,7 @@ async fn bot_of(state: &State, a: &AppRow) -> ApiResult<Option<UserRow>> {
 }
 
 /// The application, if `me` owns it or is its bot.
-async fn managed_app(state: &State, me: &UserRow, application_id: &str) -> ApiResult<AppRow> {
+pub(crate) async fn managed_app(state: &State, me: &UserRow, application_id: &str) -> ApiResult<AppRow> {
     let a = if application_id == "@me" {
         app_by_bot(state, me.id).await?
     } else {

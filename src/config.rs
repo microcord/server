@@ -336,6 +336,8 @@ pub struct LimitsConfig {
     pub emoji_max_bytes: usize,
     /// Most static emojis per guild (and, separately, most animated ones).
     pub emojis_per_guild: i64,
+    /// Most emojis an application can upload (Discord: 2000).
+    pub emojis_per_application: i64,
     /// Largest sticker file, in bytes.
     pub sticker_max_bytes: usize,
     pub stickers_per_guild: i64,
@@ -374,6 +376,7 @@ impl Default for LimitsConfig {
             attachments_per_message: 10,
             emoji_max_bytes: 256 * 1024,
             emojis_per_guild: 50,
+            emojis_per_application: 2000,
             sticker_max_bytes: 512 * 1024,
             stickers_per_guild: 60,
             soundboard_sounds: 48,

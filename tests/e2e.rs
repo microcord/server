@@ -3643,3 +3643,45 @@ async fn recent_avatars_houses_and_data_export() {
     let (st, _) = s.post("/users/@me/harvest", &a, json!({})).await;
     assert_eq!(st, 429, "one export a day");
 }
+
+#[tokio::test]
+async fn application_emojis_and_emoji_sources() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("aemo").await;
+    let (b, _) = s.user("aemo").await;
+    let (_, app) = s.post("/applications", &a, json!({"name": "Emoji App"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let uri = format!("data:image/png;base64,{PNG_1X1}");
+
+    let (st, e) = s.post(&format!("/applications/{app_id}/emojis"), &a, json!({"name": "spark", "image": uri})).await;
+    assert_eq!(st, 201, "{e}");
+    let eid = e["id"].as_str().unwrap().to_string();
+    assert!(e["user"]["id"].is_string());
+    let (st, _) = s.post(&format!("/applications/{app_id}/emojis"), &a, json!({"name": "spark", "image": uri})).await;
+    assert_eq!(st, 400, "names are unique per application");
+    let (st, _) = s.post(&format!("/applications/{app_id}/emojis"), &b, json!({"name": "other", "image": uri})).await;
+    assert_eq!(st, 404, "only the owner or the bot");
+    let (_, list) = s.get(&format!("/applications/{app_id}/emojis"), &a).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    let (st, e2) = s.req(M::PATCH, &format!("/applications/{app_id}/emojis/{eid}"), Some(&a), Some(json!({"name": "sparkle"}))).await;
+    assert_eq!((st.as_u16(), e2["name"].clone()), (200, json!("sparkle")));
+    let got = s.http.get(format!("{}/emojis/{eid}.png", s.cdn)).send().await.unwrap();
+    assert_eq!(got.status(), 200);
+    let (_, src) = s.get(&format!("/emojis/{eid}/source"), &b).await;
+    assert_eq!((src["type"].clone(), src["application"]["name"].clone()), (json!("APPLICATION"), json!("Emoji App")));
+
+    // A guild emoji's source is shown to members only, unless discoverable.
+    let (gid, _) = s.guild(&a).await;
+    let (_, ge) = s.post(&format!("/guilds/{gid}/emojis"), &a, json!({"name": "dot", "image": uri})).await;
+    let geid = ge["id"].as_str().unwrap();
+    let (_, src) = s.get(&format!("/emojis/{geid}/source"), &a).await;
+    assert_eq!((src["type"].clone(), src["guild"]["id"].clone()), (json!("GUILD"), json!(gid)));
+    let (st, _) = s.get(&format!("/emojis/{geid}/source"), &b).await;
+    assert_eq!(st, 404);
+
+    let (st, _) = s.req(M::DELETE, &format!("/applications/{app_id}/emojis/{eid}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.get(&format!("/applications/{app_id}/emojis/{eid}"), &a).await;
+    assert_eq!(st, 404);
+}
