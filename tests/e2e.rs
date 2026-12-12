@@ -2990,6 +2990,57 @@ async fn interactions_endpoint(verify_key: String) -> String {
 }
 
 #[tokio::test]
+async fn user_installed_apps_speak_with_the_members_permissions() {
+    use reqwest::Method as M;
+    let Some(s) = server_with(|c| c.applications.interaction_timeout_ms = 3000).await else { return };
+    let (dev, _) = s.user("ui_dev").await;
+    let (owner, _) = s.user("ui_owner").await;
+    let (c, _) = s.user("ui_member").await;
+    let (gid, general) = s.guild(&owner).await;
+    s.join(&owner, &general, &c).await;
+    // A channel where members can read but not talk.
+    let (_, quiet) = s.post(&format!("/guilds/{gid}/channels"), &owner, json!({"name": "announcements",
+        "permission_overwrites": [{"id": gid, "type": 0, "allow": "0", "deny": "2048"}]})).await;
+    let quiet = quiet["id"].as_str().unwrap().to_string();
+
+    let (_, app) = s.post("/applications", &dev, json!({"name": "Pocket App"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let (st, v) = s.req(M::PATCH, &format!("/applications/{app_id}"), Some(&dev), Some(json!({"integration_types_config": {"0": {}, "1": {}}}))).await;
+    assert_eq!(st, 200, "{v}");
+    let (_, t) = s.post(&format!("/applications/{app_id}/bot/reset"), &dev, json!({})).await;
+    let bot = format!("Bot {}", t["token"].as_str().unwrap());
+    let (st, cmd) = s.post(&format!("/applications/{app_id}/commands"), &bot, json!({"name": "say", "description": "Says", "integration_types": [1], "contexts": [0, 1, 2]})).await;
+    assert_eq!(st, 201, "{cmd}");
+    let cmd_id = cmd["id"].as_str().unwrap().to_string();
+    let (st, r) = s.post(&format!("/oauth2/authorize?client_id={app_id}&scope=applications.commands&integration_type=1"), &c, json!({"authorize": true, "integration_type": 1})).await;
+    assert_eq!(st, 200, "{r}");
+
+    let mut gbot = Gw::connect(&s, "v=10").await;
+    gbot.identify(&bot, 0).await;
+    let mut gc = Gw::connect(&s, "v=9").await;
+    gc.identify(&c, 0).await;
+    let mut answer = async |ch: &str, content: &str| -> Value {
+        let (st, e) = s.post("/interactions", &c, json!({"type": 2, "application_id": app_id, "guild_id": gid, "channel_id": ch, "nonce": "x",
+            "data": {"id": cmd_id, "name": "say", "type": 1, "options": []}})).await;
+        assert_eq!(st, 204, "{e}");
+        let ix = gbot.wait("INTERACTION_CREATE").await;
+        let cb = format!("/interactions/{}/{}/callback", ix["id"].as_str().unwrap(), ix["token"].as_str().unwrap());
+        let (st, _) = s.req(M::POST, &cb, None, Some(json!({"type": 4, "data": {"content": content}}))).await;
+        assert_eq!(st, 204);
+        gc.wait("MESSAGE_CREATE").await
+    };
+    // Where the member can't talk, the reply is theirs alone.
+    let m = answer(&quiet, "loud news").await;
+    assert_eq!(m["flags"].as_i64().unwrap() & 64, 64, "{m}");
+    let (_, hist) = s.get(&format!("/channels/{quiet}/messages?limit=5"), &owner).await;
+    assert!(hist.as_array().unwrap().is_empty(), "{hist}");
+    // Elsewhere it posts, but can't ping everyone without Mention Everyone.
+    let m = answer(&general, "@everyone wake up").await;
+    assert_eq!(m["flags"].as_i64().unwrap_or(0) & 64, 0, "{m}");
+    assert_eq!(m["mention_everyone"], false, "{m}");
+}
+
+#[tokio::test]
 async fn applications_commands_and_interactions() {
     use reqwest::Method as M;
     let Some(s) = server_with(|c| {

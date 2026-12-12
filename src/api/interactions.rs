@@ -1025,6 +1025,33 @@ async fn metadata(state: &State, ix: &InteractionRow, original: Option<i64>) -> 
     Ok((meta, legacy))
 }
 
+/// Without Mention Everyone, no @everyone/@here and only mentionable roles.
+async fn restrict_mentions(state: &State, guild_id: i64, perms: u64, roles: &mut Vec<i64>, everyone: &mut bool) -> ApiResult<()> {
+    if perms & perm::MENTION_EVERYONE == 0 {
+        *everyone = false;
+        let mentionable: Vec<i64> = sqlx::query_scalar("SELECT id FROM roles WHERE guild_id = $1 AND mentionable").bind(guild_id).fetch_all(&state.db).await?;
+        roles.retain(|r| mentionable.contains(r));
+    }
+    Ok(())
+}
+
+/// What the member who ran an interaction may do in its channel now: nothing
+/// while timed out or held for a quarantined name.
+async fn invoker_perms(state: &State, guild_id: i64, channel_id: i64, user_id: i64) -> ApiResult<u64> {
+    let (Some(ctx), Some(ch)) = (crate::db::perm_context(&state.db, guild_id, user_id).await?, crate::db::channel(&state.db, channel_id).await?) else {
+        return Ok(0);
+    };
+    let p = crate::db::channel_perms(&state.db, &ctx, &ch).await?;
+    if p & perm::ADMINISTRATOR == 0 {
+        if let Some(m) = crate::db::member(&state.db, guild_id, user_id).await? {
+            if m.communication_disabled_until.is_some_and(|t| t > chrono::Utc::now()) || m.flags & super::automod::QUARANTINED_NAME != 0 {
+                return Ok(p & perm::VIEW_CHANNEL);
+            }
+        }
+    }
+    Ok(p)
+}
+
 /// Posts the reply or a followup as the app's bot. Ephemeral messages go to the user alone.
 async fn post_message(state: &State, ix: &InteractionRow, d: &Value, files: Vec<super::uploads::InlineFile>, deferred: bool, initial: bool) -> ApiResult<Value> {
     let app = apps::app(state, ix.application_id).await?.ok_or_else(apps::unknown_application)?;
@@ -1047,12 +1074,53 @@ async fn post_message(state: &State, ix: &InteractionRow, d: &Value, files: Vec<
     let refs: Option<Vec<super::uploads::AttachmentRef>> = d.get("attachments").and_then(|a| serde_json::from_value(a.clone()).ok());
     let has_files = !files.is_empty() || refs.as_ref().is_some_and(|r| !r.is_empty());
     let has_poll = d.get("poll").is_some_and(|p| !p.is_null());
+    // An app that isn't installed in this guild (a user-installed one) speaks
+    // with the invoking member's permissions: without them its reply stays
+    // between the app and the member, like Discord does.
+    let mut speaker: Option<u64> = None;
+    if let Some(g) = ix.guild_id {
+        if flags & EPHEMERAL == 0 && !apps::is_installed(state, app.id, apps::INSTALL_GUILD, g).await? {
+            let p = invoker_perms(state, g, ix.channel_id, ix.user_id).await?;
+            let needed = perm::VIEW_CHANNEL | perm::SEND_MESSAGES | perm::USE_EXTERNAL_APPS;
+            if p & needed != needed || (has_files && p & perm::ATTACH_FILES == 0) {
+                flags |= EPHEMERAL;
+            } else {
+                if p & perm::EMBED_LINKS == 0 {
+                    embeds.clear();
+                }
+                speaker = Some(p);
+            }
+        }
+    }
     if !deferred && content.trim().is_empty() && embeds.is_empty() && !has_files && components.as_array().is_some_and(|c| c.is_empty()) && !has_poll {
         return Err(ApiError::cannot_send_empty());
     }
     let refs = refs.map(|v| v.into_iter().filter(|r| r.uploaded_filename.is_none()).collect());
     let attachments = super::uploads::build_attachments(state, author_id, ix.channel_id, refs, files).await?;
-    let (users, roles, everyone) = reply_mentions(state, ix.guild_id, ix.channel_id, &content, &d["allowed_mentions"]).await?;
+    let (users, mut roles, mut everyone) = reply_mentions(state, ix.guild_id, ix.channel_id, &content, &d["allowed_mentions"]).await?;
+    if let (Some(p), Some(g)) = (speaker, ix.guild_id) {
+        restrict_mentions(state, g, p, &mut roles, &mut everyone).await?;
+        if !deferred && !content.is_empty() {
+            let member_roles = crate::db::member(&state.db, g, ix.user_id).await?.map(|m| m.roles).unwrap_or_default();
+            let parent = crate::db::channel(&state.db, ix.channel_id).await?.and_then(|c| c.parent_id);
+            let parsed = super::channels::parse_mentions(&content);
+            super::automod::check_message(
+                state,
+                super::automod::Candidate {
+                    guild_id: g,
+                    channel_id: ix.channel_id,
+                    parent_id: parent,
+                    author_id: ix.user_id,
+                    message_id: None,
+                    roles: &member_roles,
+                    exempt: p & (perm::MANAGE_GUILD | perm::ADMINISTRATOR) != 0,
+                    content: &content,
+                    mentions: parsed.users.len() + parsed.roles.len(),
+                },
+            )
+            .await?;
+        }
+    }
     let original = if initial { None } else { ix.response_message_id };
     let (meta, legacy) = metadata(state, ix, original).await?;
     let mut extra = json!({"application_id": app.id.to_string(), "interaction_metadata": meta});
@@ -1229,8 +1297,26 @@ async fn edit_found(state: &State, ix: &InteractionRow, found: Found, d: &Value,
             if content.as_ref().is_some_and(|c| c.chars().count() > state.cfg.limits.message_length) {
                 return Err(ApiError::field("content", "BASE_TYPE_MAX_LENGTH", format!("Must be {} or fewer in length.", state.cfg.limits.message_length)));
             }
+            // A user-installed app edits with the invoking member's permissions.
+            let speaker = match ix.guild_id {
+                Some(g) if !apps::is_installed(state, ix.application_id, apps::INSTALL_GUILD, g).await? => {
+                    let p = invoker_perms(state, g, ix.channel_id, ix.user_id).await?;
+                    let needed = perm::VIEW_CHANNEL | perm::SEND_MESSAGES | perm::USE_EXTERNAL_APPS;
+                    if p & needed != needed {
+                        return Err(ApiError::missing_permissions());
+                    }
+                    Some(p)
+                }
+                _ => None,
+            };
             let mentions = match &content {
-                Some(c) => Some(reply_mentions(state, ix.guild_id, ix.channel_id, c, &d["allowed_mentions"]).await?),
+                Some(c) => {
+                    let (u, mut r, mut e) = reply_mentions(state, ix.guild_id, ix.channel_id, c, &d["allowed_mentions"]).await?;
+                    if let (Some(p), Some(g)) = (speaker, ix.guild_id) {
+                        restrict_mentions(state, g, p, &mut r, &mut e).await?;
+                    }
+                    Some((u, r, e))
+                }
                 None => None,
             };
             let flags = Some(m.flags & !LOADING);
@@ -1238,6 +1324,9 @@ async fn edit_found(state: &State, ix: &InteractionRow, found: Found, d: &Value,
             if let Some(e) = d.get("embeds") {
                 let mut e = e.as_array().cloned().unwrap_or_default();
                 e.truncate(10);
+                if speaker.is_some_and(|p| p & perm::EMBED_LINKS == 0) {
+                    e.clear();
+                }
                 sqlx::query("UPDATE messages SET embeds = $2 WHERE id = $1").bind(m.id).bind(sqlx::types::Json(Value::Array(e))).execute(&state.db).await?;
             }
             if let Some(c) = d.get("components") {
