@@ -76,6 +76,36 @@ Then set `api.public_url`, `gateway.public_url`, `cdn.public_url` and `voice.end
 the addresses clients see, and `voice.udp_public_ip` to the address that reaches UDP port
 `voice.udp_bind`.
 
+### Behind a Cloudflare tunnel
+
+With `api.single_port = true`, one port serves everything: `/api/...` goes to the API, a
+WebSocket upgrade goes to the gateway (or to voice when it asks for voice version 4 to 8),
+and every other path goes to the CDN. One tunnel then covers all of it. On a computer with
+`cloudflared` and Rust installed:
+
+```sh
+scripts/cloudflare-tunnel.sh dcb.toml
+```
+
+It starts a quick tunnel to port 8080, waits for its `trycloudflare.com` address, starts dcb
+with that address as every public URL, and prints the four client values:
+
+```
+API_ENDPOINT          //<host>/api
+GATEWAY_ENDPOINT      wss://<host>
+CDN_HOST              <host>
+MEDIA_PROXY_ENDPOINT  <host>
+```
+
+A quick tunnel gets a new address every time it starts. For a fixed one, make a named
+tunnel in your Cloudflare account and set the same values by hand. Voice audio is UDP,
+which the tunnel doesn't carry, so calls need clients that can reach `voice.udp_public_ip`
+directly, for example on the same network (the script uses this computer's first address;
+set `DCB_LAN_IP` to change it).
+
+Any setting can also come from the environment: `DCB__SECTION__KEY`, for example
+`DCB__API__PUBLIC_URL=https://example.org` or `DCB__VOICE__ENDPOINTS='["example.org:443"]'`.
+
 Bot libraries work by changing their base URLs. `scripts/discordpy_probe.py` does this for
 discord.py: it logs in, receives the guild, sends a message and a file, reacts, gets a
 message and replies.
@@ -149,6 +179,7 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 - `src/voice/`: voice WebSocket, transport encryption, DAVE key exchange (`dave.rs`), UDP relay; `src/api/voice.rs`: voice states
 - `src/storage.rs`: where files live (local disk), image checks; `src/s3.rs`: S3-compatible storage
 - `migrations/`: the Postgres schema (never edit an applied migration; add a new file)
+- `scripts/cloudflare-tunnel.sh`: runs dcb on one port behind a Cloudflare quick tunnel
 - `scripts/compat/route_coverage.py`: rebuilds `COVERAGE.md` from a Userdoccers checkout
 
 ## Roadmap

@@ -108,38 +108,57 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    if cfg.has_role("api") {
-        let app = dcb::api::router(state.clone());
-        let listener = tokio::net::TcpListener::bind(&cfg.api.bind).await.with_context(|| format!("binding api to {}", cfg.api.bind))?;
-        tracing::info!("api listening on {} (public {})", cfg.api.bind, cfg.api.public_url);
-        tasks.spawn(async move {
-            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
-        });
-    }
+    // With api.single_port, the API's listener also serves the gateway, the CDN and
+    // the voice WebSocket, so one TLS tunnel or proxy in front of it is enough.
+    let single = cfg.api.single_port && cfg.has_role("api");
+    let mut gateway_app = None;
+    let mut cdn_app = None;
+    let mut voice_app = None;
     if cfg.has_role("gateway") {
         let app = dcb::gateway::router(state.clone());
-        let listener =
-            tokio::net::TcpListener::bind(&cfg.gateway.bind).await.with_context(|| format!("binding gateway to {}", cfg.gateway.bind))?;
-        tracing::info!("gateway listening on {} (public {})", cfg.gateway.bind, cfg.gateway.public_url);
-        tasks.spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        if single {
+            gateway_app = Some(app);
+        } else {
+            let listener =
+                tokio::net::TcpListener::bind(&cfg.gateway.bind).await.with_context(|| format!("binding gateway to {}", cfg.gateway.bind))?;
+            tracing::info!("gateway listening on {} (public {})", cfg.gateway.bind, cfg.gateway.public_url);
+            tasks.spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+        }
     }
     if cfg.has_role("cdn") {
         let app = dcb::cdn::router(state.clone());
-        let listener = tokio::net::TcpListener::bind(&cfg.cdn.bind).await.with_context(|| format!("binding cdn to {}", cfg.cdn.bind))?;
-        tracing::info!("cdn listening on {} (public {})", cfg.cdn.bind, cfg.cdn.public_url);
-        tasks.spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
+        if single {
+            cdn_app = Some(app);
+        } else {
+            let listener = tokio::net::TcpListener::bind(&cfg.cdn.bind).await.with_context(|| format!("binding cdn to {}", cfg.cdn.bind))?;
+            tracing::info!("cdn listening on {} (public {})", cfg.cdn.bind, cfg.cdn.public_url);
+            tasks.spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+        }
     }
-
     if cfg.has_role("voice") && cfg.voice.enabled {
         let (app, _server) = dcb::voice::start(state.clone()).await?;
-        let listener = tokio::net::TcpListener::bind(&cfg.voice.bind).await.with_context(|| format!("binding voice to {}", cfg.voice.bind))?;
-        tracing::info!("voice listening on {} (udp {}, public {}:{})", cfg.voice.bind, cfg.voice.udp_bind, _server.public_ip, _server.public_port);
+        if single {
+            tracing::info!("voice udp on {}, public {}:{}", cfg.voice.udp_bind, _server.public_ip, _server.public_port);
+            voice_app = Some(app);
+        } else {
+            let listener = tokio::net::TcpListener::bind(&cfg.voice.bind).await.with_context(|| format!("binding voice to {}", cfg.voice.bind))?;
+            tracing::info!("voice listening on {} (udp {}, public {}:{})", cfg.voice.bind, cfg.voice.udp_bind, _server.public_ip, _server.public_port);
+            tasks.spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+        }
+    }
+    if cfg.has_role("api") {
+        let api = dcb::api::router(state.clone());
+        let app = if single { dcb::single_port::router(api, gateway_app, cdn_app, voice_app) } else { api };
+        let listener = tokio::net::TcpListener::bind(&cfg.api.bind).await.with_context(|| format!("binding api to {}", cfg.api.bind))?;
+        tracing::info!("api listening on {} (public {}){}", cfg.api.bind, cfg.api.public_url, if single { ", serving every role on this port" } else { "" });
         tasks.spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
         });
     }
 

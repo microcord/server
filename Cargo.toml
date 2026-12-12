@@ -45,6 +45,7 @@ url = "2"
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
 p256 = { version = "0.13", features = ["ecdsa"] }
+tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.26"

@@ -91,6 +91,9 @@ pub struct ApiConfig {
     pub stub_unknown_routes: bool,
     /// Log every route that returned an error, to find gaps in compatibility.
     pub log_unhandled_routes: bool,
+    /// Serve the gateway, CDN and voice WebSocket on the API's port too (one
+    /// tunnel or proxy covers everything).
+    pub single_port: bool,
 }
 
 impl Default for ApiConfig {
@@ -103,6 +106,7 @@ impl Default for ApiConfig {
             cors_origins: vec!["*".into()],
             stub_unknown_routes: false,
             log_unhandled_routes: true,
+            single_port: false,
         }
     }
 }
