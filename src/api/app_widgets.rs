@@ -880,7 +880,7 @@ fn banner(style: &str) -> Vec<u8> {
 async fn widget_png(AxState(state): AxState<State>, Path(guild_id): Path<String>, Query(q): Query<PngQuery>) -> ApiResult<Response> {
     let gid = parse_id("guild_id", &guild_id)?;
     crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
-    let w = super::extras::doc(&state, gid, "widget").await?;
+    let w = super::guild_pages::doc(&state, gid, "widget").await?;
     if !w.as_ref().and_then(|w| w["enabled"].as_bool()).unwrap_or(false) {
         return Err(ApiError::coded(StatusCode::FORBIDDEN, 50004, "Widget Disabled"));
     }

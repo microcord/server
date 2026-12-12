@@ -140,7 +140,7 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
         .map(|f| state.gateway.presences.json(*f, None))
         .collect();
 
-    let ugs = crate::api::extras::ready_entries(state, me.id).await?;
+    let ugs = crate::api::notification_settings::ready_entries(state, me.id).await?;
 
     // Read states.
     let rs = crate::db::read_states(db, me.id).await?;

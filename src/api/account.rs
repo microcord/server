@@ -159,7 +159,7 @@ async fn restore_snapshot(AxState(state): AxState<State>, Auth(me): Auth, Path(i
         .bind(&settings)
         .fetch_one(&state.db)
         .await?;
-        let v = super::extras::render(g, &d, version);
+        let v = super::notification_settings::render(g, &d, version);
         state.dispatch_user(me.id, "USER_GUILD_SETTINGS_UPDATE", v.clone());
         out.insert(if g == 0 { "null".into() } else { gid }, v);
     }

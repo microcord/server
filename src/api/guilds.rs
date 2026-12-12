@@ -1107,7 +1107,7 @@ async fn join_guild(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_i
     let mut v = g.rest_json(&roles, &state.cfg.features.guild_features);
     v["emojis"] = super::emojis::guild_emojis_json(&state.db, gid).await?;
     v["stickers"] = super::stickers::guild_stickers_json(&state.db, gid).await?;
-    let welcome = super::extras::doc(&state, gid, "welcome-screen").await?;
+    let welcome = super::guild_pages::doc(&state, gid, "welcome-screen").await?;
     v["welcome_screen"] = welcome.unwrap_or(Value::Null);
     let pending = crate::db::member(&state.db, gid, me.id).await?.map(|m| m.pending).unwrap_or(false);
     v["show_verification_form"] = json!(pending);

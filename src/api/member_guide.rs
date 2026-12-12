@@ -10,7 +10,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::extras::{doc, put_doc};
+use super::guild_pages::{doc, put_doc};
 use super::guilds::guild_access;
 use super::users::double_option;
 use super::{no_content, parse_id, Auth};

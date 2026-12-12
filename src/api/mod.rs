@@ -16,6 +16,8 @@ pub mod voice;
 pub mod calls;
 pub mod streams;
 pub mod extras;
+pub mod guild_pages;
+pub mod notification_settings;
 pub mod read_states;
 pub mod recurrence;
 pub mod polls;
@@ -251,6 +253,8 @@ fn routes() -> Router<State> {
         .merge(calls::routes())
         .merge(streams::routes())
         .merge(extras::routes())
+        .merge(notification_settings::routes())
+        .merge(guild_pages::routes())
         .merge(account::routes())
         .merge(read_states::routes())
         .merge(polls::routes())
