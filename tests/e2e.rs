@@ -6595,3 +6595,33 @@ async fn phone_password_reset_and_phone_sign_up() {
     let (st, v) = call("/auth/forgot", json!({"login": "someone@example.com"})).await;
     assert_eq!(st, 200, "{v}");
 }
+
+#[tokio::test]
+async fn directory_routes_and_survey() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("dir_a").await;
+    let (b, _) = s.user("dir_b").await;
+    let (_, g) = s.post("/guilds", &a, json!({"name": "dir"})).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    let (_, ch) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "general"})).await;
+    let cid = ch["id"].as_str().unwrap().to_string();
+
+    // No channel here is a directory: members get 50024, outsiders no access.
+    let (st, v) = s.get(&format!("/channels/{cid}/directory-entries/counts"), &a).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (400, json!(50024)), "{v}");
+    let (st, v) = s.req(M::POST, &format!("/channels/{cid}/directory-entry/{gid}"), Some(&a), Some(json!({}))).await;
+    assert_eq!(v["code"], 50024, "{st} {v}");
+    let (st, _) = s.get(&format!("/channels/{cid}/directory-entries"), &b).await;
+    assert!(st == 403 || st == 404, "{st}");
+
+    let (st, v) = s.get(&format!("/guilds/{gid}/directory-entries/broadcast?type=0&entity_id={gid}"), &a).await;
+    assert_eq!((st.as_u16(), v), (200, json!({"can_broadcast": false, "has_broadcast": false})));
+    let (st, _) = s.get(&format!("/guilds/{gid}/directory-entries/broadcast?type=0"), &b).await;
+    assert!(st.is_client_error());
+
+    let (st, _) = s.post("/dev-portal-csat-survey-response", &a, json!({"csat_response": 5})).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.post("/dev-portal-csat-survey-response", &a, json!({"csat_response": 9})).await;
+    assert_eq!(st, 400);
+}
