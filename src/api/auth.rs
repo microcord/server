@@ -25,6 +25,10 @@ pub fn routes() -> Router<State> {
         .route("/auth/password/validate", post(validate_password))
         .route("/auth/verify/resend", post(no_content_handler))
         .route("/auth/conditional/start", post(conditional_start))
+        .route("/auth/handoff", post(create_handoff))
+        .route("/auth/handoff/exchange", post(exchange_handoff))
+        .route("/unique-username/username-suggestions-unauthed", get(username_suggestion))
+        .route("/unique-username/username-attempt-unauthed", post(username_attempt))
 }
 
 async fn no_content_handler() -> Response {
@@ -386,3 +390,99 @@ impl axum::extract::OptionalFromRequestParts<State> for Auth {
     }
 }
 
+
+/// The caller's address as the reverse proxy reports it (empty when there is none).
+fn client_ip(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("").trim().to_string())
+        .unwrap_or_default()
+}
+
+fn sha256_hex(s: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Deserialize)]
+struct HandoffBody {
+    key: String,
+}
+
+/// POST /auth/handoff: a one-time token another client can trade for a login.
+async fn create_handoff(AxState(state): AxState<State>, Auth(me): Auth, headers: axum::http::HeaderMap, Json(b): Json<HandoffBody>) -> ApiResult<Json<Value>> {
+    if me.bot {
+        return Err(ApiError::coded(axum::http::StatusCode::FORBIDDEN, 20001, "Bots cannot use this endpoint"));
+    }
+    if b.key.is_empty() || b.key.len() > 128 {
+        return Err(ApiError::field("key", "BASE_TYPE_BAD_LENGTH", "Must be between 1 and 128 in length."));
+    }
+    let token: String = {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        (0..48).map(|_| rng.sample(rand::distributions::Alphanumeric) as char).collect()
+    };
+    sqlx::query("DELETE FROM auth_handoffs WHERE expires_at < now()").execute(&state.db).await?;
+    sqlx::query("INSERT INTO auth_handoffs (token_hash, key, user_id, ip, expires_at) VALUES ($1, $2, $3, $4, now() + interval '5 minutes')")
+        .bind(sha256_hex(&token))
+        .bind(&b.key)
+        .bind(me.id)
+        .bind(client_ip(&headers))
+        .execute(&state.db)
+        .await?;
+    Ok(Json(json!({"handoff_token": token})))
+}
+
+#[derive(Deserialize)]
+struct ExchangeBody {
+    key: String,
+    handoff_token: String,
+}
+
+/// POST /auth/handoff/exchange: trades a handoff token (once, same address, same key) for a login token.
+async fn exchange_handoff(AxState(state): AxState<State>, headers: axum::http::HeaderMap, Json(b): Json<ExchangeBody>) -> ApiResult<Json<Value>> {
+    let row: Option<(String, i64, String)> = sqlx::query_as(
+        "DELETE FROM auth_handoffs WHERE token_hash = $1 AND expires_at > now() RETURNING key, user_id, ip",
+    )
+    .bind(sha256_hex(&b.handoff_token))
+    .fetch_optional(&state.db)
+    .await?;
+    let invalid = || ApiError::field("handoff_token", "INVALID_HANDOFF_TOKEN", "Invalid handoff token.");
+    let (key, uid, ip) = row.ok_or_else(invalid)?;
+    if key != b.key || ip != client_ip(&headers) {
+        return Err(invalid());
+    }
+    let user = crate::db::user(&state.db, uid).await?.filter(|u| !u.disabled && !u.deleted).ok_or_else(invalid)?;
+    let token = crate::auth::create_token(&state.cfg.security.token_secret, uid, Utc::now().timestamp());
+    Ok(Json(json!({"token": token, "user": user.public_json()})))
+}
+
+#[derive(Deserialize)]
+struct SuggestQuery {
+    global_name: Option<String>,
+}
+
+async fn username_suggestion(AxState(state): AxState<State>, axum::extract::Query(q): axum::extract::Query<SuggestQuery>) -> ApiResult<Json<Value>> {
+    let base = q.global_name.filter(|g| !g.trim().is_empty()).unwrap_or_else(|| "user".into());
+    for _ in 0..8 {
+        let name = suggest_username(&base);
+        if !crate::db::username_taken(&state.db, &name).await? {
+            return Ok(Json(json!({"username": name})));
+        }
+    }
+    Ok(Json(json!({"username": suggest_username("user")})))
+}
+
+#[derive(Deserialize)]
+struct AttemptBody {
+    username: String,
+}
+
+async fn username_attempt(AxState(state): AxState<State>, Json(b): Json<AttemptBody>) -> ApiResult<Json<Value>> {
+    let name = b.username.trim().to_string();
+    let mut errs = FormErrors::default();
+    validate_username(&name, 2, 32, &mut errs, "username");
+    errs.into_result()?;
+    Ok(Json(json!({"taken": crate::db::username_taken(&state.db, &name).await?})))
+}

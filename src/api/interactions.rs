@@ -197,6 +197,10 @@ pub struct InteractionRow {
 
 const IX_COLUMNS: &str = "id, application_id, type, token, user_id, guild_id, channel_id, context, nonce, source_message_id, data, callback_type, response_message_id, modal, created_at";
 
+pub async fn lookup(state: &State, id: i64) -> ApiResult<Option<InteractionRow>> {
+    by_id(state, id).await
+}
+
 async fn by_id(state: &State, id: i64) -> ApiResult<Option<InteractionRow>> {
     Ok(sqlx::query_as::<_, InteractionRow>(&format!("SELECT {IX_COLUMNS} FROM interactions WHERE id = $1")).bind(id).fetch_optional(&state.db).await?)
 }

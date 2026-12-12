@@ -1087,6 +1087,18 @@ async fn commands_of(state: &State, app_id: i64, gid: Option<i64>) -> ApiResult<
         .await?)
 }
 
+/// A command by name, preferring the guild's own over the global one.
+pub async fn command_by_name(state: &State, app: i64, guild_id: Option<i64>, name: &str) -> ApiResult<Option<CommandRow>> {
+    Ok(sqlx::query_as::<_, CommandRow>(&format!(
+        "SELECT {CMD_COLUMNS} FROM application_commands WHERE application_id = $1 AND name = $3 AND (guild_id IS NULL OR guild_id = $2) ORDER BY guild_id NULLS LAST LIMIT 1"
+    ))
+    .bind(app)
+    .bind(guild_id)
+    .bind(name)
+    .fetch_optional(&state.db)
+    .await?)
+}
+
 pub async fn command(state: &State, id: i64) -> ApiResult<Option<CommandRow>> {
     Ok(sqlx::query_as::<_, CommandRow>(&format!("SELECT {CMD_COLUMNS} FROM application_commands WHERE id = $1")).bind(id).fetch_optional(&state.db).await?)
 }

@@ -2811,6 +2811,12 @@ async fn applications_commands_and_interactions() {
     assert_eq!(reply["interaction_metadata"]["user"]["id"], json!(b_id));
     assert_eq!(reply["author"]["id"], app["bot"]["id"]);
     let reply_id = reply["id"].as_str().unwrap().to_string();
+    let (st, idata) = s.get(&format!("/channels/{ch}/messages/{reply_id}/interaction-data"), &a).await;
+    assert_eq!(st, 200, "{idata}");
+    assert_eq!((idata["name"].clone(), idata["application_command"]["id"].clone()), (json!("echo"), json!(cmd_id)));
+    assert_eq!(idata["options"][0]["value"], "hello");
+    let (st, _) = s.get(&format!("/channels/{ch}/messages/{}/interaction-data", ch), &a).await;
+    assert_eq!(st, 404);
     let (st, e) = s.req(M::POST, &cb, None, Some(json!({"type": 4, "data": {"content": "again"}}))).await;
     assert_eq!((st, e["code"].clone()), (StatusCode::BAD_REQUEST, json!(40060)));
 
@@ -4159,4 +4165,62 @@ async fn member_profile_onboarding_and_server_guide() {
     assert_eq!(st, 403);
     let (st, t) = s.get(&format!("/guilds/{gid}/top-games"), &a).await;
     assert_eq!((st.as_u16(), t), (200, json!({"top_games": []})));
+}
+
+#[tokio::test]
+async fn greet_summaries_handoff_and_signup_usernames() {
+    use base64::Engine;
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("gr_owner").await;
+    let (b, b_id) = s.user("gr_member").await;
+    let (gid, ch) = s.guild(&a).await;
+    let png = base64::engine::general_purpose::STANDARD.decode(PNG_1X1).unwrap();
+    let form = reqwest::multipart::Form::new().text("name", "wave").text("tags", "wave")
+        .part("file", reqwest::multipart::Part::bytes(png).file_name("wave.png").mime_str("image/png").unwrap());
+    let r = s.http.post(format!("{}/api/v9/guilds/{gid}/stickers", s.api)).header("Authorization", &a).multipart(form).send().await.unwrap();
+    let sid = r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string();
+    s.join(&a, &ch, &b).await;
+
+    // Greeting the join message works; greeting an ordinary message doesn't.
+    let (_, hist) = s.get(&format!("/channels/{ch}/messages?limit=5"), &a).await;
+    let join = hist.as_array().unwrap().iter().find(|m| m["type"] == 7 && m["author"]["id"] == json!(b_id)).cloned().expect("join message");
+    let (st, m) = s.post(&format!("/channels/{ch}/greet"), &a, json!({"sticker_ids": [sid], "message_reference": {"message_id": join["id"]}})).await;
+    assert_eq!(st, 200, "{m}");
+    assert_eq!((m["sticker_items"][0]["id"].clone(), m["message_reference"]["message_id"].clone()), (json!(sid), join["id"].clone()));
+    let (_, plain) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "hi"})).await;
+    let (st, _) = s.post(&format!("/channels/{ch}/greet"), &a, json!({"sticker_ids": [sid], "message_reference": {"message_id": plain["id"]}})).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.post(&format!("/channels/{ch}/greet"), &a, json!({"sticker_ids": []})).await;
+    assert_eq!(st, 400);
+
+    // Summaries are always empty here.
+    let (st, v) = s.get(&format!("/channels/{ch}/summaries"), &b).await;
+    assert_eq!((st.as_u16(), v), (200, json!({"summaries": []})));
+
+    // Handoff: once, with the same key.
+    let (st, h) = s.post("/auth/handoff", &b, json!({"key": "k1"})).await;
+    assert_eq!(st, 200, "{h}");
+    let ht = h["handoff_token"].as_str().unwrap().to_string();
+    let (st, _) = s.req(M::POST, "/auth/handoff/exchange", None, Some(json!({"key": "other", "handoff_token": ht}))).await;
+    assert_eq!(st, 400);
+    let (_, h) = s.post("/auth/handoff", &b, json!({"key": "k2"})).await;
+    let ht = h["handoff_token"].as_str().unwrap().to_string();
+    let (st, x) = s.req(M::POST, "/auth/handoff/exchange", None, Some(json!({"key": "k2", "handoff_token": ht}))).await;
+    assert_eq!(st, 200, "{x}");
+    assert_eq!(x["user"]["id"], json!(b_id));
+    let (st, me) = s.get("/users/@me", x["token"].as_str().unwrap()).await;
+    assert_eq!((st.as_u16(), me["id"].clone()), (200, json!(b_id)));
+    let (st, _) = s.req(M::POST, "/auth/handoff/exchange", None, Some(json!({"key": "k2", "handoff_token": ht}))).await;
+    assert_eq!(st, 400);
+
+    // Signing up: suggestions and availability without an account.
+    let (st, sug) = s.req(M::GET, "/unique-username/username-suggestions-unauthed?global_name=Cool%20Person", None, None).await;
+    assert_eq!(st, 200);
+    assert!(sug["username"].as_str().unwrap().starts_with("coolperson"), "{sug}");
+    let (_, bme) = s.get("/users/@me", &b).await;
+    let (_, t) = s.req(M::POST, "/unique-username/username-attempt-unauthed", None, Some(json!({"username": bme["username"]}))).await;
+    assert_eq!(t["taken"], true);
+    let (_, t) = s.req(M::POST, "/unique-username/username-attempt-unauthed", None, Some(json!({"username": "nobody_has_this"}))).await;
+    assert_eq!(t["taken"], false);
 }

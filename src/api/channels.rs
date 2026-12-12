@@ -33,6 +33,10 @@ pub fn routes() -> Router<State> {
         .route("/users/{user_id}/messages/{message_id}", patch(edit_dm_message).delete(delete_dm_message))
         .route("/users/@me/channels/bulk-leave", post(bulk_leave))
         .route("/channels/recipients/@me/batch-reject", put(batch_reject))
+        .route("/channels/{channel_id}/greet", post(greet))
+        .route("/channels/{channel_id}/messages/{message_id}/interaction-data", get(interaction_data))
+        .route("/channels/{channel_id}/summaries", get(summaries))
+        .route("/channels/{channel_id}/summaries/{summary_id}", axum::routing::delete(delete_summary))
         .route("/users/@me/message-requests/supplemental-data", get(supplemental_data))
         .route("/channels/{channel_id}/attachments", post(super::uploads::request_slots))
         .route("/attachments/{*name}", axum::routing::delete(super::uploads::cancel))
@@ -413,7 +417,7 @@ pub(crate) struct AllowedMentions {
     pub replied_user: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct CreateMessage {
     #[serde(default)]
     content: Option<String>,
@@ -1350,4 +1354,128 @@ mod tests {
         let m = parse_mentions("no pings here");
         assert_eq!(m, Mentions::default());
     }
+}
+
+#[derive(Deserialize)]
+struct Greet {
+    sticker_ids: Vec<String>,
+    #[serde(default)]
+    allowed_mentions: Option<AllowedMentions>,
+    #[serde(default)]
+    message_reference: Option<Value>,
+}
+
+/// A sticker "wave" in a DM, or as a reply to a member-join system message.
+async fn greet(
+    AxState(state): AxState<State>,
+    Auth(me): Auth,
+    Path(channel_id): Path<String>,
+    Json(b): Json<Greet>,
+) -> ApiResult<Json<Value>> {
+    if b.sticker_ids.len() != 1 {
+        return Err(ApiError::field("sticker_ids", "BASE_TYPE_BAD_LENGTH", "Must be between 1 and 1 in length."));
+    }
+    let a = channel_access(&state, &channel_id, me.id).await?;
+    let is_dm = a.ch.kind == channel_type::DM || a.ch.kind == channel_type::GROUP_DM;
+    if !is_dm {
+        let reply_to = b.message_reference.as_ref().and_then(|r| r["message_id"].as_str()).and_then(|m| m.parse::<i64>().ok());
+        let target = match reply_to {
+            Some(mid) => state.messages.get(a.ch.id, mid).await?,
+            None => None,
+        };
+        if !target.is_some_and(|m| m.kind == 7) {
+            return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50024, "Cannot execute action on this channel type"));
+        }
+    }
+    let body = CreateMessage {
+        sticker_ids: Some(b.sticker_ids),
+        allowed_mentions: b.allowed_mentions,
+        message_reference: b.message_reference,
+        ..Default::default()
+    };
+    create_message(AxState(state), Auth(me), Path(channel_id), super::uploads::MessageBody { payload: body, files: vec![] }).await
+}
+
+/// The command, its name and options behind a message an interaction created.
+async fn interaction_data(
+    AxState(state): AxState<State>,
+    Auth(me): Auth,
+    Path((channel_id, message_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let a = channel_access(&state, &channel_id, me.id).await?;
+    if a.ch.guild_id.is_some() && a.perms & perm::READ_MESSAGE_HISTORY == 0 {
+        return Err(ApiError::missing_permissions());
+    }
+    let mid = parse_id("message_id", &message_id)?;
+    let m = state.messages.get(a.ch.id, mid).await?.ok_or_else(ApiError::unknown_message)?;
+    let extra = m.extra.as_ref().map(|e| e.0.clone()).unwrap_or(Value::Null);
+    let meta = &extra["interaction_metadata"];
+    let ix_id = meta["id"].as_str().and_then(|s| s.parse::<i64>().ok()).ok_or_else(unknown_interaction)?;
+    let app_id = extra["application_id"].as_str().and_then(|s| s.parse::<i64>().ok());
+    // The interaction row only lives as long as its token; after that the message's metadata is all there is.
+    let (kind, name, cmd_id, options) = match super::interactions::lookup(&state, ix_id).await? {
+        Some(ix) => (
+            ix.kind,
+            ix.data.0["name"].as_str().unwrap_or("").to_string(),
+            ix.data.0["id"].as_str().and_then(|s| s.parse::<i64>().ok()),
+            ix.data.0.get("options").cloned(),
+        ),
+        None => (meta["type"].as_i64().unwrap_or(2) as i16, meta["name"].as_str().unwrap_or("").to_string(), None, None),
+    };
+    if name.is_empty() {
+        return Err(unknown_interaction());
+    }
+    let cmd = match cmd_id {
+        Some(id) => super::applications::command(&state, id).await?,
+        None => match app_id {
+            Some(app) => {
+                let root = name.split(' ').next().unwrap_or("").to_string();
+                super::applications::command_by_name(&state, app, a.ch.guild_id, &root).await?
+            }
+            None => None,
+        },
+    };
+    let mut full = name.clone();
+    let mut opts = options.clone().unwrap_or(Value::Null);
+    // Subcommand groups and subcommands become part of the name.
+    while let Some(first) = opts.as_array().and_then(|o| o.first()).cloned() {
+        if matches!(first["type"].as_i64(), Some(1) | Some(2)) {
+            full.push(' ');
+            full.push_str(first["name"].as_str().unwrap_or(""));
+            opts = first.get("options").cloned().unwrap_or(Value::Null);
+        } else {
+            break;
+        }
+    }
+    let mut v = json!({
+        "id": ix_id.to_string(),
+        "type": kind,
+        "name": full,
+        "application_command": cmd.map(|c| c.json(false)),
+    });
+    if let Some(o) = options {
+        v["options"] = o;
+    }
+    Ok(Json(v))
+}
+
+fn unknown_interaction() -> ApiError {
+    ApiError::coded(StatusCode::NOT_FOUND, 10062, "Unknown interaction")
+}
+
+/// Conversation summaries are written by a language model on Discord; none are made here.
+async fn summaries(AxState(state): AxState<State>, Auth(me): Auth, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {
+    let a = channel_access(&state, &channel_id, me.id).await?;
+    if a.ch.guild_id.is_some() && a.perms & perm::READ_MESSAGE_HISTORY == 0 {
+        return Err(ApiError::missing_permissions());
+    }
+    Ok(Json(json!({"summaries": []})))
+}
+
+async fn delete_summary(AxState(state): AxState<State>, Auth(me): Auth, Path((channel_id, _)): Path<(String, String)>) -> ApiResult<Response> {
+    let a = channel_access(&state, &channel_id, me.id).await?;
+    if a.ch.guild_id.is_some() && a.perms & perm::MANAGE_MESSAGES == 0 {
+        return Err(ApiError::missing_permissions());
+    }
+    Err(ApiError::coded(StatusCode::NOT_FOUND, 10000, "Unknown summary"))
 }
