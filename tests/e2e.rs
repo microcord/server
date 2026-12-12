@@ -868,6 +868,27 @@ async fn webhooks_and_audit_log() {
     assert_eq!(m["mention_everyone"], true);
     assert_eq!(m["mentions"][0]["id"], b_id);
     let mid = m["id"].as_str().unwrap().to_string();
+    // wait=1 works too (discord.py sends it), and posting into a thread of the hook's channel.
+    let (st, t) = s.post(&format!("/channels/{ch}/threads"), &a, json!({"name": "hook thread", "type": 11})).await;
+    assert_eq!(st, 200, "{t}");
+    let tid = t["id"].as_str().unwrap().to_string();
+    let r = s.http.post(format!("{url}?wait=1&thread_id={tid}")).json(&json!({"content": "in the thread"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let tm: Value = r.json().await.unwrap();
+    assert_eq!(tm["channel_id"], tid);
+    let r = s.http.get(format!("{url}/messages/{}?thread_id={tid}", tm["id"].as_str().unwrap())).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = s.http.get(format!("{url}/messages/{}", tm["id"].as_str().unwrap())).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let (_, t2) = s.get(&format!("/channels/{tid}"), &a).await;
+    assert_eq!(t2["message_count"], 1, "{t2}");
+    // A thread that isn't under the hook's channel is unknown; bad flags get Discord's error shape.
+    let r = s.http.post(format!("{url}?thread_id={ch}")).json(&json!({"content": "x"})).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let r = s.http.post(format!("{url}?wait=maybe")).json(&json!({"content": "x"})).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["code"], 50035);
     // Wrong token.
     let r = s.http.post(format!("{}/api/v9/webhooks/{hid}/nottoken", s.api)).json(&json!({"content": "x"})).send().await.unwrap();
     assert_eq!(r.status(), 401);

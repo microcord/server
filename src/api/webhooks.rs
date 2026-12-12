@@ -374,11 +374,8 @@ async fn execute(
     body: super::uploads::MessageBody<Execute>,
 ) -> ApiResult<Response> {
     let h = hook_by_token(&state, &id, &token).await?;
-    if q.thread_id.is_some() {
-        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 220001, "Webhooks can only post into threads of their own channel"));
-    }
     let b = body.payload;
-    let ch = crate::db::channel(&state.db, h.channel_id).await?.ok_or_else(ApiError::unknown_channel)?;
+    let ch = target_channel(&state, &h, q.thread_id.as_deref()).await?;
     let content = b.content.clone().unwrap_or_default();
     if content.chars().count() > state.cfg.limits.message_length {
         return Err(ApiError::field("content", "BASE_TYPE_MAX_LENGTH", format!("Must be {} or fewer in length.", state.cfg.limits.message_length)));
@@ -441,6 +438,9 @@ async fn execute(
     event["guild_id"] = json!(h.guild_id.to_string());
     let target = crate::bus::Target::Guild { guild_id: h.guild_id, channel_id: Some(ch.id) };
     state.dispatch(target.clone(), "MESSAGE_CREATE", event);
+    if ch.parent_id == Some(h.channel_id) {
+        super::threads::count_message(&state, &ch).await?;
+    }
     crate::unfurl::spawn(&state, target, Some(h.guild_id), ch.id, row.id, row.content.clone(), row.flags as i64);
     if q.wait.unwrap_or(false) {
         Ok(Json(v).into_response())
@@ -449,17 +449,45 @@ async fn execute(
     }
 }
 
-async fn own_message(state: &State, h: &WebhookRow, message_id: &str) -> ApiResult<crate::models::MessageRow> {
+/// The webhook's own channel, or one of its public threads when `thread_id` is given.
+async fn target_channel(state: &State, h: &WebhookRow, thread_id: Option<&str>) -> ApiResult<crate::models::ChannelRow> {
+    let Some(tid) = thread_id else {
+        let ch = crate::db::channel(&state.db, h.channel_id).await?.ok_or_else(ApiError::unknown_channel)?;
+        if ch.kind == 15 || ch.kind == 16 {
+            return Err(ApiError::coded(StatusCode::BAD_REQUEST, 220001, "Webhooks posted to forum channels must have a thread_name or thread_id"));
+        }
+        return Ok(ch);
+    };
+    let t = crate::db::channel(&state.db, parse_id("thread_id", tid)?)
+        .await?
+        .filter(|t| t.parent_id == Some(h.channel_id) && matches!(t.kind, 10 | 11))
+        .ok_or_else(ApiError::unknown_channel)?;
+    if t.locked {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50083, "Thread is archived"));
+    }
+    Ok(t)
+}
+
+#[derive(Deserialize, Default)]
+struct ThreadQuery {
+    thread_id: Option<String>,
+}
+
+async fn own_message(state: &State, h: &WebhookRow, message_id: &str, thread_id: Option<&str>) -> ApiResult<crate::models::MessageRow> {
     if message_id == "@original" {
         return Err(ApiError::unknown_message());
     }
     let mid = parse_id("message_id", message_id)?;
-    state.messages.get(h.channel_id, mid).await?.filter(|m| m.webhook_id == Some(h.id)).ok_or_else(ApiError::unknown_message)
+    let channel_id = match thread_id {
+        Some(t) => target_channel(state, h, Some(t)).await?.id,
+        None => h.channel_id,
+    };
+    state.messages.get(channel_id, mid).await?.filter(|m| m.webhook_id == Some(h.id)).ok_or_else(ApiError::unknown_message)
 }
 
-async fn get_message(AxState(state): AxState<State>, Path((id, token, mid)): Path<(String, String, String)>) -> ApiResult<Json<Value>> {
+async fn get_message(AxState(state): AxState<State>, Path((id, token, mid)): Path<(String, String, String)>, Query(q): Query<ThreadQuery>) -> ApiResult<Json<Value>> {
     let h = hook_by_token(&state, &id, &token).await?;
-    let m = own_message(&state, &h, &mid).await?;
+    let m = own_message(&state, &h, &mid, q.thread_id.as_deref()).await?;
     Ok(Json(crate::views::messages_json(&state, std::slice::from_ref(&m)).await?.remove(0)))
 }
 
@@ -478,10 +506,11 @@ struct EditWebhookMessage {
 async fn edit_message(
     AxState(state): AxState<State>,
     Path((id, token, mid)): Path<(String, String, String)>,
+    Query(q): Query<ThreadQuery>,
     body: super::uploads::MessageBody<EditWebhookMessage>,
 ) -> ApiResult<Json<Value>> {
     let h = hook_by_token(&state, &id, &token).await?;
-    let m = own_message(&state, &h, &mid).await?;
+    let m = own_message(&state, &h, &mid, q.thread_id.as_deref()).await?;
     let b = body.payload;
     let content = b.content.map(|c| c.unwrap_or_default());
     if content.as_ref().is_some_and(|c| c.chars().count() > state.cfg.limits.message_length) {
@@ -526,11 +555,14 @@ async fn edit_message(
     Ok(Json(v))
 }
 
-async fn delete_message(AxState(state): AxState<State>, Path((id, token, mid)): Path<(String, String, String)>) -> ApiResult<Response> {
+async fn delete_message(AxState(state): AxState<State>, Path((id, token, mid)): Path<(String, String, String)>, Query(q): Query<ThreadQuery>) -> ApiResult<Response> {
     let h = hook_by_token(&state, &id, &token).await?;
-    let m = own_message(&state, &h, &mid).await?;
+    let m = own_message(&state, &h, &mid, q.thread_id.as_deref()).await?;
     state.messages.delete(m.channel_id, m.id).await?;
     sqlx::query("DELETE FROM reactions WHERE message_id = $1").bind(m.id).execute(&state.db).await?;
+    if m.channel_id != h.channel_id {
+        super::threads::on_message_deleted(&state, m.channel_id, 1).await?;
+    }
     super::uploads::delete_files(&state, m.channel_id, m.attachments.0.as_array().map(|v| v.as_slice()).unwrap_or(&[])).await;
     state.dispatch(
         crate::bus::Target::Guild { guild_id: h.guild_id, channel_id: Some(m.channel_id) },

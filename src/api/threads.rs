@@ -393,6 +393,13 @@ async fn forum_post(
 /// Called after a message is posted in a thread: counts it, reopens an archived
 /// thread, and adds the author as a member.
 pub async fn on_message(state: &State, t: &ChannelRow, author: i64) -> ApiResult<()> {
+    count_message(state, t).await?;
+    join(state, t, author).await?;
+    Ok(())
+}
+
+/// Counts a new message in a thread and unarchives it. Webhooks use this alone: they never join.
+pub async fn count_message(state: &State, t: &ChannelRow) -> ApiResult<()> {
     sqlx::query("UPDATE channels SET message_count = message_count + 1, total_message_sent = total_message_sent + 1, archived = FALSE WHERE id = $1")
         .bind(t.id)
         .execute(&state.db)
@@ -401,7 +408,6 @@ pub async fn on_message(state: &State, t: &ChannelRow, author: i64) -> ApiResult
         let t = reload(state, t.id).await?;
         state.dispatch(target(&t), "THREAD_UPDATE", with_guild(&t));
     }
-    join(state, t, author).await?;
     Ok(())
 }
 
