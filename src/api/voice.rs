@@ -90,7 +90,32 @@ async fn announce(state: &State, mut v: Value, guild_id: i64, user_id: i64) -> A
         v["member"] = m.json(u.as_ref());
     }
     state.dispatch_guild(guild_id, "VOICE_STATE_UPDATE", v);
+    session_times(state, guild_id).await?;
     super::stage::end_empty(state, guild_id).await
+}
+
+/// A voice channel's session starts when someone joins it empty and ends when the
+/// last one leaves; tell the guild about each change.
+async fn session_times(state: &State, guild_id: i64) -> ApiResult<()> {
+    let changed: Vec<(i64, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        "WITH cur AS (
+             SELECT c.id, c.voice_started_at AS old, EXISTS (SELECT 1 FROM voice_states v WHERE v.channel_id = c.id) AS busy
+             FROM channels c WHERE c.guild_id = $1 AND c.type IN (2, 13))
+         UPDATE channels c SET voice_started_at = CASE WHEN cur.busy THEN coalesce(cur.old, now()) END
+         FROM cur WHERE c.id = cur.id AND (cur.old IS NULL) = cur.busy
+         RETURNING c.id, c.voice_started_at",
+    )
+    .bind(guild_id)
+    .fetch_all(&state.db)
+    .await?;
+    for (id, at) in changed {
+        state.dispatch_guild(
+            guild_id,
+            "VOICE_CHANNEL_START_TIME_UPDATE",
+            json!({"id": id.to_string(), "guild_id": guild_id.to_string(), "voice_start_time": at.map(|t| t.timestamp())}),
+        );
+    }
+    Ok(())
 }
 
 /// The voice state a user leaves behind: channel_id null.

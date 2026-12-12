@@ -49,10 +49,14 @@ pub mod op {
     pub const WATCH_STREAM: u64 = 20;
     pub const PING_STREAM: u64 = 21;
     pub const SET_STREAM_PAUSED: u64 = 22;
+    pub const REMOTE_COMMAND: u64 = 29;
+    pub const REQUEST_DELETED_ENTITY_IDS: u64 = 30;
     pub const REQUEST_SOUNDBOARD_SOUNDS: u64 = 31;
     pub const REQUEST_LAST_MESSAGES: u64 = 34;
     pub const REQUEST_CHANNEL_STATUSES: u64 = 36;
+    pub const SEARCH_RECENT_MEMBERS: u64 = 35;
     pub const GUILD_SUBSCRIPTIONS_BULK: u64 = 37;
+    pub const GUILD_CHANNELS_RESYNC: u64 = 38;
     pub const REQUEST_CHANNEL_MEMBER_COUNT: u64 = 39;
     pub const QOS_HEARTBEAT: u64 = 40;
     pub const REQUEST_CHANNEL_INFO: u64 = 43;
@@ -127,6 +131,9 @@ pub struct Session {
     info: StdMutex<SessionInfo>,
     /// When this session last asked for a guild's whole member list (opcode 8).
     full_member_requests: StdMutex<HashMap<i64, Instant>>,
+    /// Reactions by others held back to send together (DEBOUNCE_MESSAGE_REACTIONS),
+    /// per (channel, message).
+    reactions: StdMutex<HashMap<(String, String), Vec<Value>>>,
 }
 
 #[derive(Clone)]
@@ -148,6 +155,7 @@ impl Session {
             handed_off: AtomicBool::new(false),
             close_notify: Notify::new(),
             full_member_requests: StdMutex::new(HashMap::new()),
+            reactions: StdMutex::new(HashMap::new()),
             info: StdMutex::new(SessionInfo { client_info: json!({"client": "web", "os": "unknown", "version": 0}), status: "online".into(), activities: json!([]) }),
         }
     }
@@ -434,7 +442,21 @@ impl Conn {
                     subscribe(&self.state, &s, gid, &d).await;
                 }
             }
-            op::REQUEST_SOUNDBOARD_SOUNDS | op::REQUEST_LAST_MESSAGES | op::REQUEST_CHANNEL_STATUSES | op::REQUEST_CHANNEL_MEMBER_COUNT | op::REQUEST_CHANNEL_INFO => {
+            op::REMOTE_COMMAND => {
+                // Delivered to the user's session with that ID, on whichever node holds it.
+                let s = self.session()?.clone();
+                if d.get("target_session_id").and_then(|v| v.as_str()).is_some() {
+                    self.state.dispatch(Target::User(s.user_id), "REMOTE_COMMAND", d);
+                }
+            }
+            op::REQUEST_SOUNDBOARD_SOUNDS
+            | op::REQUEST_LAST_MESSAGES
+            | op::REQUEST_CHANNEL_STATUSES
+            | op::REQUEST_CHANNEL_MEMBER_COUNT
+            | op::REQUEST_CHANNEL_INFO
+            | op::REQUEST_DELETED_ENTITY_IDS
+            | op::SEARCH_RECENT_MEMBERS
+            | op::GUILD_CHANNELS_RESYNC => {
                 let s = self.session()?.clone();
                 match crate::api::extras::gateway_request(&self.state, s.user_id, opcode, &d).await {
                     Ok(events) => {
@@ -891,6 +913,15 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
     } else {
         (*ev.data).clone()
     };
+    // A remote command is for one session only.
+    if name == "REMOTE_COMMAND" && data.get("target_session_id").and_then(|v| v.as_str()) != Some(sess.id.as_str()) {
+        return;
+    }
+    // Others' reactions arrive together once they settle.
+    if name == "MESSAGE_REACTION_ADD" && sess.caps.has(Caps::DEBOUNCE_MESSAGE_REACTIONS) && data["user_id"].as_str() != Some(uid.to_string().as_str()) {
+        debounce_reaction(state, sess, data);
+        return;
+    }
     // Don't echo a user's own presence back as a guild presence update.
     if !(name == "PRESENCE_UPDATE" && data["user"]["id"].as_str() == Some(&uid.to_string())) {
         sess.push(name, data, cap).await;
@@ -974,6 +1005,49 @@ pub async fn thread_list_sync(state: &State, gid: i64, user_id: i64, channel_ids
 async fn send_chunk(state: &State, sess: &Session, gid: i64, ids: &[i64], nonce: Option<&Value>, presences: bool) {
     let Ok(members) = crate::db::members_by_ids(&state.db, gid, ids).await else { return };
     chunk_from(state, sess, gid, members, ids, nonce, presences).await;
+}
+
+fn debounce_reaction(state: &State, sess: &Arc<Session>, d: Value) {
+    let key = (d["channel_id"].as_str().unwrap_or_default().to_string(), d["message_id"].as_str().unwrap_or_default().to_string());
+    let first = {
+        let mut p = sess.reactions.lock().unwrap();
+        let list = p.entry(key.clone()).or_default();
+        list.push(d);
+        list.len() == 1
+    };
+    if !first {
+        return;
+    }
+    let (state, sess) = (state.clone(), sess.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(state.cfg.gateway.reaction_debounce_ms)).await;
+        let Some(list) = sess.reactions.lock().unwrap().remove(&key) else { return };
+        let cap = state.cfg.gateway.resume_buffer;
+        if list.len() == 1 {
+            let one = list.into_iter().next().unwrap();
+            sess.push("MESSAGE_REACTION_ADD", one, cap).await;
+            return;
+        }
+        // One entry per emoji, with everyone who used it.
+        let mut groups: Vec<(Value, Vec<Value>)> = vec![];
+        for r in &list {
+            let emoji = json!({"id": r["emoji"]["id"], "name": r["emoji"]["name"]});
+            let user = r["user_id"].clone();
+            match groups.iter_mut().find(|(e, _)| *e == emoji) {
+                Some((_, users)) => users.push(user),
+                None => groups.push((emoji, vec![user])),
+            }
+        }
+        let mut v = json!({
+            "channel_id": key.0,
+            "message_id": key.1,
+            "reactions": groups.into_iter().map(|(emoji, users)| json!({"users": users, "emoji": emoji})).collect::<Vec<_>>(),
+        });
+        if let Some(g) = list[0].get("guild_id") {
+            v["guild_id"] = g.clone();
+        }
+        sess.push("MESSAGE_REACTION_ADD_MANY", v, cap).await;
+    });
 }
 
 async fn chunk_from(

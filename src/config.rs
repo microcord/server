@@ -133,6 +133,9 @@ pub struct GatewayConfig {
     /// A session may ask for a guild's whole member list (opcode 8, empty query) once
     /// per this many seconds; sooner requests get RATE_LIMITED.
     pub full_member_request_secs: u64,
+    /// With DEBOUNCE_MESSAGE_REACTIONS, others' reactions on a message are held this
+    /// long and sent together as MESSAGE_REACTION_ADD_MANY.
+    pub reaction_debounce_ms: u64,
 }
 
 impl Default for GatewayConfig {
@@ -146,6 +149,7 @@ impl Default for GatewayConfig {
             max_large_threshold: 250,
             identify_timeout_secs: 30,
             full_member_request_secs: 30,
+            reaction_debounce_ms: 1000,
         }
     }
 }

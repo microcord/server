@@ -3324,3 +3324,94 @@ async fn automod_spam_presets_raids_and_quarantine() {
 
 #[path = "support/dave.rs"]
 mod dave;
+
+#[tokio::test]
+async fn gateway_requests_remote_commands_and_reaction_batches() {
+    use reqwest::Method as M;
+    let Some(s) = server_with(|c| c.gateway.reaction_debounce_ms = 300).await else { return };
+    let (a, aid) = s.user("ra").await;
+    let (b, bid) = s.user("rb").await;
+    let (c, cid) = s.user("rc").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    s.join(&a, &general, &c).await;
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    let ra = ga.identify(&a, MODERN_CAPS).await;
+    assert_ne!(MODERN_CAPS & 1 << 13, 0, "the official client debounces reactions");
+    let mut ga2 = Gw::connect(&s, "v=9&encoding=json").await;
+    let ra2 = ga2.identify(&a, MODERN_CAPS & !(1 << 13)).await;
+
+    // Opcode 29 reaches only the session it names.
+    let target = ra2["session_id"].as_str().unwrap();
+    ga.send(json!({"op": 29, "d": {"target_session_id": target, "payload": {"type": "VOICE_STATE_UPDATE", "self_mute": true}}})).await;
+    let cmd = ga2.wait("REMOTE_COMMAND").await;
+    assert_eq!((cmd["target_session_id"].clone(), cmd["payload"]["self_mute"].clone()), (json!(target), json!(true)));
+    assert!(ga.none_within(200, "REMOTE_COMMAND").await);
+    drop(ra);
+
+    // Opcode 30: only lists whose hash differs come back.
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM channels WHERE guild_id = $1 ORDER BY id").bind(gid.parse::<i64>().unwrap()).fetch_all(&s.state.db).await.unwrap();
+    let joined = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let hash = dcb::api::extras::murmur3_32(joined.as_bytes(), 0).to_string();
+    ga.send(json!({"op": 30, "d": {"guild_id": gid, "channel_ids_hash": hash, "role_ids_hash": "1", "emoji_ids_hash": "5", "sticker_ids_hash": "0"}})).await;
+    let del = ga.wait("DELETED_ENTITY_IDS").await;
+    assert!(del.get("channels").is_none(), "{del}");
+    assert_eq!(del["roles"], json!([gid]));
+    assert_eq!(del["emojis"], json!([]));
+    assert!(del.get("stickers").is_none(), "an empty list hashes to 0");
+
+    // Opcode 35: newest members first, then paging back from the earliest seen.
+    ga.send(json!({"op": 35, "d": {"guild_id": gid, "query": "", "continuation_token": null, "nonce": "n1"}})).await;
+    let chunk = ga.wait("GUILD_MEMBERS_CHUNK").await;
+    let order: Vec<&str> = chunk["members"].as_array().unwrap().iter().map(|m| m["user"]["id"].as_str().unwrap()).collect();
+    assert_eq!((order, chunk["nonce"].clone()), (vec![cid.as_str(), bid.as_str(), aid.as_str()], json!("n1")));
+    ga.send(json!({"op": 35, "d": {"guild_id": gid, "query": "", "continuation_token": bid}})).await;
+    let chunk = ga.wait("GUILD_MEMBERS_CHUNK").await;
+    assert_eq!(chunk["members"].as_array().unwrap().len(), 1);
+    assert_eq!(chunk["members"][0]["user"]["id"], aid.as_str());
+    ga.send(json!({"op": 35, "d": {"guild_id": gid, "query": "rb"}})).await;
+    assert_eq!(ga.wait("GUILD_MEMBERS_CHUNK").await["members"][0]["user"]["id"], bid.as_str());
+
+    // Opcode 38: the channels asked for that the user can see.
+    ga.send(json!({"op": 38, "d": {"guild_id": gid, "obfuscated_channel_ids": [general, "1"]}})).await;
+    let sync = ga.wait("CHANNEL_SYNC").await;
+    assert_eq!(sync["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(sync["channels"][0]["id"], general.as_str());
+
+    // A voice channel's session starts with its first member and ends with its last.
+    let (_, vc) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Hangout", "type": 2})).await;
+    let vch = vc["id"].as_str().unwrap().to_string();
+    let mut gb = Gw::connect(&s, "v=9&encoding=json").await;
+    gb.identify(&b, MODERN_CAPS).await;
+    voice_join(&mut gb, &bid, &gid, Some(&vch)).await;
+    let started = ga.wait("VOICE_CHANNEL_START_TIME_UPDATE").await;
+    assert_eq!(started["id"], vch.as_str());
+    let at = started["voice_start_time"].as_i64().expect("a start time");
+    ga.send(json!({"op": 43, "d": {"guild_id": gid, "fields": ["voice_start_time"]}})).await;
+    let info = ga.wait("CHANNEL_INFO").await;
+    let entry = info["channels"].as_array().unwrap().iter().find(|c| c["id"] == vch.as_str()).unwrap().clone();
+    assert_eq!(entry["voice_start_time"], at);
+    voice_join(&mut gb, &bid, &gid, None).await;
+    assert_eq!(ga.wait("VOICE_CHANNEL_START_TIME_UPDATE").await["voice_start_time"], Value::Null);
+
+    // Others' reactions come together for a client that asks for it; one's own stay single.
+    let (_, m) = s.post(&format!("/channels/{general}/messages"), &a, json!({"content": "react to me"})).await;
+    let mid = m["id"].as_str().unwrap();
+    for (t, e) in [(&b, "%F0%9F%91%8D"), (&c, "%F0%9F%91%8D"), (&c, "%F0%9F%94%A5")] {
+        let (st, _) = s.req(M::PUT, &format!("/channels/{general}/messages/{mid}/reactions/{e}/@me"), Some(t), None).await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+    let many = ga.wait("MESSAGE_REACTION_ADD_MANY").await;
+    assert_eq!((many["message_id"].clone(), many["guild_id"].clone()), (json!(mid), json!(gid)));
+    let r = many["reactions"].as_array().unwrap();
+    assert_eq!(r.len(), 2, "{many}");
+    assert_eq!(r[0]["users"], json!([bid, cid]));
+    assert_eq!(r[1]["emoji"]["name"], "🔥");
+    // The other session, without the capability, saw each one.
+    for _ in 0..3 {
+        ga2.wait("MESSAGE_REACTION_ADD").await;
+    }
+    let (st, _) = s.req(M::PUT, &format!("/channels/{general}/messages/{mid}/reactions/%F0%9F%94%A5/@me"), Some(&a), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(ga.wait("MESSAGE_REACTION_ADD").await["user_id"], aid.as_str());
+}

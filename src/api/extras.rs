@@ -711,7 +711,7 @@ pub async fn gateway_request(state: &State, user_id: i64, op: u64, d: &Value) ->
                 return Ok(out);
             }
             let rows: Vec<(i64, Option<String>, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
-                "SELECT c.id, c.voice_status, (SELECT min(joined_at) FROM voice_states v WHERE v.channel_id = c.id)
+                "SELECT c.id, c.voice_status, c.voice_started_at
                  FROM channels c WHERE c.guild_id = $1 AND c.type IN (2, 13)",
             )
             .bind(gid)
@@ -757,7 +757,123 @@ pub async fn gateway_request(state: &State, user_id: i64, op: u64, d: &Value) ->
             }
             out.push(("CHANNEL_MEMBER_COUNT_UPDATE", json!({"guild_id": gid.to_string(), "channel_id": cid.to_string(), "member_count": total, "presence_count": online})));
         }
+        // Get Deleted Entity IDs Not Matching Hash: the IDs of each kind whose hash differs.
+        30 => {
+            let Some(gid) = id(d.get("guild_id")) else { return Ok(out) };
+            if !member_of(gid).await {
+                return Ok(out);
+            }
+            let mut v = json!({"guild_id": gid.to_string()});
+            for (field, hash_key, sql) in [
+                ("channels", "channel_ids_hash", "SELECT id FROM channels WHERE guild_id = $1 ORDER BY id"),
+                ("roles", "role_ids_hash", "SELECT id FROM roles WHERE guild_id = $1 ORDER BY id"),
+                ("emojis", "emoji_ids_hash", "SELECT id FROM emojis WHERE guild_id = $1 ORDER BY id"),
+                ("stickers", "sticker_ids_hash", "SELECT id FROM stickers WHERE guild_id = $1 ORDER BY id"),
+            ] {
+                let ids: Vec<i64> = sqlx::query_scalar(sql).bind(gid).fetch_all(&state.db).await?;
+                let joined = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                let ours = murmur3_32(joined.as_bytes(), 0);
+                let theirs = d.get(hash_key).and_then(|h| h.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| h.as_u64()));
+                if theirs != Some(ours as u64) {
+                    v[field] = json!(ids.iter().map(|i| i.to_string()).collect::<Vec<_>>());
+                }
+            }
+            out.push(("DELETED_ENTITY_IDS", v));
+        }
+        // Search Recent Members: the newest members first, up to 10,000 back.
+        35 => {
+            let Some(gid) = id(d.get("guild_id")) else { return Ok(out) };
+            if !member_of(gid).await {
+                return Ok(out);
+            }
+            let query = d.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let after = id(d.get("continuation_token"));
+            let limit: i64 = if query.is_empty() { 1000 } else { 1 };
+            let pattern = format!("{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            let cols = crate::models::MEMBER_COLUMNS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ");
+            let members: Vec<crate::models::MemberRow> = sqlx::query_as(&format!(
+                "WITH recent AS (SELECT user_id, joined_at FROM members WHERE guild_id = $1 ORDER BY joined_at DESC, user_id DESC LIMIT 10000)
+                 SELECT {cols} FROM members m JOIN recent r ON r.user_id = m.user_id JOIN users u ON u.id = m.user_id
+                 WHERE m.guild_id = $1 AND ($2 = '%' OR u.username ILIKE $2 OR m.nick ILIKE $2 OR u.global_name ILIKE $2)
+                   AND ($3::bigint IS NULL OR (m.joined_at, m.user_id) < (SELECT joined_at, user_id FROM recent WHERE user_id = $3))
+                 ORDER BY m.joined_at DESC, m.user_id DESC LIMIT $4"
+            ))
+            .bind(gid)
+            .bind(&pattern)
+            .bind(after)
+            .bind(limit)
+            .fetch_all(&state.db)
+            .await?;
+            let ids: Vec<i64> = members.iter().map(|m| m.user_id).collect();
+            let users = crate::db::users(&state.db, &ids).await?;
+            let mut v = json!({
+                "guild_id": gid.to_string(),
+                "members": members.iter().map(|m| m.json(users.get(&m.user_id))).collect::<Vec<_>>(),
+                "chunk_index": 0,
+                "chunk_count": 1,
+                "not_found": [],
+            });
+            if let Some(n) = d.get("nonce").and_then(|n| n.as_str()).filter(|n| n.len() <= 32) {
+                v["nonce"] = json!(n);
+            }
+            out.push(("GUILD_MEMBERS_CHUNK", v));
+        }
+        // Resync Guild Channels: the asked-for channels the user can see.
+        38 => {
+            let Some(gid) = id(d.get("guild_id")) else { return Ok(out) };
+            if !member_of(gid).await {
+                return Ok(out);
+            }
+            let mut list = vec![];
+            for c in d.get("obfuscated_channel_ids").and_then(|v| v.as_array()).into_iter().flatten().take(500) {
+                let Some(cid) = id(Some(c)) else { continue };
+                if let Ok(a) = channel_access(state, &cid.to_string(), user_id).await {
+                    if a.ch.guild_id == Some(gid) {
+                        list.push(a.ch.json(true));
+                    }
+                }
+            }
+            out.push(("CHANNEL_SYNC", json!({"guild_id": gid.to_string(), "channels": list, "integrity_check": false})));
+        }
         _ => {}
     }
     Ok(out)
+}
+
+/// MurmurHash3, x86 32-bit: how clients hash their cached ID lists (opcode 30).
+pub fn murmur3_32(data: &[u8], seed: u32) -> u32 {
+    let (c1, c2) = (0xcc9e2d51u32, 0x1b873593u32);
+    let mut h = seed;
+    let chunks = data.chunks_exact(4);
+    let tail = chunks.remainder();
+    for c in chunks {
+        let mut k = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        k = k.wrapping_mul(c1).rotate_left(15).wrapping_mul(c2);
+        h ^= k;
+        h = h.rotate_left(13).wrapping_mul(5).wrapping_add(0xe6546b64);
+    }
+    let mut k = 0u32;
+    for (i, b) in tail.iter().enumerate() {
+        k |= (*b as u32) << (8 * i);
+    }
+    if !tail.is_empty() {
+        h ^= k.wrapping_mul(c1).rotate_left(15).wrapping_mul(c2);
+    }
+    h ^= data.len() as u32;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85ebca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2ae35);
+    h ^= h >> 16;
+    h
+}
+
+#[cfg(test)]
+mod murmur_tests {
+    #[test]
+    fn known_values() {
+        assert_eq!(super::murmur3_32(b"", 0), 0);
+        assert_eq!(super::murmur3_32(b"hello", 0), 0x248bfa47);
+        assert_eq!(super::murmur3_32(b"The quick brown fox jumps over the lazy dog", 0), 0x2e4ff723);
+    }
 }
