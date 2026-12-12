@@ -50,6 +50,11 @@ sha1 = "0.10"
 ciborium = "0.2"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 tower = { version = "0.5", features = ["util"] }
+dimpl = { version = "0.9", default-features = false, features = ["rust-crypto"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+ctr = "0.9"
+aes = "0.8"
+crc32fast = "1"
 
 [dev-dependencies]
 openmls = "0.9.2"

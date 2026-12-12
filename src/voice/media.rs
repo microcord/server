@@ -172,6 +172,10 @@ pub fn parse_codecs(v: Option<&Value>) -> Vec<Codec> {
             })
         })
         .collect();
+    // With no audio codec given, the server assumes Opus on payload type 120.
+    if !out.iter().any(|c| c.kind == "audio") {
+        out.push(Codec { name: "opus".into(), kind: "audio".into(), priority: 1000, payload_type: 120, rtx_payload_type: None, encode: true, decode: true });
+    }
     out.sort_by_key(|c| c.priority);
     out
 }

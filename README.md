@@ -242,6 +242,19 @@ ping is answered. `scripts/compat/dpy_voice.py`
 checks that two discord.py clients can join a channel and hear each other, and the e2e test
 `voice_camera_video_simulcast_and_codecs` covers video layers, sink wants and codecs.
 
+Browsers connect with WebRTC (Select Protocol with `protocol: "webrtc"`), as Discord's web
+client does. The client sends a cut-down SDP with its ICE credentials, DTLS fingerprint and
+RTP header extensions; the Session Description answers with an `sdp` holding the server's
+own credentials, certificate fingerprint and one host candidate on the voice UDP port. On
+that same port dcb answers ICE checks (ICE-lite), runs DTLS as the server, and protects
+media with SRTP (AES-GCM 256 or 128, or AES-CM with HMAC-SHA1). Browsers choose their own
+SSRCs and announce them with opcodes 5 and 12; dcb maps them onto the SSRCs it assigned, and
+rewrites payload types and header extension IDs, so browser and app users hear and see each
+other. The e2e test `voice_webrtc_browser_client` runs ICE, DTLS and SRTP from a test
+client, and `scripts/compat/webrtc_voice.py` has an aiortc peer and a discord.py client talk
+both ways (start dcb with `DCB__VOICE__DAVE=false` and `voice.udp_public_ip` set to a
+non-loopback address, since aiortc skips loopback candidates).
+
 ## Tests
 
 ```sh

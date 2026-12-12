@@ -4880,3 +4880,143 @@ async fn oauth2_pkce_device_flow_and_userinfo() {
     let (st, _) = s.get("/users/@me", &pbearer).await;
     assert_eq!(st, 401, "unmerging drops the tokens");
 }
+
+/// A browser-style client: STUN, DTLS-SRTP and its own SSRCs, next to a native one.
+#[tokio::test]
+async fn voice_webrtc_browser_client() {
+    use dcb::voice::{srtp, webrtc};
+    let Some(s) = server_with(|c| c.voice.rtcp_report_interval_ms = 0).await else { return };
+    let (a, aid) = s.user("rtc_a").await;
+    let (b, bid) = s.user("rtc_b").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let (_, vc) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Web", "type": 2})).await;
+    let vch = vc["id"].as_str().unwrap().to_string();
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    let sa = ga.identify(&a, MODERN_CAPS).await["session_id"].as_str().unwrap().to_string();
+    let mut gb = Gw::connect(&s, "v=9&encoding=json").await;
+    let sb = gb.identify(&b, MODERN_CAPS).await["session_id"].as_str().unwrap().to_string();
+    let (_, server_a) = voice_join(&mut ga, &aid, &gid, Some(&vch)).await;
+    let (_, server_b) = voice_join(&mut gb, &bid, &gid, Some(&vch)).await;
+    // A sends no codecs, so it gets Opus on 120.
+    let (mut va, _, _) = Vc::connect_with(&s, &server_a.unwrap(), &gid, &aid, &sa, dcb::voice::Mode::Aes256Gcm, json!({}), json!([])).await;
+
+    let server_b = server_b.unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/?v=8", s.voice)).await.unwrap();
+    Vc::recv(&mut ws, 8).await;
+    let ident = json!({"op": 0, "d": {"server_id": gid, "user_id": bid, "session_id": sb, "token": server_b["token"], "max_dave_protocol_version": 0}});
+    ws.send(Message::Text(ident.to_string().into())).await.unwrap();
+    let ready = Vc::recv(&mut ws, 2).await;
+    let b_ssrc = ready["ssrc"].as_u64().unwrap() as u32;
+
+    // The browser's offer fragment: its ICE credentials, certificate and extensions.
+    let cert = webrtc::Cert::generate().unwrap();
+    let (ufrag, pwd) = ("brws", "browserpasswordbrowser12");
+    let fragment = format!("a=extmap-allow-mixed\na=ice-ufrag:{ufrag}\na=ice-pwd:{pwd}\na=fingerprint:{}\na=extmap:3 urn:ietf:params:rtp-hdrext:ssrc-audio-level\na=rtpmap:111 opus/48000/2", cert.fingerprint);
+    let codecs = json!([{"name": "opus", "type": "audio", "priority": 1000, "payload_type": 111, "rtx_payload_type": null}]);
+    let select = json!({"op": 1, "d": {"protocol": "webrtc", "data": fragment, "sdp": fragment, "codecs": codecs}});
+    ws.send(Message::Text(select.to_string().into())).await.unwrap();
+    let desc = Vc::recv(&mut ws, 4).await;
+    assert!(desc.get("secret_key").is_none() && desc.get("mode").is_none());
+    let sdp = desc["sdp"].as_str().unwrap().to_string();
+    let line = |p: &str| sdp.lines().find_map(|l| l.strip_prefix(p)).unwrap_or_else(|| panic!("{p} missing from {sdp}")).to_string();
+    let (s_ufrag, s_pwd, fp) = (line("a=ice-ufrag:"), line("a=ice-pwd:"), line("a=fingerprint:"));
+    assert!(line("c=").starts_with("IN IP4 "));
+    let cand: Vec<String> = line("a=candidate:").split(' ').map(String::from).collect();
+    let target = format!("{}:{}", cand[4], cand[5]);
+
+    // ICE: a binding request with the server's password gets an answer.
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp.connect(&target).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    udp.send(&webrtc::stun::request(&format!("{s_ufrag}:{ufrag}"), "wrong password")).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(300), udp.recv(&mut buf)).await.is_err(), "bad password answered");
+    udp.send(&webrtc::stun::request(&format!("{s_ufrag}:{ufrag}"), &s_pwd)).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(3), udp.recv(&mut buf)).await.expect("no STUN answer").unwrap();
+    assert!(webrtc::stun::is_stun(&buf[..n]) && buf[0..2] == [1, 1]);
+
+    // DTLS as the client; the server's certificate must match its fingerprint.
+    let start = std::time::Instant::now();
+    let mut dtls = dimpl::Dtls::new_12(Arc::new(dimpl::Config::default()), cert.dtls.clone(), start);
+    dtls.set_active(true);
+    dtls.handle_timeout(start).unwrap();
+    let (mut keys, mut connected, mut server_cert) = (None, false, None);
+    let mut out = vec![0u8; 4096];
+    while !(connected && keys.is_some()) {
+        assert!(start.elapsed() < Duration::from_secs(5), "DTLS handshake timed out");
+        loop {
+            match dtls.poll_output(&mut out) {
+                dimpl::Output::Packet(p) => {
+                    udp.send(p).await.unwrap();
+                }
+                dimpl::Output::Timeout(_) => break,
+                dimpl::Output::Connected => connected = true,
+                dimpl::Output::PeerCert(c) => server_cert = Some(c.to_vec()),
+                dimpl::Output::KeyingMaterial(km, p) => keys = Some((km.to_vec(), p)),
+                _ => {}
+            }
+        }
+        match tokio::time::timeout(Duration::from_millis(50), udp.recv(&mut buf)).await {
+            Ok(n) => dtls.handle_packet(&buf[..n.unwrap()]).unwrap(),
+            Err(_) => dtls.handle_timeout(std::time::Instant::now()).unwrap(),
+        }
+    }
+    let digest = {
+        use sha2::Digest;
+        sha2::Sha256::digest(server_cert.unwrap())
+    };
+    let hex: Vec<String> = digest.iter().map(|b| format!("{b:02X}")).collect();
+    assert_eq!(fp, format!("sha-256 {}", hex.join(":")));
+    let (km, profile) = keys.unwrap();
+    let profile = match profile {
+        dimpl::SrtpProfile::AES128_CM_SHA1_80 => srtp::Profile::AesCm128Sha1_80,
+        dimpl::SrtpProfile::AEAD_AES_128_GCM => srtp::Profile::AeadAes128Gcm,
+        _ => srtp::Profile::AeadAes256Gcm,
+    };
+    let ((ck, cs), (sk, ss)) = srtp::split_material(profile, &km).unwrap();
+    let (mut tx, mut rx) = (srtp::Context::new(profile, &ck, &cs), srtp::Context::new(profile, &sk, &ss));
+
+    // The browser speaks with an SSRC of its own; A hears it as the assigned one.
+    ws.send(Message::Text(json!({"op": 5, "d": {"speaking": 1, "delay": 0, "ssrc": 777}}).to_string().into())).await.unwrap();
+    assert_eq!(Vc::recv(&mut va.ws, 5).await, json!({"user_id": bid, "ssrc": b_ssrc, "speaking": 1}));
+    // Audio level on the browser's extension id 3 arrives on the native id 1.
+    let mut pkt = vec![0x90, 111, 0, 9, 0, 0, 1, 0];
+    pkt.extend_from_slice(&777u32.to_be_bytes());
+    pkt.extend_from_slice(&[0xBE, 0xDE, 0, 1, 0x30, 0x85, 0, 0]);
+    pkt.extend_from_slice(b"browser opus");
+    udp.send(&tx.protect_rtp(&pkt).unwrap()).await.unwrap();
+    let (ssrc, pt, plain) = va.recv_rtp(2000).await.expect("A got nothing from the browser");
+    assert_eq!((ssrc, pt), (b_ssrc, 120));
+    assert_eq!(&plain[..4], &[0x10, 0x85, 0, 0]);
+    assert_eq!(&plain[4..], b"browser opus");
+
+    // A's audio reaches the browser over SRTP, on the browser's payload type.
+    va.send_audio(1, b"native opus", 0).await;
+    let got = loop {
+        let n = tokio::time::timeout(Duration::from_secs(3), udp.recv(&mut buf)).await.expect("browser got nothing").unwrap();
+        if buf[0] >> 6 == 2 && !(192..=223).contains(&buf[1]) {
+            break rx.unprotect_rtp(&buf[..n]).expect("SRTP from the server decrypts");
+        }
+    };
+    assert_eq!(u32::from_be_bytes(got[8..12].try_into().unwrap()), va.ssrc);
+    assert_eq!(got[1] & 0x7f, 111);
+    assert!(got.ends_with(b"native opus"));
+
+    // A asks for a keyframe of the browser's video: the browser gets it on its own SSRC.
+    ws.send(Message::Text(json!({"op": 12, "d": {"audio_ssrc": 777, "video_ssrc": 888, "rtx_ssrc": 889, "streams": [{"type": "video", "rid": "100", "ssrc": 888, "rtx_ssrc": 889, "active": true, "quality": 100}]}}).to_string().into())).await.unwrap();
+    let v = Vc::recv(&mut va.ws, 12).await;
+    assert_eq!((v["audio_ssrc"].as_u64(), v["video_ssrc"].as_u64()), (Some(b_ssrc as u64), Some(b_ssrc as u64 + 1)));
+    let mut pli = vec![0x81, 206, 0, 2];
+    pli.extend_from_slice(&va.ssrc.to_be_bytes());
+    pli.extend_from_slice(&(b_ssrc + 1).to_be_bytes());
+    let sealed = dcb::voice::crypto::seal_rtcp(va.mode, &va.key, &pli, 1).unwrap();
+    va.udp.send(&sealed).await.unwrap();
+    let fb = loop {
+        let n = tokio::time::timeout(Duration::from_secs(3), udp.recv(&mut buf)).await.expect("no PLI for the browser").unwrap();
+        if (192..=223).contains(&buf[1]) {
+            break rx.unprotect_rtcp(&buf[..n]).expect("SRTCP decrypts");
+        }
+    };
+    assert_eq!(fb[1], 206);
+    assert_eq!(u32::from_be_bytes(fb[8..12].try_into().unwrap()), 888);
+}

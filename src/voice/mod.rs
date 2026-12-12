@@ -14,7 +14,9 @@ pub mod crypto;
 pub mod dave;
 pub mod media;
 pub mod rtcp;
+pub mod srtp;
 pub mod udp;
+pub mod webrtc;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -110,9 +112,20 @@ pub struct Peer {
     pub dave: bool,
     /// Receive statistics for the streams this peer sends, for RTCP reports.
     pub rx: Mutex<rtcp::RxTable>,
+    /// Set for a browser that selected the WebRTC protocol.
+    pub rtc: Mutex<Option<Arc<webrtc::Rtc>>>,
 }
 
 impl Peer {
+    /// It selected a protocol, so media can go to it.
+    pub fn connected(&self) -> bool {
+        self.key.lock().unwrap().is_some() || self.rtc.lock().unwrap().is_some()
+    }
+
+    pub fn rtc(&self) -> Option<Arc<webrtc::Rtc>> {
+        self.rtc.lock().unwrap().clone()
+    }
+
     fn send(&self, op: u64, d: Value) {
         if let Some(tx) = self.out.lock().unwrap().as_ref() {
             let _ = tx.send(Out::Op(op, d));
@@ -147,6 +160,11 @@ pub struct VoiceServer {
     /// The server's DAVE identity and each room's MLS group.
     pub dave_sender: dave::ExternalSender,
     pub groups: DashMap<i64, Arc<Mutex<dave::Group>>>,
+    /// WebRTC: the DTLS certificate, and browsers by ICE username and by address.
+    pub cert: webrtc::Cert,
+    pub rtc_by_ufrag: DashMap<String, Arc<Peer>>,
+    pub rtc_by_addr: DashMap<SocketAddr, Arc<Peer>>,
+    pub native_ext: HashMap<u8, String>,
 }
 
 impl VoiceServer {
@@ -161,8 +179,18 @@ impl VoiceServer {
         self.rooms.entry(p.channel_id).or_default().insert(p.user_id, p)
     }
 
+    fn forget_rtc(&self, p: &Peer) {
+        if let Some(rtc) = p.rtc() {
+            self.rtc_by_ufrag.remove_if(&rtc.ufrag, |_, v| std::ptr::eq(&**v, p));
+            if let Some(a) = rtc.state.lock().unwrap().addr {
+                self.rtc_by_addr.remove_if(&a, |_, v| std::ptr::eq(&**v, p));
+            }
+        }
+    }
+
     /// Removes the peer; true if it was still the user's entry in its room.
     fn remove(&self, p: &Peer) -> bool {
+        self.forget_rtc(p);
         for s in p.ssrc..p.ssrc + media::SSRC_BLOCK {
             self.by_ssrc.remove_if(&s, |_, v| std::ptr::eq(&**v, p));
         }
@@ -231,7 +259,7 @@ impl VoiceServer {
     /// tells each client which video codec to send (op 14) and which of its own
     /// layers anyone is watching (op 15), when that changed.
     pub(crate) fn room_changed(&self, channel_id: i64) {
-        let peers: Vec<Arc<Peer>> = self.rooms.get(&channel_id).map(|r| r.values().filter(|p| p.key.lock().unwrap().is_some()).cloned().collect()).unwrap_or_default();
+        let peers: Vec<Arc<Peer>> = self.rooms.get(&channel_id).map(|r| r.values().filter(|p| p.connected()).cloned().collect()).unwrap_or_default();
         let codecs: Vec<Vec<media::Codec>> = peers.iter().map(|p| p.codecs.lock().unwrap().clone()).collect();
         let wants: Vec<media::Wants> = peers.iter().map(|p| p.wants.lock().unwrap().clone()).collect();
         for (i, p) in peers.iter().enumerate() {
@@ -281,9 +309,14 @@ pub async fn start(state: State) -> anyhow::Result<(Router, Arc<VoiceServer>)> {
         next_conn: AtomicU64::new(1),
         dave_sender: dave::ExternalSender::new(),
         groups: DashMap::new(),
+        cert: webrtc::Cert::generate()?,
+        rtc_by_ufrag: DashMap::new(),
+        rtc_by_addr: DashMap::new(),
+        native_ext: webrtc::native_extmap(),
     });
     tokio::spawn(udp::run(server.clone()));
     tokio::spawn(udp::send_reports(server.clone()));
+    tokio::spawn(udp::dtls_timers(server.clone()));
     tokio::spawn(watch_states(server.clone()));
     let app = Router::new().route("/", get(upgrade)).fallback(get(upgrade)).with_state(server.clone());
     Ok((app, server))
@@ -474,6 +507,10 @@ impl Conn {
             op::SPEAKING => {
                 let p = self.peer()?.clone();
                 let speaking = d.get("speaking").and_then(|v| v.as_u64()).unwrap_or(0);
+                // A browser speaks with its own SSRC; it stands for the assigned one.
+                if let (Some(rtc), Some(own)) = (p.rtc(), d.get("ssrc").and_then(|v| v.as_u64()).filter(|s| *s != 0)) {
+                    rtc.state.lock().unwrap().ssrc_in.insert(own as u32, p.ssrc);
+                }
                 p.speaking.store(speaking, Ordering::SeqCst);
                 let out = json!({"user_id": p.user_id.to_string(), "ssrc": p.ssrc, "speaking": speaking});
                 for o in self.server.others(&p) {
@@ -482,8 +519,17 @@ impl Conn {
             }
             op::VIDEO => {
                 let p = self.peer()?.clone();
-                let (v, layers) = media::video_state(p.user_id, p.ssrc, &p.assigned, &d);
-                *p.layers.lock().unwrap() = if layers.is_empty() { p.assigned.clone() } else { layers };
+                // A browser that didn't offer streams in Identify still gets the default one.
+                let assigned = match p.rtc() {
+                    Some(_) if p.assigned.is_empty() => media::assign_streams(p.ssrc, &json!({"video": true})),
+                    _ => p.assigned.clone(),
+                };
+                let d = match p.rtc() {
+                    Some(rtc) => webrtc::translate_video(&d, p.ssrc, &assigned, &mut rtc.state.lock().unwrap().ssrc_in),
+                    None => d,
+                };
+                let (v, layers) = media::video_state(p.user_id, p.ssrc, &assigned, &d);
+                *p.layers.lock().unwrap() = if layers.is_empty() { assigned } else { layers };
                 *p.video.lock().unwrap() = Some(v.clone());
                 for o in self.server.others(&p) {
                     o.send(op::VIDEO, v.clone());
@@ -558,6 +604,7 @@ impl Conn {
             conn: AtomicU64::new(self.id),
             dave: d.get("max_dave_protocol_version").and_then(|v| v.as_u64()).unwrap_or(0) >= dave::VERSION as u64,
             rx: Mutex::new(Default::default()),
+            rtc: Mutex::new(None),
         });
         if let Some(old) = self.server.add(peer.clone()) {
             // The same user connecting again replaces the old connection.
@@ -568,6 +615,7 @@ impl Conn {
             for s in old.ssrc..old.ssrc + media::SSRC_BLOCK {
                 self.server.by_ssrc.remove_if(&s, |_, v| Arc::ptr_eq(v, &old));
             }
+            self.server.forget_rtc(&old);
             self.server.dave_leave(&old);
         }
         let modes: Vec<&str> = Mode::ALL.iter().map(|m| m.name()).collect();
@@ -590,39 +638,51 @@ impl Conn {
 
     fn select_protocol(&mut self, d: &Value) -> Result<(), CloseErr> {
         let p = self.peer()?.clone();
-        if d.get("protocol").and_then(|v| v.as_str()).unwrap_or("udp") != "udp" {
-            return Err((close::UNKNOWN_PROTOCOL, "Unknown protocol"));
-        }
-        let mode_name = d.pointer("/data/mode").or_else(|| d.get("mode")).and_then(|v| v.as_str()).unwrap_or_default();
-        let mode = Mode::from_name(mode_name).ok_or((close::UNKNOWN_ENCRYPTION_MODE, "Unknown encryption mode"))?;
-        // Until the client's first packet arrives, believe the address it reports.
-        if let (Some(ip), Some(port)) = (d.pointer("/data/address").and_then(|v| v.as_str()), d.pointer("/data/port").and_then(|v| v.as_u64())) {
-            if let Ok(a) = format!("{ip}:{port}").parse::<SocketAddr>() {
-                p.addr.lock().unwrap().get_or_insert(a);
+        let protocol = d.get("protocol").and_then(|v| v.as_str()).unwrap_or("udp");
+        let mut transport = json!({});
+        match protocol {
+            "udp" => {
+                let mode_name = d.pointer("/data/mode").or_else(|| d.get("mode")).and_then(|v| v.as_str()).unwrap_or_default();
+                let mode = Mode::from_name(mode_name).ok_or((close::UNKNOWN_ENCRYPTION_MODE, "Unknown encryption mode"))?;
+                // Until the client's first packet arrives, believe the address it reports.
+                if let (Some(ip), Some(port)) = (d.pointer("/data/address").and_then(|v| v.as_str()), d.pointer("/data/port").and_then(|v| v.as_u64())) {
+                    if let Ok(a) = format!("{ip}:{port}").parse::<SocketAddr>() {
+                        p.addr.lock().unwrap().get_or_insert(a);
+                    }
+                }
+                let key: [u8; 32] = rand::random();
+                self.server.forget_rtc(&p);
+                *p.rtc.lock().unwrap() = None;
+                *p.key.lock().unwrap() = Some((key, mode));
+                transport = json!({"mode": mode.name(), "secret_key": key.to_vec()});
             }
+            "webrtc" => {
+                let sdp = d.get("data").and_then(|v| v.as_str()).or_else(|| d.get("sdp").and_then(|v| v.as_str())).unwrap_or_default();
+                let offer = webrtc::Offer::parse(sdp).ok_or((close::DECODE_ERROR, "Invalid SDP"))?;
+                let rtc = Arc::new(webrtc::Rtc::new(&self.server.cert, offer));
+                transport["sdp"] = webrtc::answer_sdp(&self.server.public_ip, self.server.public_port, &rtc.ufrag, &rtc.pwd, &self.server.cert.fingerprint).into();
+                self.server.forget_rtc(&p);
+                *p.key.lock().unwrap() = None;
+                self.server.rtc_by_ufrag.insert(rtc.ufrag.clone(), p.clone());
+                *p.rtc.lock().unwrap() = Some(rtc);
+            }
+            _ => return Err((close::UNKNOWN_PROTOCOL, "Unknown protocol")),
         }
         *p.codecs.lock().unwrap() = media::parse_codecs(d.get("codecs"));
-        let key: [u8; 32] = rand::random();
-        *p.key.lock().unwrap() = Some((key, mode));
         let dave_version = self.server.dave_join(&p);
         let others = self.server.others(&p);
         let video_codec = {
-            let theirs: Vec<Vec<media::Codec>> = others.iter().filter(|o| o.key.lock().unwrap().is_some()).map(|o| o.codecs.lock().unwrap().clone()).collect();
+            let theirs: Vec<Vec<media::Codec>> = others.iter().filter(|o| o.connected()).map(|o| o.codecs.lock().unwrap().clone()).collect();
             let refs: Vec<&[media::Codec]> = theirs.iter().map(|c| c.as_slice()).collect();
             media::send_codec(&p.codecs.lock().unwrap(), &refs)
         };
         *p.video_codec.lock().unwrap() = video_codec.clone();
-        self.send(
-            op::SESSION_DESCRIPTION,
-            json!({
-                "mode": mode.name(),
-                "secret_key": key.to_vec(),
-                "audio_codec": "opus",
-                "video_codec": video_codec,
-                "media_session_id": format!("{:032x}", rand::random::<u128>()),
-                "dave_protocol_version": dave_version,
-            }),
-        );
+        let mut desc = transport;
+        desc["audio_codec"] = "opus".into();
+        desc["video_codec"] = video_codec.into();
+        desc["media_session_id"] = format!("{:032x}", rand::random::<u128>()).into();
+        desc["dave_protocol_version"] = dave_version.into();
+        self.send(op::SESSION_DESCRIPTION, desc);
         if dave_version != 0 {
             self.server.dave_external_sender(&p);
         }
