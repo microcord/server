@@ -15,6 +15,7 @@ pub fn router(state: State) -> Router {
         .route("/{kind}/{id}/{file}", get(image))
         .route("/emojis/{file}", get(emoji_image))
         .route("/stickers/{file}", get(sticker_file))
+        .route("/external/{sig}/{enc}/{name}", get(external))
         .route("/guilds/{guild}/users/{user}/{kind}/{file}", get(member_image))
         .route("/attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/ephemeral-attachments/{channel}/{attachment}/{file}", get(attachment))
@@ -71,6 +72,25 @@ async fn member_image(AxState(state): AxState<State>, Path((guild, user, kind, f
     match state.storage.get(&format!("guilds/{guild}/users/{user}/{kind}/{hash}")).await {
         Ok(Some(d)) => serve(d),
         _ => not_found(),
+    }
+}
+
+/// Media proxy for link previews.
+async fn external(AxState(state): AxState<State>, Path((sig, enc, _name)): Path<(String, String, String)>) -> Response {
+    let Some(u) = state.unfurler.clone() else { return not_found() };
+    match u.proxy_fetch(&sig, &enc).await {
+        Some((ctype, data)) => (
+            [
+                (header::CONTENT_TYPE, ctype),
+                (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".to_string()),
+                (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox".to_string()),
+            ],
+            data,
+        )
+            .into_response(),
+        None => not_found(),
     }
 }
 

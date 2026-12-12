@@ -110,3 +110,5 @@ blocked_hosts = []                # e.g. ["internal.example.com"]; subdomains in
 # proxy = "http://egress-proxy:3128"   # the proxy resolves names, so only IP literals are checked then
 cache_secs = 3600
 cache_entries = 10000
+media_proxy = true                # preview images load via the CDN, not from third-party sites
+media_proxy_max_bytes = 26214400

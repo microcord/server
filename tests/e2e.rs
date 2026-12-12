@@ -798,6 +798,14 @@ async fn link_previews() {
     assert_eq!(embeds[0]["thumbnail"]["url"], format!("{site}/pic.png"));
     assert_eq!(embeds[1]["type"], "image");
     assert_eq!(embeds[1]["thumbnail"]["width"], 1);
+    // Images go through the CDN's media proxy; a tampered link is refused.
+    let proxied = embeds[0]["thumbnail"]["proxy_url"].as_str().unwrap().to_string();
+    assert!(proxied.starts_with(&format!("{}/external/", s.cdn)), "{proxied}");
+    let r = s.http.get(format!("{proxied}?width=100&height=100")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    let bad = proxied.replacen("/external/", "/external/0", 1);
+    assert_eq!(s.http.get(bad).send().await.unwrap().status(), 404);
     let (_, got) = s.get(&format!("/channels/{ch}/messages/{mid}"), &a).await;
     assert_eq!(got["embeds"].as_array().unwrap().len(), 2);
 

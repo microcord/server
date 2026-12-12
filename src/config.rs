@@ -347,6 +347,10 @@ pub struct EmbedsConfig {
     pub proxy: Option<String>,
     pub cache_secs: u64,
     pub cache_entries: usize,
+    /// Serve preview images and video through the CDN's /external proxy so
+    /// clients don't reveal their IP addresses to third-party sites.
+    pub media_proxy: bool,
+    pub media_proxy_max_bytes: usize,
 }
 
 impl Default for EmbedsConfig {
@@ -363,6 +367,8 @@ impl Default for EmbedsConfig {
             proxy: None,
             cache_secs: 3600,
             cache_entries: 10_000,
+            media_proxy: true,
+            media_proxy_max_bytes: 25 * 1024 * 1024,
         }
     }
 }

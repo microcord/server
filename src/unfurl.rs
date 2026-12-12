@@ -27,6 +27,16 @@ pub struct Unfurler {
     client: reqwest::Client,
     cfg: EmbedsConfig,
     cache: DashMap<String, (Instant, Option<Value>)>,
+    /// Public CDN base, for media proxy links.
+    cdn: String,
+    secret: String,
+}
+
+fn sign(secret: &str, msg: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(format!("media-proxy:{secret}").as_bytes()).expect("hmac key");
+    mac.update(msg.as_bytes());
+    mac.finalize().into_bytes()[..12].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// True for addresses that are reachable on the public internet.
@@ -265,8 +275,8 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn media(url: &str, w: Option<u64>, h: Option<u64>) -> Value {
-    let mut m = json!({"url": url, "proxy_url": url});
+fn media(px: &dyn Fn(&str) -> String, url: &str, w: Option<u64>, h: Option<u64>) -> Value {
+    let mut m = json!({"url": url, "proxy_url": px(url)});
     if let (Some(w), Some(h)) = (w, h) {
         m["width"] = json!(w);
         m["height"] = json!(h);
@@ -275,7 +285,7 @@ fn media(url: &str, w: Option<u64>, h: Option<u64>) -> Value {
 }
 
 /// Builds an embed from a page's metadata. `None` when there is nothing to show.
-pub fn html_embed(page_url: &reqwest::Url, html: &str) -> Option<Value> {
+pub fn html_embed(px: &dyn Fn(&str) -> String, page_url: &reqwest::Url, html: &str) -> Option<Value> {
     let (meta, title) = meta_tags(html);
     let get = |k: &str| meta.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
     let abs = |u: &str| page_url.join(u).ok().filter(|u| matches!(u.scheme(), "http" | "https")).map(|u| u.to_string());
@@ -308,7 +318,7 @@ pub fn html_embed(page_url: &reqwest::Url, html: &str) -> Option<Value> {
         e["color"] = json!(c);
     }
     if let Some(img) = image {
-        let m = media(&img, num("og:image:width"), num("og:image:height"));
+        let m = media(px, &img, num("og:image:width"), num("og:image:height"));
         if get("twitter:card") == Some("summary_large_image") {
             e["image"] = m;
         } else {
@@ -316,13 +326,13 @@ pub fn html_embed(page_url: &reqwest::Url, html: &str) -> Option<Value> {
         }
     }
     if let Some(v) = video {
-        e["video"] = media(&v, num("og:video:width"), num("og:video:height"));
+        e["video"] = media(px, &v, num("og:video:width"), num("og:video:height"));
     }
     Some(e)
 }
 
 impl Unfurler {
-    pub fn new(cfg: &EmbedsConfig) -> anyhow::Result<Self> {
+    pub fn new(cfg: &EmbedsConfig, cdn: &str, secret: &str) -> anyhow::Result<Self> {
         let guard = cfg.clone();
         let redirects = cfg.max_redirects;
         let policy = reqwest::redirect::Policy::custom(move |attempt| {
@@ -344,7 +354,53 @@ impl Unfurler {
         if let Some(p) = &cfg.proxy {
             b = b.proxy(reqwest::Proxy::all(p)?);
         }
-        Ok(Self { client: b.build()?, cfg: cfg.clone(), cache: DashMap::new() })
+        Ok(Self { client: b.build()?, cfg: cfg.clone(), cache: DashMap::new(), cdn: cdn.trim_end_matches('/').to_string(), secret: secret.to_string() })
+    }
+
+    /// CDN link that fetches `url` through the media proxy, so clients never
+    /// contact third-party hosts directly. Off when `media_proxy` is false.
+    pub fn proxy_url(&self, url: &str) -> String {
+        if !self.cfg.media_proxy {
+            return url.to_string();
+        }
+        use base64::Engine;
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(url);
+        let name = url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().filter(|n| !n.is_empty() && n.len() < 100).unwrap_or("media");
+        let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect();
+        format!("{}/external/{}/{enc}/{}", self.cdn, sign(&self.secret, &enc), if name.is_empty() { "media".into() } else { name })
+    }
+
+    /// Checks a media proxy link and fetches what it points to. Only images and
+    /// video are passed through, up to `media_proxy_max_bytes`.
+    pub async fn proxy_fetch(&self, sig: &str, enc: &str) -> Option<(String, Vec<u8>)> {
+        use base64::Engine;
+        if !self.cfg.media_proxy || sign(&self.secret, enc) != sig {
+            return None;
+        }
+        let raw = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(enc).ok()?).ok()?;
+        let url = reqwest::Url::parse(&raw).ok()?;
+        if !host_allowed(&self.cfg, &url) {
+            return None;
+        }
+        let mut res = self.client.get(url).send().await.ok()?;
+        if !res.status().is_success() {
+            return None;
+        }
+        let ctype = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+        if !(ctype.starts_with("image/") || ctype.starts_with("video/")) || ctype.contains("svg") {
+            return None;
+        }
+        if res.content_length().is_some_and(|l| l as usize > self.cfg.media_proxy_max_bytes) {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = res.chunk().await {
+            body.extend_from_slice(&chunk);
+            if body.len() > self.cfg.media_proxy_max_bytes {
+                return None;
+            }
+        }
+        Some((ctype, body))
     }
 
     /// Fetches one URL and turns it into an embed. Cached for `cache_secs`.
@@ -386,16 +442,16 @@ impl Unfurler {
         }
         if ctype.starts_with("image/") {
             let (w, h) = crate::storage::image_size(&body).map(|(w, h)| (Some(w as u64), Some(h as u64))).unwrap_or((None, None));
-            return Some(json!({"type": "image", "url": raw, "thumbnail": media(final_url.as_str(), w, h)}));
+            return Some(json!({"type": "image", "url": raw, "thumbnail": media(&|u| self.proxy_url(u), final_url.as_str(), w, h)}));
         }
         if ctype.starts_with("video/") {
-            return Some(json!({"type": "video", "url": raw, "video": media(final_url.as_str(), None, None)}));
+            return Some(json!({"type": "video", "url": raw, "video": media(&|u| self.proxy_url(u), final_url.as_str(), None, None)}));
         }
         if !(ctype.contains("html") || ctype.is_empty()) {
             return None;
         }
         let html = String::from_utf8_lossy(&body);
-        html_embed(&final_url, &html)
+        html_embed(&|u| self.proxy_url(u), &final_url, &html)
     }
 }
 
@@ -470,13 +526,14 @@ mod tests {
             <meta property="og:site_name" content="Example">
             <meta property="og:image" content="/img.png"><meta name="twitter:card" content="summary_large_image">
             <meta name="theme-color" content="#5865F2"></head><body></body></html>"##;
-        let e = html_embed(&reqwest::Url::parse("https://example.com/a/b").unwrap(), html).unwrap();
+        let px = |u: &str| u.to_string();
+        let e = html_embed(&px, &reqwest::Url::parse("https://example.com/a/b").unwrap(), html).unwrap();
         assert_eq!(e["title"], "Hello & welcome");
         assert_eq!(e["description"], "A page");
         assert_eq!(e["provider"]["name"], "Example");
         assert_eq!(e["image"]["url"], "https://example.com/img.png");
         assert_eq!(e["color"], 0x5865F2);
         assert_eq!(e["type"], "link");
-        assert!(html_embed(&reqwest::Url::parse("https://e.com").unwrap(), "<html><body>nothing</body></html>").is_none());
+        assert!(html_embed(&px, &reqwest::Url::parse("https://e.com").unwrap(), "<html><body>nothing</body></html>").is_none());
     }
 }
