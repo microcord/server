@@ -2989,3 +2989,37 @@ async fn feature_read_states() {
     let ready = g3.identify(&a, MODERN_CAPS).await;
     assert!(!ready["read_state"]["entries"].as_array().unwrap().iter().any(|e| e["read_state_type"] == json!(3)));
 }
+
+#[tokio::test]
+async fn thread_list_sync() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("tls_owner").await;
+    let (b, _) = s.user("tls_member").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let (_, secret) = s
+        .post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "staff", "type": 0, "permission_overwrites": [{"id": gid, "type": 0, "allow": "0", "deny": "1024"}]}))
+        .await;
+    let sid = secret["id"].as_str().unwrap().to_string();
+    let (_, open_t) = s.post(&format!("/channels/{general}/threads"), &a, json!({"name": "open talk", "type": 11})).await;
+    let (_, hidden_t) = s.post(&format!("/channels/{sid}/threads"), &a, json!({"name": "staff talk", "type": 11})).await;
+
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, MODERN_CAPS).await;
+
+    // Asking for threads lists the ones Bob can see.
+    gb.send(json!({"op": 14, "d": {"guild_id": gid, "threads": true}})).await;
+    let sync = gb.wait("THREAD_LIST_SYNC").await;
+    let ids: Vec<&str> = sync["threads"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![open_t["id"].as_str().unwrap()], "{sync}");
+    assert!(sync.get("channel_ids").is_none());
+
+    // A message in the hidden channel doesn't reach Bob; then he's let in and gets its threads.
+    s.post(&format!("/channels/{sid}/messages"), &a, json!({"content": "plans"})).await;
+    assert!(gb.none_within(500, "MESSAGE_CREATE").await);
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/channels/{sid}/permissions/{gid}"), Some(&a), Some(json!({"type": 0, "allow": "1024", "deny": "0"}))).await;
+    assert_eq!(st, 204);
+    let sync = gb.wait("THREAD_LIST_SYNC").await;
+    assert_eq!(sync["channel_ids"], json!([sid]), "{sync}");
+    assert_eq!(sync["threads"][0]["id"], hidden_t["id"]);
+}

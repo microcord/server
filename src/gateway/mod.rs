@@ -788,6 +788,7 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
         Target::Guild { guild_id, .. } => sess.routing.lock().unwrap().guilds.contains(guild_id),
     };
 
+    let mut regained: Option<(i64, Vec<i64>)> = None;
     // Membership and friendship tracking.
     if deliver {
         let gid = ev.data.get("id").and_then(id_of);
@@ -821,6 +822,13 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
             _ => {}
         }
         if VISIBILITY_EVENTS.contains(&name) {
+            if let Target::Guild { guild_id, .. } = &ev.target {
+                // Remember what was hidden, to tell the client about threads in channels it can now see.
+                let hidden: Vec<i64> = r.visible.iter().filter(|(_, v)| !**v).map(|(c, _)| *c).collect();
+                if !hidden.is_empty() {
+                    regained = Some((*guild_id, hidden));
+                }
+            }
             r.visible.clear();
         }
     }
@@ -842,6 +850,22 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
         drop(i);
         sess.close();
         return;
+    }
+
+    if let Some((gid, hidden)) = regained {
+        let mut now_visible = vec![];
+        for cid in hidden {
+            if can_view(state, sess, gid, cid).await {
+                now_visible.push(cid);
+            }
+        }
+        if !now_visible.is_empty() {
+            if let Some(sync) = thread_list_sync(state, gid, uid, Some(&now_visible)).await {
+                if sync["threads"].as_array().is_some_and(|t| !t.is_empty()) {
+                    sess.push("THREAD_LIST_SYNC", sync, state.cfg.gateway.resume_buffer).await;
+                }
+            }
+        }
     }
 
     let cap = state.cfg.gateway.resume_buffer;
@@ -925,6 +949,26 @@ async fn subscribe(state: &State, sess: &Session, gid: i64, d: &Value) {
             send_chunk(state, sess, gid, &ids, None, true).await;
         }
     }
+    // User accounts only get joined threads in READY; the full active list comes on request.
+    if d.get("threads").and_then(|v| v.as_bool()) == Some(true) {
+        if let Some(sync) = thread_list_sync(state, gid, sess.user_id, None).await {
+            sess.push("THREAD_LIST_SYNC", sync, state.cfg.gateway.resume_buffer).await;
+        }
+    }
+}
+
+/// Active threads a user can see in a guild, or in some of its channels.
+pub async fn thread_list_sync(state: &State, gid: i64, user_id: i64, channel_ids: Option<&[i64]>) -> Option<Value> {
+    let mut threads = crate::db::active_threads(&state.db, gid).await.ok()?;
+    if let Some(chs) = channel_ids {
+        threads.retain(|t| t.parent_id.is_some_and(|p| chs.contains(&p)));
+    }
+    let (threads, members) = crate::api::threads::visible_threads(state, gid, user_id, threads).await.ok()?;
+    let mut v = json!({"guild_id": gid.to_string(), "threads": threads, "members": members});
+    if let Some(chs) = channel_ids {
+        v["channel_ids"] = json!(chs.iter().map(|c| c.to_string()).collect::<Vec<_>>());
+    }
+    Some(v)
 }
 
 async fn send_chunk(state: &State, sess: &Session, gid: i64, ids: &[i64], nonce: Option<&Value>, presences: bool) {
