@@ -1,0 +1,81 @@
+# dcb
+
+A self-hosted backend that speaks Discord's client API: REST under `/api/v6`–`/api/v10`,
+the WebSocket gateway, and a small CDN. Written in Rust (axum, tokio, sqlx) on Postgres.
+The API reference used throughout is Discord Userdoccers.
+
+**Status: milestone 1, text only.** Accounts, guilds, channels, roles and permissions,
+members, bans, invites, messages, replies, mentions, pins, typing, read states, DMs and
+group DMs, friends and blocks, presence, the lazy member list, RESUME, and JSON/ETF with
+zlib-stream or zstd-stream compression. Avatars and attachments come in stage 2, voice in
+stage 5.
+
+## Run it
+
+You need Rust (stable) and Postgres 14 or newer.
+
+```sh
+createdb dcb
+cp config.example.toml dcb.toml        # then set security.token_secret
+cargo run --release -- --config dcb.toml
+```
+
+Migrations run at startup. By default the API listens on :8080, the gateway on :8081 and
+the CDN on :8082.
+
+Useful flags:
+
+- `--roles api,gateway` runs only some parts in this process.
+- `--print-config` shows the effective configuration (the secret is hidden).
+- `--migrate-only` applies migrations and exits.
+
+Set `RUST_LOG=dcb=debug` for more logging. Routes that clients call but dcb doesn't
+implement yet are logged under `dcb::compat`, which is the quickest way to find gaps.
+
+## Configure it
+
+Every setting is in [`config.example.toml`](config.example.toml), with comments. Any key can
+be overridden by an environment variable: `DCB__SECTION__KEY`, for example
+`DCB__REGISTRATION__MODE=invite`.
+
+When you run more than one process, give each a unique `snowflake.worker_id` /
+`snowflake.process_id` pair. Spreading the gateway over several nodes also needs a shared
+event bus, which is planned but not built; today `bus.kind = "memory"` means one process.
+
+## Point a client at it
+
+A client finds its servers through four values in its environment: `API_ENDPOINT`
+(`//your-host:8080/api`), `GATEWAY_ENDPOINT` (`ws://your-host:8081`), `CDN_HOST` and
+`MEDIA_PROXY_ENDPOINT` (`your-host:8082`). How you change them depends on the client you
+use; dcb does not ship or patch any client.
+
+Bot libraries work by changing their base URLs. `scripts/discordpy_probe.py` does this for
+discord.py: it logs in, receives the guild, sends a message, gets one and replies.
+
+## Tests
+
+```sh
+cargo test --lib                        # unit tests, no database needed
+createdb dcb_test
+cargo test --test e2e                   # real HTTP + WebSocket against Postgres
+```
+
+The end-to-end tests use `DCB_TEST_DATABASE_URL`
+(default `postgres://dcb@127.0.0.1/dcb_test`) and skip themselves if it can't be reached.
+
+## Layout
+
+- `src/api/`: REST routes (`auth`, `users`, `guilds`, `channels`, `invites`, `misc`)
+- `src/gateway/`: sessions, READY, ETF, compression, presence, member list
+- `src/permissions.rs`: Discord's permission math, with overwrites and timeouts
+- `src/bus.rs`: event fan-out between the REST side and gateway sessions
+- `src/cdn.rs`: default avatars for now
+- `migrations/`: the Postgres schema
+
+## Roadmap
+
+1. Text MVP (this)
+2. Avatars, icons, attachments, embeds, reactions, emojis, stickers
+3. Threads, forums, webhooks, audit log, search, scheduled events
+4. Shared event bus and horizontal scaling, Redis-backed rate limits
+5. Voice and video

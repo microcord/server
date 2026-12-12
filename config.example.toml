@@ -1,0 +1,90 @@
+# dcb configuration. Every key is optional; anything left out keeps its default.
+# Environment variables override this file: DCB__<SECTION>__<KEY>, for example
+#   DCB__DATABASE__URL=postgres://dcb@db/dcb
+#   DCB__LIMITS__MESSAGE_LENGTH=4000
+# Print the effective configuration with:  dcb --config dcb.toml --print-config
+
+# Which parts this process runs. Run them all in one process, or split them
+# across machines (for example several "gateway" nodes behind a load balancer).
+roles = ["api", "gateway", "cdn"]
+
+[instance]
+name = "dcb"
+description = "A self-hosted Discord-compatible server"
+country_code = "US"            # reported to clients as their country
+
+[api]
+bind = "0.0.0.0:8080"
+public_url = "http://localhost:8080"   # what clients use; /api is appended
+versions = [6, 7, 8, 9, 10]            # others answer with error 50041
+default_version = 9                    # used for bare /api/... paths
+cors_origins = ["*"]
+stub_unknown_routes = false            # true: answer unknown routes with 200 {} instead of 404
+log_unhandled_routes = true            # log routes clients hit that dcb doesn't implement (target dcb::compat)
+
+[gateway]
+bind = "0.0.0.0:8081"
+public_url = "ws://localhost:8081"     # returned by GET /gateway
+heartbeat_interval_ms = 41250
+resume_buffer = 1024                   # events kept per session for RESUME
+resume_timeout_secs = 180              # how long a dropped session stays resumable
+identify_timeout_secs = 30
+
+[cdn]
+bind = "0.0.0.0:8082"
+public_url = "http://localhost:8082"
+# Uploads (avatars, attachments) arrive in stage 2; these keys are reserved for it.
+storage = "local"
+local_path = "./data/files"
+
+[database]
+url = "postgres://dcb@localhost/dcb"
+max_connections = 20
+migrate = true                         # run migrations at startup
+
+[bus]
+# How nodes share events. "memory" works for a single process. A shared bus for
+# several nodes is planned; until then run one process with all roles.
+kind = "memory"
+capacity = 65536
+
+[snowflake]
+# Every running process MUST have a unique (worker_id, process_id) pair, 0-31 each,
+# or two processes can hand out the same id.
+worker_id = 0
+process_id = 0
+
+[security]
+# Signs login tokens. Set it, or every restart logs everyone out.
+# Generate one with:  openssl rand -hex 32
+token_secret = ""
+min_password_length = 8
+
+[registration]
+mode = "open"                          # "open", "invite" (needs an invite code) or "closed"
+require_date_of_birth = false
+minimum_age = 13
+
+[limits]
+message_length = 2000
+guilds_per_user = 100
+channels_per_guild = 500
+roles_per_guild = 250
+messages_fetch_max = 100
+guild_name_max = 100
+channel_name_max = 100
+username_min = 2
+username_max = 32
+invite_max_age_secs = 604800
+
+[rate_limits]
+enabled = true
+global_per_second = 50
+default_limit = 50
+default_window_ms = 1000
+message_limit = 5                      # messages per channel per user...
+message_window_ms = 5000               # ...in this window
+
+[features]
+premium_type = 0                       # Nitro level shown to clients: 0 none, 1 classic, 2 nitro, 3 basic
+guild_features = []                    # feature flags added to every guild, e.g. ["COMMUNITY"]

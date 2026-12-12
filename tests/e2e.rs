@@ -251,6 +251,9 @@ async fn auth_errors_look_like_discord() {
     let (st, v) = s.post(&format!("/channels/{ch}/messages"), &t, json!({"content": "x".repeat(2001)})).await;
     assert_eq!(st, 400);
     assert_eq!(v["errors"]["content"]["_errors"][0]["code"], "BASE_TYPE_MAX_LENGTH");
+    let (st, app) = s.get("/oauth2/applications/@me", &t).await;
+    assert_eq!(st, 200);
+    assert_eq!(app["bot"]["id"], app["id"]);
     let (st, v) = s.req(reqwest::Method::GET, "/channels/notanid", Some(&t), None).await;
     assert_eq!(st, 400, "{v}");
 }

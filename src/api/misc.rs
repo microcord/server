@@ -19,6 +19,8 @@ pub fn routes() -> Router<State> {
         .route("/gateway", get(gateway))
         .route("/gateway/bot", get(gateway_bot))
         .route("/instance", get(instance))
+        .route("/oauth2/applications/@me", get(own_application))
+        .route("/applications/@me", get(own_application))
         .route("/users/@me/relationships", get(list_relationships).post(send_request))
         .route("/users/@me/relationships/{user_id}", put(put_relationship).delete(delete_relationship))
         .route("/read-states/ack-bulk", post(ack_bulk))
@@ -71,6 +73,30 @@ async fn gateway_bot(AxState(state): AxState<State>, Auth(_me): Auth) -> Json<Va
         "url": state.cfg.gateway.public_url,
         "shards": 1,
         "session_start_limit": {"total": 1000, "remaining": 1000, "reset_after": 0, "max_concurrency": 1},
+    }))
+}
+
+/// Bot libraries ask for "their" application at login. Every account here doubles as its own
+/// application, so a library can log in with a normal account token.
+async fn own_application(Auth(me): Auth) -> Json<Value> {
+    let user = me.public_json();
+    Json(json!({
+        "id": me.id.to_string(),
+        "name": me.username,
+        "icon": null,
+        "description": "",
+        "summary": "",
+        "type": null,
+        "bot_public": false,
+        "bot_require_code_grant": false,
+        "verify_key": "",
+        "flags": 0,
+        "owner": user,
+        "bot": user,
+        "team": null,
+        "rpc_origins": [],
+        "install_params": null,
+        "approximate_guild_count": 0,
     }))
 }
 
