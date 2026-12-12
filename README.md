@@ -16,8 +16,12 @@ What works, roughly in the order it was built:
 - **Accounts:** two-factor login with an authenticator app, security keys (WebAuthn, ES256)
   and backup codes, the two-factor prompt before sensitive changes (`60003` and
   `/mfa/finish`), and disabling or deleting your own account (restored by logging in again
-  until `security.account_deletion_days` runs out, then erased). SMS codes aren't
-  supported, and with no mail server, viewing backup codes asks only for the password.
+  until `security.account_deletion_days` runs out, then erased). SMS codes work once a
+  text provider is set (`[sms]`). Viewing backup codes also asks for a mailed key when
+  `[mail]` has an SMTP server.
+- **Mail:** email verification, password reset, one-time login links, email change codes,
+  report verification codes and data package links. Set `mail.smtp_url` to send them;
+  without it each message is written to the server log.
 - **Files:** avatars, banners, guild and group DM icons, attachments (upload slots and
   multipart), custom emojis, stickers, reactions (normal and burst), member avatars, link
   previews (with a guard against fetching private addresses).
