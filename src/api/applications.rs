@@ -787,6 +787,8 @@ struct AuthorizeQuery {
     guild_id: Option<String>,
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
+    /// OpenID Connect: echoed in the ID token so the app can tell its own sign-in from a replayed one.
+    nonce: Option<String>,
 }
 
 fn scopes_of(a: &AppRow, q: &AuthorizeQuery, integration_type: i16) -> Vec<String> {
@@ -960,7 +962,10 @@ async fn authorize(AxState(state): AxState<State>, Auth(me): Auth, Query(q): Que
             return Err(ApiError::field("code_challenge_method", "BASE_TYPE_CHOICES", "Value must be one of S256, plain."));
         }
         let pkce = q.code_challenge.as_deref().map(|c| (c, method));
-        let code = super::oauth2::issue_code(&state, &a, me.id, &scopes, redirect.as_deref(), pkce).await?;
+        if q.nonce.as_ref().is_some_and(|n| n.len() > 256) {
+            return Err(ApiError::field("nonce", "BASE_TYPE_MAX_LENGTH", "Must be 256 or fewer in length."));
+        }
+        let code = super::oauth2::issue_code(&state, &a, me.id, &scopes, redirect.as_deref(), pkce, q.nonce.as_deref()).await?;
         extra.insert(0, ("code", code));
     }
     let url = redirect_to(redirect.as_deref(), &extra);

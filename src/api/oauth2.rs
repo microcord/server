@@ -46,9 +46,17 @@ fn random_token(n: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 
-pub async fn issue_code(state: &State, a: &AppRow, user_id: i64, scopes: &[String], redirect: Option<&str>, pkce: Option<(&str, &str)>) -> ApiResult<String> {
+pub async fn issue_code(
+    state: &State,
+    a: &AppRow,
+    user_id: i64,
+    scopes: &[String],
+    redirect: Option<&str>,
+    pkce: Option<(&str, &str)>,
+    nonce: Option<&str>,
+) -> ApiResult<String> {
     let code = random_token(24);
-    sqlx::query("INSERT INTO oauth2_codes (code, application_id, user_id, scopes, redirect_uri, code_challenge, code_challenge_method) VALUES ($1,$2,$3,$4,$5,$6,$7)")
+    sqlx::query("INSERT INTO oauth2_codes (code, application_id, user_id, scopes, redirect_uri, code_challenge, code_challenge_method, nonce) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(&code)
         .bind(a.id)
         .bind(user_id)
@@ -56,6 +64,7 @@ pub async fn issue_code(state: &State, a: &AppRow, user_id: i64, scopes: &[Strin
         .bind(redirect)
         .bind(pkce.map(|p| p.0))
         .bind(pkce.map(|p| p.1))
+        .bind(nonce)
         .execute(&state.db)
         .await?;
     Ok(code)
@@ -152,6 +161,11 @@ async fn client(state: &State, headers: &HeaderMap, f: &TokenForm) -> ApiResult<
 }
 
 pub(crate) async fn grant(state: &State, a: &AppRow, user_id: Option<i64>, scopes: &[String], refresh: bool) -> ApiResult<Value> {
+    grant_with_nonce(state, a, user_id, scopes, refresh, None).await
+}
+
+/// Like `grant`; `nonce` is the OpenID Connect nonce from the authorize request.
+async fn grant_with_nonce(state: &State, a: &AppRow, user_id: Option<i64>, scopes: &[String], refresh: bool, nonce: Option<&str>) -> ApiResult<Value> {
     let access = format!("{ACCESS_PREFIX}{}", random_token(24));
     let refresh_token = refresh.then(|| random_token(24));
     sqlx::query("INSERT INTO oauth2_grants (id, application_id, user_id, scopes, access_token, refresh_token, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
@@ -173,7 +187,7 @@ pub(crate) async fn grant(state: &State, a: &AppRow, user_id: Option<i64>, scope
     }
     if let Some(uid) = user_id.filter(|_| scopes.iter().any(|s| s == "openid")) {
         if let Some(u) = crate::db::user(&state.db, uid).await? {
-            v["id_token"] = json!(id_token(state, a, &u, scopes));
+            v["id_token"] = json!(id_token(state, a, &u, scopes, nonce));
         }
     }
     Ok(v)
@@ -186,13 +200,13 @@ async fn token(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form
     match f.grant_type.as_str() {
         "authorization_code" => {
             #[allow(clippy::type_complexity)]
-            let row: Option<(i64, i64, Vec<String>, Option<String>, chrono::DateTime<Utc>, Option<String>, Option<String>)> = sqlx::query_as(
-                "DELETE FROM oauth2_codes WHERE code = $1 RETURNING application_id, user_id, scopes, redirect_uri, created_at, code_challenge, code_challenge_method",
+            let row: Option<(i64, i64, Vec<String>, Option<String>, chrono::DateTime<Utc>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+                "DELETE FROM oauth2_codes WHERE code = $1 RETURNING application_id, user_id, scopes, redirect_uri, created_at, code_challenge, code_challenge_method, nonce",
             )
             .bind(f.code.as_deref().unwrap_or(""))
             .fetch_optional(&state.db)
             .await?;
-            let Some((aid, uid, scopes, redirect, at, challenge, method)) = row else {
+            let Some((aid, uid, scopes, redirect, at, challenge, method, nonce)) = row else {
                 return Ok(oauth_error("invalid_grant", "Invalid \"code\" in request."));
             };
             if aid != a.id || Utc::now() - at > Duration::minutes(10) {
@@ -208,7 +222,7 @@ async fn token(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form
             if challenge.is_none() && !authenticated {
                 return Ok(oauth_error("invalid_client", "A client secret or PKCE is required."));
             }
-            Ok(Json(grant(&state, &a, Some(uid), &scopes, true).await?).into_response())
+            Ok(Json(grant_with_nonce(&state, &a, Some(uid), &scopes, true, nonce.as_deref()).await?).into_response())
         }
         "refresh_token" => {
             let row: Option<(Option<i64>, Vec<String>)> =
@@ -458,7 +472,7 @@ fn jwk(state: &State) -> Value {
 }
 
 /// A signed OpenID Connect ID token for this user and app.
-pub(crate) fn id_token(state: &State, a: &AppRow, u: &UserRow, scopes: &[String]) -> String {
+pub(crate) fn id_token(state: &State, a: &AppRow, u: &UserRow, scopes: &[String], nonce: Option<&str>) -> String {
     use p256::ecdsa::signature::Signer;
     let now = Utc::now().timestamp();
     let key = jwk(state);
@@ -471,6 +485,9 @@ pub(crate) fn id_token(state: &State, a: &AppRow, u: &UserRow, scopes: &[String]
         "auth_time": now,
         "exp": now + 3600,
     });
+    if let Some(n) = nonce {
+        claims["nonce"] = json!(n);
+    }
     if scopes.iter().any(|s| s == "email") {
         claims["email"] = json!(u.email);
         claims["email_verified"] = json!(u.verified);

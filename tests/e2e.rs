@@ -5164,7 +5164,7 @@ async fn oauth2_pkce_device_flow_and_userinfo() {
     let bad: Value = s.http.post(&token_url).form(&[("grant_type", "authorization_code"), ("client_id", app_id.as_str()), ("code", code.as_str()), ("redirect_uri", redirect), ("code_verifier", &"b".repeat(50))]).send().await.unwrap().json().await.unwrap();
     assert_eq!(bad["error"], "invalid_grant", "{bad}");
     let (st, r) = s
-        .post(&format!("/oauth2/authorize?client_id={app_id}&scope=identify+openid+email&response_type=code&redirect_uri={redirect}&code_challenge={challenge}&code_challenge_method=S256"), &b, json!({"authorize": true}))
+        .post(&format!("/oauth2/authorize?client_id={app_id}&scope=identify+openid+email&response_type=code&redirect_uri={redirect}&code_challenge={challenge}&code_challenge_method=S256&nonce=n-0S6_WzA2Mj"), &b, json!({"authorize": true}))
         .await;
     assert_eq!(st, 200);
     let loc = url::Url::parse(r["location"].as_str().unwrap()).unwrap();
@@ -5187,6 +5187,7 @@ async fn oauth2_pkce_device_flow_and_userinfo() {
         let dec = |x: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(x).unwrap();
         let claims: Value = serde_json::from_slice(&dec(parts[1])).unwrap();
         assert_eq!((claims["sub"].clone(), claims["aud"].clone()), (json!(b_id), json!(app_id)));
+        assert_eq!(claims["nonce"], "n-0S6_WzA2Mj", "the authorize nonce comes back in the ID token");
         let k = &keys["keys"][0];
         let mut point = vec![4u8];
         point.extend(dec(k["x"].as_str().unwrap()));
