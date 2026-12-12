@@ -356,8 +356,10 @@ impl Conn {
                 broadcast_presence(&self.state, &s);
             }
             op::VOICE_STATE_UPDATE => {
-                self.session()?;
-                // Voice arrives in a later stage; accepting the opcode keeps clients happy.
+                let s = self.session()?.clone();
+                if let Err(e) = crate::api::voice::gateway_update(&self.state, s.user_id, &s.id, &d).await {
+                    tracing::debug!("voice state update refused: {e:?}");
+                }
             }
             op::REQUEST_GUILD_MEMBERS => {
                 let s = self.session()?.clone();
@@ -633,8 +635,14 @@ async fn pump(state: State, sess: Arc<Session>, mut rx: broadcast::Receiver<Even
     state.gateway.sessions.remove(&sess.id);
     let changed = state.gateway.presences.disconnect(sess.user_id);
     cluster::publish_presence(&state, sess.user_id);
+    let handed_off = sess.handed_off.load(Ordering::SeqCst);
+    if !handed_off {
+        if let Err(e) = crate::api::voice::drop_session(&state, &sess.id).await {
+            tracing::warn!("clearing voice states of a closed session failed: {e:?}");
+        }
+    }
     // A handed-off session lives on elsewhere, so its user hasn't gone offline.
-    if changed && !sess.handed_off.load(Ordering::SeqCst) {
+    if changed && !handed_off {
         broadcast_presence(&state, &sess);
     }
 }

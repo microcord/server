@@ -211,10 +211,11 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
         ready["users"] = Value::Array(users.into_values().collect());
         let merged_presences = json!({"guilds": guild_presences, "friends": friend_presences});
         if caps.prioritized() {
-            let supp_guilds: Vec<Value> = guild_rows
-                .iter()
-                .map(|g| json!({"id": g.id.to_string(), "voice_states": [], "embedded_activities": [], "activity_instances": []}))
-                .collect();
+            let mut supp_guilds: Vec<Value> = Vec::with_capacity(guild_rows.len());
+            for g in &guild_rows {
+                let vs = crate::api::voice::guild_states_json(state, g.id).await?;
+                supp_guilds.push(json!({"id": g.id.to_string(), "voice_states": vs, "embedded_activities": [], "activity_instances": []}));
+            }
             ready["merged_members"] = Value::Array(merged_members.clone());
             supplemental = Some(json!({
                 "guilds": supp_guilds,

@@ -15,6 +15,7 @@ struct Server {
     api: String,
     gw: String,
     cdn: String,
+    voice: String,
     http: Client,
 }
 
@@ -36,6 +37,8 @@ async fn server_with(tweak: impl FnOnce(&mut dcb::config::Config)) -> Option<Ser
     let api_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cdn_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let voice_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let voice = voice_l.local_addr().unwrap().to_string();
     let cdn = format!("http://{}", cdn_l.local_addr().unwrap());
     let api = format!("http://{}", api_l.local_addr().unwrap());
     let gw = format!("ws://{}", gw_l.local_addr().unwrap());
@@ -55,6 +58,8 @@ async fn server_with(tweak: impl FnOnce(&mut dcb::config::Config)) -> Option<Ser
     let n = WORKER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     cfg.snowflake.worker_id = n % 32;
     cfg.snowflake.process_id = ((std::process::id() as u8) ^ (n / 32)) % 32;
+    cfg.voice.endpoints = vec![voice.clone()];
+    cfg.voice.udp_bind = "127.0.0.1:0".into();
     tweak(&mut cfg);
     let state = Arc::new(dcb::state::AppState::new(cfg, db).unwrap());
 
@@ -64,7 +69,9 @@ async fn server_with(tweak: impl FnOnce(&mut dcb::config::Config)) -> Option<Ser
     tokio::spawn(async move { axum::serve(gw_l, gw_app).await.unwrap() });
     let cdn_app = dcb::cdn::router(state.clone());
     tokio::spawn(async move { axum::serve(cdn_l, cdn_app).await.unwrap() });
-    Some(Server { api, gw, cdn, http: Client::new() })
+    let (voice_app, _) = dcb::voice::start(state.clone()).await.unwrap();
+    tokio::spawn(async move { axum::serve(voice_l, voice_app).await.unwrap() });
+    Some(Server { api, gw, cdn, voice, http: Client::new() })
 }
 
 fn unique(prefix: &str) -> String {
@@ -1482,4 +1489,183 @@ async fn s3_storage() {
     st3.put("pending/stale", b"y").await.unwrap();
     assert_eq!(st3.sweep("pending", Duration::from_secs(60)).await.unwrap(), 1);
     assert_eq!(st3.get("pending/stale").await.unwrap(), None);
+}
+
+// ---- voice -----------------------------------------------------------------
+
+/// Waits for both VOICE_STATE_UPDATE (for this user) and VOICE_SERVER_UPDATE.
+async fn voice_join(g: &mut Gw, uid: &str, gid: &str, ch: Option<&str>) -> (Value, Option<Value>) {
+    g.send(json!({"op": 4, "d": {"guild_id": gid, "channel_id": ch, "self_mute": false, "self_deaf": false}})).await;
+    let (mut st, mut sv) = (None, None);
+    while st.is_none() || (ch.is_some() && sv.is_none()) {
+        let v = g.recv().await;
+        if v["t"] == "VOICE_STATE_UPDATE" && v["d"]["user_id"] == uid {
+            st = Some(v["d"].clone());
+        } else if v["t"] == "VOICE_SERVER_UPDATE" {
+            sv = Some(v["d"].clone());
+        }
+    }
+    (st.unwrap(), sv)
+}
+
+struct Vc {
+    ws: Ws,
+    udp: tokio::net::UdpSocket,
+    ssrc: u32,
+    key: [u8; 32],
+    mode: dcb::voice::Mode,
+}
+
+impl Vc {
+    async fn recv(ws: &mut Ws, op: u64) -> Value {
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("voice timed out").expect("closed").unwrap();
+            if let Message::Text(t) = m {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["op"] == op {
+                    return v["d"].clone();
+                }
+            } else if let Message::Close(f) = m {
+                panic!("voice closed: {f:?}");
+            }
+        }
+    }
+
+    async fn connect(s: &Server, server_update: &Value, gid: &str, uid: &str, session: &str, mode: dcb::voice::Mode) -> Vc {
+        assert_eq!(server_update["endpoint"], s.voice);
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/?v=8", s.voice)).await.unwrap();
+        let hello = Vc::recv(&mut ws, 8).await;
+        assert!(hello["heartbeat_interval"].as_u64().unwrap() > 0);
+        let ident = json!({"op": 0, "d": {"server_id": gid, "user_id": uid, "session_id": session, "token": server_update["token"], "max_dave_protocol_version": 0}});
+        ws.send(Message::Text(ident.to_string().into())).await.unwrap();
+        let ready = Vc::recv(&mut ws, 2).await;
+        let ssrc = ready["ssrc"].as_u64().unwrap() as u32;
+        assert!(ready["modes"].as_array().unwrap().contains(&json!(mode.name())));
+
+        // IP discovery, exactly as clients do it.
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("{}:{}", ready["ip"].as_str().unwrap(), ready["port"]);
+        let mut req = [0u8; 74];
+        req[0..4].copy_from_slice(&[0, 1, 0, 70]);
+        req[4..8].copy_from_slice(&ssrc.to_be_bytes());
+        udp.send_to(&req, &target).await.unwrap();
+        let mut buf = [0u8; 100];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(3), udp.recv_from(&mut buf)).await.expect("no discovery reply").unwrap();
+        assert_eq!(n, 74);
+        assert_eq!(&buf[0..2], &[0, 2]);
+        let ip_end = buf[8..72].iter().position(|&b| b == 0).unwrap() + 8;
+        let ip = std::str::from_utf8(&buf[8..ip_end]).unwrap().to_string();
+        let port = u16::from_be_bytes([buf[72], buf[73]]);
+        assert_eq!((ip.as_str(), port), ("127.0.0.1", udp.local_addr().unwrap().port()));
+        udp.connect(&target).await.unwrap();
+
+        let select = json!({"op": 1, "d": {"protocol": "udp", "data": {"address": ip, "port": port, "mode": mode.name()}, "codecs": []}});
+        ws.send(Message::Text(select.to_string().into())).await.unwrap();
+        let desc = Vc::recv(&mut ws, 4).await;
+        assert_eq!(desc["mode"], mode.name());
+        assert_eq!(desc["dave_protocol_version"], 0);
+        let key: Vec<u8> = desc["secret_key"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8).collect();
+        Vc { ws, udp, ssrc, key: key.try_into().unwrap(), mode }
+    }
+
+    async fn send_op(&mut self, op: u64, d: Value) {
+        self.ws.send(Message::Text(json!({"op": op, "d": d}).to_string().into())).await.unwrap();
+    }
+
+    async fn send_audio(&self, seq: u16, payload: &[u8], counter: u32) {
+        let mut h = vec![0x80, 0x78];
+        h.extend_from_slice(&seq.to_be_bytes());
+        h.extend_from_slice(&(seq as u32 * 960).to_be_bytes());
+        h.extend_from_slice(&self.ssrc.to_be_bytes());
+        let pkt = dcb::voice::crypto::seal(self.mode, &self.key, &h, payload, counter).unwrap();
+        self.udp.send(&pkt).await.unwrap();
+    }
+
+    /// The next media packet, decrypted: (ssrc, payload), or None after `ms`.
+    async fn recv_audio(&self, ms: u64) -> Option<(u32, Vec<u8>)> {
+        let mut buf = [0u8; 2000];
+        let n = tokio::time::timeout(Duration::from_millis(ms), self.udp.recv(&mut buf)).await.ok()?.unwrap();
+        let (_, plain) = dcb::voice::crypto::open(self.mode, &self.key, &buf[..n]).expect("packet decrypts with my key");
+        Some((u32::from_be_bytes(buf[8..12].try_into().unwrap()), plain))
+    }
+}
+
+#[tokio::test]
+async fn voice_channels_carry_audio() {
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("va").await;
+    let (b, bid) = s.user("vb").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let (st, vc) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Lounge", "type": 2, "bitrate": 64000})).await;
+    assert_eq!(st, 200, "{vc}");
+    let vch = vc["id"].as_str().unwrap().to_string();
+
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    let ra = ga.identify(&a, MODERN_CAPS).await;
+    let mut gb = Gw::connect(&s, "v=9&encoding=json").await;
+    let rb = gb.identify(&b, MODERN_CAPS).await;
+    let (sa, sb) = (ra["session_id"].as_str().unwrap().to_string(), rb["session_id"].as_str().unwrap().to_string());
+
+    let (state_a, server_a) = voice_join(&mut ga, &aid, &gid, Some(&vch)).await;
+    assert_eq!(state_a["channel_id"], vch.as_str());
+    assert_eq!(state_a["session_id"], sa.as_str());
+    let seen_by_b = gb.wait("VOICE_STATE_UPDATE").await;
+    assert_eq!(seen_by_b["user_id"], aid.as_str());
+    let (_, server_b) = voice_join(&mut gb, &bid, &gid, Some(&vch)).await;
+
+    let (st, vs) = s.get(&format!("/guilds/{gid}/voice-states/{aid}"), &b).await;
+    assert_eq!((st, vs["channel_id"].clone()), (StatusCode::OK, json!(vch)));
+
+    let mut va = Vc::connect(&s, &server_a.unwrap(), &gid, &aid, &sa, dcb::voice::Mode::Aes256Gcm).await;
+    let mut vb = Vc::connect(&s, &server_b.unwrap(), &gid, &bid, &sb, dcb::voice::Mode::XChaCha20Poly1305).await;
+    // B is introduced to A, and A to B.
+    assert_eq!(Vc::recv(&mut va.ws, 11).await["user_ids"], json!([bid]));
+    let intro = Vc::recv(&mut vb.ws, 5).await;
+    assert_eq!((intro["user_id"].clone(), intro["ssrc"].clone()), (json!(aid), json!(va.ssrc)));
+
+    va.send_op(5, json!({"speaking": 1, "delay": 0, "ssrc": va.ssrc})).await;
+    let sp = Vc::recv(&mut vb.ws, 5).await;
+    assert_eq!((sp["user_id"].clone(), sp["speaking"].clone()), (json!(aid), json!(1)));
+
+    // Audio from A reaches B, re-encrypted with B's own key and mode.
+    va.send_audio(1, b"opus frame one", 0).await;
+    let (ssrc, payload) = vb.recv_audio(3000).await.expect("B hears A");
+    assert_eq!((ssrc, payload.as_slice()), (va.ssrc, &b"opus frame one"[..]));
+    vb.send_audio(1, b"reply", 0).await;
+    assert_eq!(va.recv_audio(3000).await.expect("A hears B").1, b"reply");
+    // A packet sealed with the wrong key goes nowhere.
+    let mut h = vec![0x80, 0x78, 0, 2, 0, 0, 0, 0];
+    h.extend_from_slice(&va.ssrc.to_be_bytes());
+    va.udp.send(&dcb::voice::crypto::seal(va.mode, &[9; 32], &h, b"forged", 1).unwrap()).await.unwrap();
+    assert!(vb.recv_audio(300).await.is_none());
+
+    // The owner disconnects B: B's state clears and A's voice connection is told.
+    let (st, v) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/members/{bid}"), Some(&a), Some(json!({"channel_id": null}))).await;
+    assert!(st.is_success(), "{st} {v}");
+    let left = gb.wait("VOICE_STATE_UPDATE").await;
+    assert_eq!((left["user_id"].clone(), left["channel_id"].clone()), (json!(bid), Value::Null));
+    assert_eq!(Vc::recv(&mut va.ws, 13).await["user_id"], json!(bid));
+    va.send_audio(3, b"anyone?", 2).await;
+    let mut buf = [0u8; 2000];
+    assert!(tokio::time::timeout(Duration::from_millis(300), vb.udp.recv(&mut buf)).await.is_err(), "B no longer receives");
+    let (st, err) = s.get(&format!("/guilds/{gid}/voice-states/{bid}"), &a).await;
+    assert_eq!((st, err["code"].clone()), (StatusCode::NOT_FOUND, json!(10065)));
+
+    // A leaves on its own; a bad token is refused.
+    let (left, _) = voice_join(&mut ga, &aid, &gid, None).await;
+    assert_eq!(left["channel_id"], Value::Null);
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/?v=8", s.voice)).await.unwrap();
+    Vc::recv(&mut ws, 8).await;
+    ws.send(Message::Text(json!({"op": 0, "d": {"server_id": gid, "user_id": aid, "session_id": sa, "token": "nope"}}).to_string().into())).await.unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+            Some(Ok(Message::Close(Some(f)))) => {
+                assert_eq!(u16::from(f.code), 4004);
+                break;
+            }
+            Some(Ok(_)) => continue,
+            other => panic!("expected close, got {other:?}"),
+        }
+    }
 }

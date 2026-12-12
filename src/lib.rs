@@ -19,3 +19,4 @@ pub mod storage;
 pub mod unfurl;
 pub mod store;
 pub mod views;
+pub mod voice;

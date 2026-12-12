@@ -30,13 +30,14 @@ pub struct Config {
     pub features: FeaturesConfig,
     pub embeds: EmbedsConfig,
     pub search: SearchConfig,
+    pub voice: VoiceConfig,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             instance: InstanceConfig::default(),
-            roles: vec!["api".into(), "gateway".into(), "cdn".into()],
+            roles: vec!["api".into(), "gateway".into(), "cdn".into(), "voice".into()],
             api: ApiConfig::default(),
             gateway: GatewayConfig::default(),
             cdn: CdnConfig::default(),
@@ -50,6 +51,7 @@ impl Default for Config {
             features: FeaturesConfig::default(),
             embeds: EmbedsConfig::default(),
             search: SearchConfig::default(),
+            voice: VoiceConfig::default(),
         }
     }
 }
@@ -486,5 +488,44 @@ pub struct SearchConfig {
 impl Default for SearchConfig {
     fn default() -> Self {
         Self { enabled: true, max_counted: 10_000, max_offset: 9975, max_channels: 2000 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    pub enabled: bool,
+    /// Where the voice WebSocket listens.
+    pub bind: String,
+    /// The `host:port` clients connect to for voice signalling, one per voice process.
+    /// A channel always goes to `endpoints[channel_id % len]`, so list every voice
+    /// process here, in the same order everywhere.
+    pub endpoints: Vec<String>,
+    /// This process's own entry in `endpoints` (it serves only the channels that map to it).
+    /// Empty means "serve every channel", which is right for a single voice process.
+    pub this_endpoint: String,
+    /// UDP socket for audio and video packets.
+    pub udp_bind: String,
+    /// The address clients send UDP packets to (what the voice Ready reports).
+    pub udp_public_ip: String,
+    /// 0 means the port of udp_bind.
+    pub udp_public_port: u16,
+    pub token_ttl_secs: u64,
+    pub heartbeat_interval_ms: u64,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind: "0.0.0.0:8083".into(),
+            endpoints: vec!["localhost:8083".into()],
+            this_endpoint: String::new(),
+            udp_bind: "0.0.0.0:50000".into(),
+            udp_public_ip: "127.0.0.1".into(),
+            udp_public_port: 0,
+            token_ttl_secs: 300,
+            heartbeat_interval_ms: 13_750,
+        }
     }
 }

@@ -781,6 +781,9 @@ struct PatchMember {
     roles: Option<Vec<String>>,
     mute: Option<bool>,
     deaf: Option<bool>,
+    /// Move to another voice channel, or null to disconnect.
+    #[serde(default, with = "double_option")]
+    channel_id: Option<Option<String>>,
     #[serde(default, with = "double_option")]
     communication_disabled_until: Option<Option<chrono::DateTime<chrono::Utc>>>,
     /// Per-guild profile, only for yourself.
@@ -906,7 +909,20 @@ async fn patch_member(
             .execute(&mut *tx)
             .await?;
     }
+    if b.channel_id.is_some() && !ctx.has(perm::MOVE_MEMBERS) && uid != me.id {
+        return Err(ApiError::missing_permissions());
+    }
     tx.commit().await?;
+    if b.mute.is_some() || b.deaf.is_some() {
+        super::voice::member_flags_changed(&state, g.id, uid).await?;
+    }
+    if let Some(to) = &b.channel_id {
+        let to = to.as_deref().map(|c| parse_id("channel_id", c)).transpose()?;
+        super::voice::move_member(&state, g.id, uid, me.id, to).await?;
+        // 26: member moved, 27: member disconnected.
+        let action = if to.is_some() { 26 } else { 27 };
+        super::audit::log(&state, g.id, me.id, action, Some(uid), reason.as_deref(), json!([])).await;
+    }
     super::audit::log(&state, g.id, me.id, 24, Some(uid), reason.as_deref(), json!([])).await;
     Ok(Json(member_update_dispatch(&state, g.id, uid).await?))
 }

@@ -131,6 +131,15 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    if cfg.has_role("voice") && cfg.voice.enabled {
+        let (app, _server) = dcb::voice::start(state.clone()).await?;
+        let listener = tokio::net::TcpListener::bind(&cfg.voice.bind).await.with_context(|| format!("binding voice to {}", cfg.voice.bind))?;
+        tracing::info!("voice listening on {} (udp {}, public {}:{})", cfg.voice.bind, cfg.voice.udp_bind, _server.public_ip, _server.public_port);
+        tasks.spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+    }
+
     tokio::select! {
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
         r = tasks.join_next() => if let Some(Err(e)) = r { anyhow::bail!("a server task failed: {e}") },

@@ -69,7 +69,7 @@ pub async fn gateway_guild(
         "stage_instances": [],
         "guild_scheduled_events": crate::api::events::guild_events_json(state, g.id).await?,
         "activity_instances": [],
-        "voice_states": [],
+        "voice_states": crate::api::voice::guild_states_json(state, g.id).await?,
         "presences": [],
         "application_command_counts": {},
         "data_mode": "full",
