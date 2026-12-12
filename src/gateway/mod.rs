@@ -226,7 +226,12 @@ impl Session {
 
 pub fn router(state: State) -> Router {
     cluster::start(state.clone());
-    Router::new().route("/", get(upgrade)).fallback(get(upgrade)).with_state(state)
+    Router::new()
+        .route("/", get(upgrade))
+        .route("/remote-auth", get(crate::api::remote_auth::upgrade))
+        .route("/remote-auth/", get(crate::api::remote_auth::upgrade))
+        .fallback(get(upgrade))
+        .with_state(state)
 }
 
 #[derive(Deserialize)]

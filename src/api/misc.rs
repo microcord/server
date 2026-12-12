@@ -78,6 +78,7 @@ async fn instance(AxState(state): AxState<State>) -> Json<Value> {
         "description": c.instance.description,
         "api_endpoint": format!("{}/api", c.api.public_url.trim_end_matches('/')),
         "gateway": c.gateway.public_url,
+        "remote_auth": format!("{}/remote-auth", c.gateway.public_url.trim_end_matches('/')),
         "cdn": c.cdn.public_url,
         "api_versions": c.api.versions,
         "default_api_version": c.api.default_version,

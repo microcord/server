@@ -4368,3 +4368,102 @@ async fn notification_center_and_recent_mentions() {
     assert!(ms.as_array().unwrap().is_empty());
     let _ = me_a;
 }
+
+#[tokio::test]
+async fn remote_auth_qr_login() {
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    use rsa::pkcs8::EncodePublicKey;
+    use rsa::{Oaep, RsaPrivateKey};
+    use sha2::{Digest, Sha256};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let Some(s) = server().await else { return };
+    let (phone, phone_id) = s.user("ra_phone").await;
+
+    // A foreign page can't open the socket.
+    let mut req = format!("{}/remote-auth?v=2", s.gw).into_client_request().unwrap();
+    req.headers_mut().insert("origin", "https://evil.example".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(req).await.is_err());
+
+    let key = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+    let spki = key.to_public_key().to_public_key_der().unwrap();
+    let dec = |b64: &str| key.decrypt(Oaep::new::<Sha256>(), &STANDARD.decode(b64).unwrap()).unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/remote-auth?v=2", s.gw)).await.unwrap();
+    async fn next(ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>) -> Value {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), ws.next()).await.unwrap().unwrap().unwrap() {
+                Message::Text(t) => return serde_json::from_str(&t).unwrap(),
+                Message::Close(f) => return json!({"closed": f.map(|f| u16::from(f.code))}),
+                _ => {}
+            }
+        }
+    }
+    let hello = next(&mut ws).await;
+    assert_eq!(hello["op"], "hello");
+    ws.send(Message::Text(json!({"op": "init", "encoded_public_key": STANDARD.encode(spki.as_bytes())}).to_string().into())).await.unwrap();
+    let np = next(&mut ws).await;
+    assert_eq!(np["op"], "nonce_proof");
+    let nonce = dec(np["encrypted_nonce"].as_str().unwrap());
+    ws.send(Message::Text(json!({"op": "heartbeat"}).to_string().into())).await.unwrap();
+    assert_eq!(next(&mut ws).await["op"], "heartbeat_ack");
+    ws.send(Message::Text(json!({"op": "nonce_proof", "nonce": URL_SAFE_NO_PAD.encode(&nonce)}).to_string().into())).await.unwrap();
+    let init = next(&mut ws).await;
+    assert_eq!(init["op"], "pending_remote_init");
+    let fp = init["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(fp, URL_SAFE_NO_PAD.encode(Sha256::digest(spki.as_bytes())));
+
+    // The phone scans the code: the desktop learns who it is.
+    let (st, bad) = s.post("/users/@me/remote-auth", &phone, json!({"fingerprint": "nope"})).await;
+    assert_eq!(st, 400, "{bad}");
+    let (st, h) = s.post("/users/@me/remote-auth", &phone, json!({"fingerprint": fp})).await;
+    assert_eq!(st, 200, "{h}");
+    let handshake = h["handshake_token"].as_str().unwrap().to_string();
+    let ticket_ev = next(&mut ws).await;
+    assert_eq!(ticket_ev["op"], "pending_ticket");
+    let payload = String::from_utf8(dec(ticket_ev["encrypted_user_payload"].as_str().unwrap())).unwrap();
+    assert!(payload.starts_with(&format!("{phone_id}:")), "{payload}");
+    // Someone else can't finish it.
+    let (other, _) = s.user("ra_other").await;
+    let (st, _) = s.post("/users/@me/remote-auth/finish", &other, json!({"handshake_token": handshake})).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.post("/users/@me/remote-auth/finish", &phone, json!({"handshake_token": handshake})).await;
+    assert_eq!(st, 204);
+    let login = next(&mut ws).await;
+    assert_eq!(login["op"], "pending_login");
+    assert_eq!(next(&mut ws).await["closed"], 1000);
+
+    // The desktop swaps the ticket for its token, once.
+    let ticket = login["ticket"].as_str().unwrap();
+    let (st, t) = s.req(reqwest::Method::POST, "/users/@me/remote-auth/login", None, Some(json!({"ticket": ticket}))).await;
+    assert_eq!(st, 200, "{t}");
+    let token = String::from_utf8(dec(t["encrypted_token"].as_str().unwrap())).unwrap();
+    let (st, me) = s.get("/users/@me", &token).await;
+    assert_eq!(st, 200);
+    assert_eq!(me["id"], phone_id);
+    let (st, _) = s.req(reqwest::Method::POST, "/users/@me/remote-auth/login", None, Some(json!({"ticket": ticket}))).await;
+    assert_eq!(st, 400);
+
+    // Cancelling tells the desktop and closes its socket.
+    let key2 = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+    let spki2 = key2.to_public_key().to_public_key_der().unwrap();
+    let (mut ws2, _) = tokio_tungstenite::connect_async(format!("{}/remote-auth?v=2", s.gw)).await.unwrap();
+    next(&mut ws2).await;
+    ws2.send(Message::Text(json!({"op": "init", "encoded_public_key": STANDARD.encode(spki2.as_bytes())}).to_string().into())).await.unwrap();
+    let np = next(&mut ws2).await;
+    let n2 = key2.decrypt(Oaep::new::<Sha256>(), &STANDARD.decode(np["encrypted_nonce"].as_str().unwrap()).unwrap()).unwrap();
+    ws2.send(Message::Text(json!({"op": "nonce_proof", "nonce": URL_SAFE_NO_PAD.encode(&n2)}).to_string().into())).await.unwrap();
+    let fp2 = next(&mut ws2).await["fingerprint"].as_str().unwrap().to_string();
+    let (_, h2) = s.post("/users/@me/remote-auth", &phone, json!({"fingerprint": fp2})).await;
+    next(&mut ws2).await;
+    let (st, _) = s.post("/users/@me/remote-auth/cancel", &phone, json!({"handshake_token": h2["handshake_token"]})).await;
+    assert_eq!(st, 204);
+    assert_eq!(next(&mut ws2).await["op"], "cancel");
+
+    // A wrong nonce fails the handshake.
+    let (mut ws3, _) = tokio_tungstenite::connect_async(format!("{}/remote-auth?v=2", s.gw)).await.unwrap();
+    next(&mut ws3).await;
+    ws3.send(Message::Text(json!({"op": "init", "encoded_public_key": STANDARD.encode(spki2.as_bytes())}).to_string().into())).await.unwrap();
+    next(&mut ws3).await;
+    ws3.send(Message::Text(json!({"op": "nonce_proof", "nonce": "AAAA"}).to_string().into())).await.unwrap();
+    assert_eq!(next(&mut ws3).await["closed"], 4002);
+}

@@ -136,6 +136,9 @@ pub struct GatewayConfig {
     /// With DEBOUNCE_MESSAGE_REACTIONS, others' reactions on a message are held this
     /// long and sent together as MESSAGE_REACTION_ADD_MANY.
     pub reaction_debounce_ms: u64,
+    /// Page origins allowed to open the QR login socket (`/remote-auth`). Empty means
+    /// the origins of `api.public_url` and `gateway.public_url`.
+    pub remote_auth_origins: Vec<String>,
 }
 
 impl Default for GatewayConfig {
@@ -150,6 +153,7 @@ impl Default for GatewayConfig {
             identify_timeout_secs: 30,
             full_member_request_secs: 30,
             reaction_debounce_ms: 1000,
+            remote_auth_origins: vec![],
         }
     }
 }
