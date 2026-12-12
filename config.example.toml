@@ -114,3 +114,10 @@ cache_secs = 3600
 cache_entries = 10000
 media_proxy = true                # preview images load via the CDN, not from third-party sites
 media_proxy_max_bytes = 26214400
+
+[search]
+# Message search (word prefixes, author, mentions, has:, dates, pinned).
+enabled = true
+max_counted = 10000               # total_results stops counting here
+max_offset = 9975
+max_channels = 2000               # most channels covered by one guild-wide search

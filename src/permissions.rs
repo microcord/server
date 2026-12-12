@@ -93,9 +93,10 @@ pub struct Overwrite {
     /// 0 = role, 1 = member.
     #[serde(rename = "type", deserialize_with = "crate::models::int_or_string")]
     pub kind: i64,
-    #[serde(with = "crate::models::perm_string")]
+    /// Both default to none when a client leaves one out, as Discord allows.
+    #[serde(with = "crate::models::perm_string", default)]
     pub allow: u64,
-    #[serde(with = "crate::models::perm_string")]
+    #[serde(with = "crate::models::perm_string", default)]
     pub deny: u64,
 }
 

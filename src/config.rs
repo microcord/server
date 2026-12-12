@@ -29,6 +29,7 @@ pub struct Config {
     pub rate_limits: RateLimitConfig,
     pub features: FeaturesConfig,
     pub embeds: EmbedsConfig,
+    pub search: SearchConfig,
 }
 
 impl Default for Config {
@@ -48,6 +49,7 @@ impl Default for Config {
             rate_limits: RateLimitConfig::default(),
             features: FeaturesConfig::default(),
             embeds: EmbedsConfig::default(),
+            search: SearchConfig::default(),
         }
     }
 }
@@ -421,5 +423,24 @@ impl Config {
 
     pub fn has_role(&self, role: &str) -> bool {
         self.roles.iter().any(|r| r == role)
+    }
+}
+
+/// Message search.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    pub enabled: bool,
+    /// Results past this count are not counted exactly; `total_results` stops here.
+    pub max_counted: i64,
+    /// Highest `offset` a client may page to (Discord allows 9975).
+    pub max_offset: i64,
+    /// Most channels searched in one guild query; larger guilds search the newest ones.
+    pub max_channels: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self { enabled: true, max_counted: 10_000, max_offset: 9975, max_channels: 2000 }
     }
 }

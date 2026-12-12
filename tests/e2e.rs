@@ -1045,3 +1045,50 @@ async fn threads_and_forums() {
     let (st, _) = s.get(&format!("/channels/{post_id}"), &a).await;
     assert_eq!(st, 404);
 }
+
+#[tokio::test]
+async fn message_search() {
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("search_owner").await;
+    let (b, b_id) = s.user("search_member").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    // A channel b can't see.
+    let (_, hidden) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "staff", "permission_overwrites": [{"id": gid, "type": 0, "deny": "1024"}]})).await;
+    let hid = hidden["id"].as_str().unwrap().to_string();
+    s.post(&format!("/channels/{hid}/messages"), &a, json!({"content": "secret banana plans"})).await;
+    s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "I like Bananas a lot"})).await;
+    s.post(&format!("/channels/{ch}/messages"), &b, json!({"content": format!("banana bread for <@{a_id}>? see https://example.com")})).await;
+    s.post(&format!("/channels/{ch}/messages"), &b, json!({"content": "nothing to see"})).await;
+
+    let (st, r) = s.get(&format!("/guilds/{gid}/messages/search?content=banana"), &b).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["total_results"], 2);
+    let first = &r["messages"][0][0];
+    assert!(first["content"].as_str().unwrap().starts_with("banana bread"), "newest first: {first}");
+    assert_eq!(first["hit"], true);
+    assert_eq!(first["guild_id"], gid);
+    // The owner sees the hidden channel's message too.
+    let (_, r) = s.get(&format!("/guilds/{gid}/messages/search?content=banana"), &a).await;
+    assert_eq!(r["total_results"], 3);
+    // Filters.
+    let (_, r) = s.get(&format!("/guilds/{gid}/messages/search?author_id={b_id}"), &b).await;
+    assert_eq!(r["total_results"], 2);
+    let (_, r) = s.get(&format!("/guilds/{gid}/messages/search?mentions={a_id}"), &b).await;
+    assert_eq!(r["total_results"], 1);
+    let (_, r) = s.get(&format!("/guilds/{gid}/messages/search?has=link"), &b).await;
+    assert_eq!(r["total_results"], 1);
+    let (_, r) = s.get(&format!("/guilds/{gid}/messages/search?has=-link&author_id={b_id}"), &b).await;
+    assert_eq!(r["messages"][0][0]["content"], "nothing to see");
+    let (_, r) = s.get(&format!("/guilds/{gid}/messages/search?content=banana&sort_order=asc"), &b).await;
+    assert_eq!(r["messages"][0][0]["content"], "I like Bananas a lot");
+    let (_, r) = s.get(&format!("/guilds/{gid}/messages/search?content=banana&limit=1&offset=1"), &b).await;
+    assert_eq!((r["total_results"].clone(), r["messages"].as_array().unwrap().len()), (json!(2), 1));
+    // Channel search and access checks.
+    let (_, r) = s.get(&format!("/channels/{ch}/messages/search?content=bread"), &b).await;
+    assert_eq!(r["total_results"], 1);
+    let (st, _) = s.get(&format!("/channels/{hid}/messages/search?content=banana"), &b).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.get(&format!("/guilds/{gid}/messages/search?offset=99999"), &b).await;
+    assert_eq!(st, 400);
+}

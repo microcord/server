@@ -26,8 +26,6 @@ pub fn routes() -> Router<State> {
         .route("/read-states/ack-bulk", post(ack_bulk))
         .route("/voice/regions", get(voice_regions))
         .route("/guilds/{guild_id}/regions", get(voice_regions))
-        .route("/guilds/{guild_id}/messages/search", get(empty_search))
-        .route("/channels/{channel_id}/messages/search", get(empty_search))
         .route("/science", post(|| async { no_content() }))
         .route("/track", post(|| async { no_content() }))
         .route("/metrics", post(|| async { no_content() }))
@@ -113,10 +111,6 @@ async fn country_code(AxState(state): AxState<State>) -> Json<Value> {
 
 async fn voice_regions() -> Json<Value> {
     Json(json!([{ "id": "local", "name": "Local", "optimal": true, "deprecated": false, "custom": false }]))
-}
-
-async fn empty_search() -> Json<Value> {
-    Json(json!({ "messages": [], "total_results": 0, "analytics_id": "0", "doing_deep_historical_index": false }))
 }
 
 async fn get_note(Path(user_id): Path<String>) -> Response {
