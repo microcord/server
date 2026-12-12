@@ -73,20 +73,28 @@ fn id_str(id: i64) -> Value {
     json!(id.to_string())
 }
 
-/// The application a caller acts for: a bot's application, else the user itself.
-async fn app_id(state: &State, me: &UserRow) -> ApiResult<i64> {
+/// The application a bot acts for, if it is an application's bot.
+async fn bot_app(state: &State, me: &UserRow) -> ApiResult<Option<i64>> {
     if !me.bot {
-        return Ok(me.id);
+        return Ok(None);
     }
-    let app: Option<i64> = sqlx::query_scalar("SELECT id FROM applications WHERE bot_user_id = $1").bind(me.id).fetch_optional(&state.db).await?;
-    Ok(app.unwrap_or(me.id))
+    Ok(sqlx::query_scalar("SELECT id FROM applications WHERE bot_user_id = $1").bind(me.id).fetch_optional(&state.db).await?)
 }
 
 /// The caller and the application it acts for. With an OAuth2 Bearer token (which the
-/// router lets through only with `lobbies.write`) that is the token's application.
+/// router lets through only with `lobbies.write`) that is the token's application; a
+/// plain user gets a secret space of their own. Only an application's bot owns its
+/// lobbies: a player's token can join and chat, never moderate or add people.
 struct Caller {
     me: UserRow,
     app: i64,
+    is_app: bool,
+}
+
+impl Caller {
+    fn require_app(&self) -> ApiResult<()> {
+        if self.is_app { Ok(()) } else { Err(ApiError::missing_permissions()) }
+    }
 }
 
 impl FromRequestParts<State> for Caller {
@@ -94,11 +102,14 @@ impl FromRequestParts<State> for Caller {
 
     async fn from_request_parts(parts: &mut Parts, state: &State) -> Result<Self, Self::Rejection> {
         let Auth(me) = Auth::from_request_parts(parts, state).await?;
-        let app = match parts.extensions.get::<super::OAuthApp>() {
-            Some(a) => a.0,
-            None => app_id(state, &me).await?,
+        let (app, is_app) = match parts.extensions.get::<super::OAuthApp>() {
+            Some(a) => (a.0, false),
+            None => match bot_app(state, &me).await? {
+                Some(app) => (app, true),
+                None => (me.id, false),
+            },
         };
-        Ok(Caller { me, app })
+        Ok(Caller { me, app, is_app })
     }
 }
 
@@ -126,7 +137,7 @@ async fn fetch(state: &State, id: i64) -> ApiResult<Option<Lobby>> {
 async fn load(state: &State, lobby_id: &str, c: &Caller) -> ApiResult<Ctx> {
     let me = &c.me;
     let lobby = fetch(state, parse_id("lobby_id", lobby_id)?).await?.ok_or_else(unknown_lobby)?;
-    let owner = lobby.application_id == c.app;
+    let owner = c.is_app && lobby.application_id == c.app;
     let member: Option<i32> = sqlx::query_scalar("SELECT flags FROM lobby_members WHERE lobby_id = $1 AND user_id = $2")
         .bind(lobby.id)
         .bind(me.id)
@@ -168,8 +179,9 @@ async fn lobby_json(state: &State, l: &Lobby, gateway: bool) -> ApiResult<Value>
         "flags": l.flags,
     });
     if let Some(cid) = l.linked_channel_id {
+        // Members needn't be in the guild, so they see only what names the channel.
         if let Some(ch) = crate::db::channel(&state.db, cid).await? {
-            v["linked_channel"] = ch.json(true);
+            v["linked_channel"] = json!({"id": id_str(ch.id), "name": ch.name, "type": ch.kind, "guild_id": ch.guild_id.map(id_str)});
         }
     }
     if gateway {
@@ -397,7 +409,19 @@ async fn insert_lobby(state: &State, app: i64, secret: Option<&str>, body: &Valu
     .await?)
 }
 
+/// Lobbies an application (or a plain user's secret space) may open per minute.
+async fn creation_limit(state: &State, app: i64) -> ApiResult<()> {
+    state
+        .ratelimit
+        .check("lobby_create", &app.to_string(), 120, std::time::Duration::from_secs(60))
+        .await
+        .map(|_| ())
+        .map_err(|retry_after| ApiError::RateLimited { retry_after, global: false })
+}
+
 async fn create(AxState(state): AxState<State>, caller: Caller, body: Option<Json<Value>>) -> ApiResult<Json<Value>> {
+    caller.require_app()?;
+    creation_limit(&state, caller.app).await?;
     let body = body.map(|b| b.0).unwrap_or(Value::Null);
     let members = if body["members"].is_null() { vec![] } else { member_list("members", &body["members"], 0, 25)? };
     let users = crate::db::users(&state.db, &members.iter().map(|m| m.id).collect::<Vec<_>>()).await?;
@@ -436,7 +460,10 @@ async fn join_or_create(AxState(state): AxState<State>, caller: Caller, Json(bod
     .await?;
     let l = match existing {
         Some(l) => l,
-        None => insert_lobby(&state, app, Some(secret), &body, "lobby_metadata").await?,
+        None => {
+            creation_limit(&state, app).await?;
+            insert_lobby(&state, app, Some(secret), &body, "lobby_metadata").await?
+        }
     };
     put_member(&state, &l, caller.me.id, member_meta, None).await?;
     Ok(Json(lobby_json(&state, &l, false).await?))
@@ -584,7 +611,13 @@ async fn lobby_invite(state: &State, caller: &Caller, lobby_id: &str, target: Op
             c.require_member()?;
             caller.me.id
         }
-        Some(u) => parse_id("user_id", u)?,
+        Some(u) => {
+            let uid = parse_id("user_id", u)?;
+            if uid != caller.me.id {
+                c.require_owner()?;
+            }
+            uid
+        }
     };
     let in_lobby: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM lobby_members WHERE lobby_id = $1 AND user_id = $2)")
         .bind(c.lobby.id)

@@ -131,6 +131,14 @@ impl Server {
         (token, me["id"].as_str().unwrap().to_string())
     }
 
+    /// Makes an application for `owner` and returns (its bot's "Bot ..." token, app id).
+    async fn app_bot(&self, owner: &str, name: &str) -> (String, String) {
+        let (_, app) = self.post("/applications", owner, json!({"name": name})).await;
+        let app_id = app["id"].as_str().unwrap().to_string();
+        let (_, t) = self.post(&format!("/applications/{app_id}/bot/reset"), owner, json!({})).await;
+        (format!("Bot {}", t["token"].as_str().unwrap()), app_id)
+    }
+
     /// Creates a guild and returns (guild id, general channel id).
     async fn guild(&self, token: &str) -> (String, String) {
         let (s, g) = self.post("/guilds", token, json!({"name": "Test Guild"})).await;
@@ -5565,7 +5573,8 @@ async fn discovery_listing_metadata_and_profile() {
 async fn lobby_members_messages_and_links() {
     use reqwest::Method as M;
     let Some(s) = server().await else { return };
-    let (a, _a_id) = s.user("lb_owner").await;
+    let (dev, _) = s.user("lb_owner").await;
+    let (a, _) = s.app_bot(&dev, "Lobby Owner").await;
     let (b, b_id) = s.user("lb_bob").await;
     let (c, c_id) = s.user("lb_carol").await;
     let mut gb = Gw::connect(&s, "v=9").await;
@@ -5776,7 +5785,8 @@ async fn oauth_token(s: &Server, owner: &str, app_id: &str, user: &str, scope: &
 async fn lobby_message_delete_oauth2_scope_and_region() {
     use reqwest::Method as M;
     let Some(s) = server_with(|c| c.voice.lobby_region = "eu-west".into()).await else { return };
-    let (a, _) = s.user("lbd_owner").await;
+    let (dev, _) = s.user("lbd_owner").await;
+    let (a, _) = s.app_bot(&dev, "Lobby Owner").await;
     let (b, b_id) = s.user("lbd_bob").await;
     let (c, c_id) = s.user("lbd_carol").await;
     let mut gb = Gw::connect(&s, "v=9").await;
@@ -5804,10 +5814,10 @@ async fn lobby_message_delete_oauth2_scope_and_region() {
     assert_eq!(list, json!([]));
 
     // OAuth2: lobby routes need lobbies.write, and act for the token's application.
-    let (_, app) = s.post("/applications", &a, json!({"name": "Lobby Game"})).await;
+    let (_, app) = s.post("/applications", &dev, json!({"name": "Lobby Game"})).await;
     let app_id = app["id"].as_str().unwrap().to_string();
-    let ident = oauth_token(&s, &a, &app_id, &b, "identify").await;
-    let lw = oauth_token(&s, &a, &app_id, &b, "identify+lobbies.write").await;
+    let ident = oauth_token(&s, &dev, &app_id, &b, "identify").await;
+    let lw = oauth_token(&s, &dev, &app_id, &b, "identify+lobbies.write").await;
     let (st, err) = s.req(M::PUT, "/lobbies", Some(&ident), Some(json!({"secret": "oauth"}))).await;
     assert_eq!((st.as_u16(), err["code"].clone()), (403, json!(50001)));
     let (st, ol) = s.req(M::PUT, "/lobbies", Some(&lw), Some(json!({"secret": "oauth"}))).await;
@@ -5835,7 +5845,8 @@ async fn lobby_message_delete_oauth2_scope_and_region() {
 #[tokio::test]
 async fn lobbies_in_ready() {
     let Some(s) = server().await else { return };
-    let (a, _) = s.user("lbr_owner").await;
+    let (dev, _) = s.user("lbr_owner").await;
+    let (a, _) = s.app_bot(&dev, "Lobby Owner").await;
     let (b, b_id) = s.user("lbr_bob").await;
     let (_, l) = s.post("/lobbies", &a, json!({"metadata": {"map": "dust"}, "members": [{"id": b_id, "metadata": {"team": "red"}}]})).await;
     let lid = l["id"].as_str().unwrap().to_string();
@@ -5895,10 +5906,52 @@ async fn guild_integration_routes() {
 }
 
 #[tokio::test]
+async fn only_the_apps_bot_owns_its_lobbies() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (dev, _) = s.user("lbo_dev").await;
+    let (bot, app_id) = s.app_bot(&dev, "Owned Lobbies").await;
+    let (b, b_id) = s.user("lbo_bob").await;
+    let (mallory, m_id) = s.user("lbo_mallory").await;
+    let (_, l) = s.post("/lobbies", &bot, json!({"members": [{"id": b_id}]})).await;
+    let lid = l["id"].as_str().unwrap().to_string();
+    let (_, msg) = s.post(&format!("/lobbies/{lid}/messages"), &b, json!({"content": "private"})).await;
+    let mid = msg["id"].as_str().unwrap().to_string();
+
+    // A player's token for the same game is not the game: it can't read, post into,
+    // delete in or invite people from lobbies it isn't in.
+    let token = oauth_token(&s, &dev, &app_id, &mallory, "identify+lobbies.write").await;
+    let (st, _) = s.get(&format!("/lobbies/{lid}/messages"), &token).await;
+    assert_eq!(st, 404);
+    let (st, _) = s.post(&format!("/lobbies/{lid}/messages"), &token, json!({"content": "hi"})).await;
+    assert_eq!(st, 404);
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{lid}/messages/{mid}"), Some(&token), None).await;
+    assert_eq!(st, 404);
+    let (st, _) = s.post(&format!("/lobbies/{lid}/members/{b_id}/invites"), &token, json!({})).await;
+    assert_eq!(st, 404);
+    // The bot may (once a channel is linked); members can't make invites for each other.
+    let (st, err) = s.post(&format!("/lobbies/{lid}/members/{b_id}/invites"), &bot, json!({})).await;
+    assert_eq!((st.as_u16(), err["code"].clone()), (404, json!(10003)));
+    let (_, l2) = s.post("/lobbies", &bot, json!({"members": [{"id": b_id}, {"id": m_id}]})).await;
+    let lid2 = l2["id"].as_str().unwrap();
+    let (st, _) = s.post(&format!("/lobbies/{lid2}/members/{b_id}/invites"), &mallory, json!({})).await;
+    assert_eq!(st, 403);
+
+    // A plain user can't pull strangers into a lobby of their own.
+    let (st, _) = s.post("/lobbies", &mallory, json!({"members": [{"id": b_id}]})).await;
+    assert_eq!(st, 403);
+    let (_, own) = s.req(M::PUT, "/lobbies", Some(&mallory), Some(json!({"secret": "mine"}))).await;
+    let own = own["id"].as_str().unwrap();
+    let (st, _) = s.req(M::PUT, &format!("/lobbies/{own}/members/{b_id}"), Some(&mallory), Some(json!({}))).await;
+    assert_eq!(st, 403);
+}
+
+#[tokio::test]
 async fn lobby_idle_timeout_shuts_it_down() {
     use reqwest::Method as M;
     let Some(s) = server().await else { return };
-    let (a, _) = s.user("lbi_owner").await;
+    let (dev, _) = s.user("lbi_owner").await;
+    let (a, _) = s.app_bot(&dev, "Lobby Owner").await;
     let (b, b_id) = s.user("lbi_bob").await;
     let mut ga = Gw::connect(&s, "v=9").await;
     ga.identify(&a, 0).await;
@@ -6102,7 +6155,8 @@ async fn discovery_categories_and_terms_from_config() {
 async fn lobby_voice_calls() {
     use reqwest::Method as M;
     let Some(s) = server().await else { return };
-    let (a, _) = s.user("lbv_owner").await;
+    let (dev, _) = s.user("lbv_owner").await;
+    let (a, _) = s.app_bot(&dev, "Lobby Owner").await;
     let (b, b_id) = s.user("lbv_bob").await;
     let (c, c_id) = s.user("lbv_carol").await;
     let (d, _) = s.user("lbv_dave").await;
