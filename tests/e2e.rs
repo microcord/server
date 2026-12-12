@@ -1187,3 +1187,70 @@ async fn snowflake_ids_are_claimed_once() {
     let (w3, p3, _c3) = dcb::snowflake::claim_ids(&db).await.unwrap();
     assert_eq!((w3, p3), (w1, p1));
 }
+
+#[tokio::test]
+async fn scheduled_events() {
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("event_owner").await;
+    let (b, b_id) = s.user("event_member").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+
+    let start = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let end = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+    // Members without Manage Events can't create; bad bodies are refused.
+    let (_, roles) = s.get(&format!("/guilds/{gid}/roles"), &a).await;
+    let everyone = roles.as_array().unwrap().iter().find(|r| r["id"] == gid).unwrap().clone();
+    let perms: u64 = everyone["permissions"].as_str().unwrap().parse().unwrap();
+    s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/roles/{gid}"), Some(&a), Some(json!({"permissions": (perms & !(1u64 << 44)).to_string()}))).await;
+    let body = json!({"name": "Game night", "entity_type": 3, "privacy_level": 2, "scheduled_start_time": start, "scheduled_end_time": end, "entity_metadata": {"location": "The park"}, "description": "Bring snacks"});
+    let (st, _) = s.post(&format!("/guilds/{gid}/scheduled-events"), &b, body.clone()).await;
+    assert_eq!(st, 403);
+    let (st, err) = s.post(&format!("/guilds/{gid}/scheduled-events"), &a, json!({"name": "x", "entity_type": 3, "privacy_level": 2, "scheduled_start_time": start})).await;
+    assert_eq!(st, 400, "{err}");
+    assert!(err["errors"]["scheduled_end_time"].is_object(), "{err}");
+
+    let (st, ev) = s.post(&format!("/guilds/{gid}/scheduled-events"), &a, body).await;
+    assert_eq!(st, 200, "{ev}");
+    let eid = ev["id"].as_str().unwrap().to_string();
+    assert_eq!(ev["entity_metadata"]["location"], "The park");
+    assert_eq!(ev["status"], 1);
+    assert_eq!(ev["creator"]["id"], a_id);
+    assert_eq!(ev["user_count"], 1);
+    assert_eq!(gb.wait("GUILD_SCHEDULED_EVENT_CREATE").await["id"], eid);
+
+    // Interest.
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/guilds/{gid}/scheduled-events/{eid}/users/@me"), Some(&b), None).await;
+    assert_eq!(st, 204);
+    let add = gb.wait("GUILD_SCHEDULED_EVENT_USER_ADD").await;
+    assert_eq!((add["user_id"].clone(), add["guild_scheduled_event_id"].clone()), (json!(b_id), json!(eid)));
+    let (_, users) = s.get(&format!("/guilds/{gid}/scheduled-events/{eid}/users?with_member=true"), &b).await;
+    assert_eq!(users.as_array().unwrap().len(), 2);
+    let (_, list) = s.get(&format!("/guilds/{gid}/scheduled-events?with_user_count=true"), &b).await;
+    assert_eq!(list[0]["user_count"], 2);
+
+    // READY carries it.
+    let mut gb2 = Gw::connect(&s, "v=9").await;
+    let ready = gb2.identify(&b, 0).await;
+    let g = ready["guilds"].as_array().unwrap().iter().find(|g| g["id"] == gid).unwrap().clone();
+    assert_eq!(g["guild_scheduled_events"][0]["id"], eid);
+
+    // Start, then a bad transition, then finish.
+    let (st, up) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/scheduled-events/{eid}"), Some(&a), Some(json!({"status": 2}))).await;
+    assert_eq!(st, 200, "{up}");
+    assert_eq!(gb.wait("GUILD_SCHEDULED_EVENT_UPDATE").await["status"], 2);
+    let (st, _) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/scheduled-events/{eid}"), Some(&a), Some(json!({"status": 4}))).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/scheduled-events/{eid}"), Some(&a), Some(json!({"status": 3}))).await;
+    assert_eq!(st, 200);
+    let (_, list) = s.get(&format!("/guilds/{gid}/scheduled-events"), &b).await;
+    assert_eq!(list.as_array().unwrap().len(), 0);
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/guilds/{gid}/scheduled-events/{eid}"), Some(&b), None).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/guilds/{gid}/scheduled-events/{eid}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.get(&format!("/guilds/{gid}/scheduled-events/{eid}"), &a).await;
+    assert_eq!(st, 404);
+}

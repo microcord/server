@@ -269,6 +269,8 @@ pub struct LimitsConfig {
     pub sticker_max_bytes: usize,
     pub stickers_per_guild: i64,
     pub webhooks_per_channel: i64,
+    /// Upcoming and running scheduled events per guild.
+    pub scheduled_events_per_guild: usize,
     /// Audit log entries older than this are deleted.
     pub audit_log_retention_days: i64,
 }
@@ -294,6 +296,7 @@ impl Default for LimitsConfig {
             sticker_max_bytes: 512 * 1024,
             stickers_per_guild: 60,
             webhooks_per_channel: 15,
+            scheduled_events_per_guild: 100,
             audit_log_retention_days: 45,
         }
     }

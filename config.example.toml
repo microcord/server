@@ -90,6 +90,7 @@ emojis_per_guild = 50                  # static, and separately animated
 sticker_max_bytes = 524288              # PNG, APNG, GIF or Lottie JSON
 stickers_per_guild = 60
 webhooks_per_channel = 15
+scheduled_events_per_guild = 100
 audit_log_retention_days = 45         # older audit log entries are deleted
 
 [rate_limits]

@@ -51,7 +51,6 @@ pub fn routes() -> Router<State> {
         .route("/sticker-packs", get(|| async { Json(json!({"sticker_packs": []})) }))
         .route("/guilds/{guild_id}/premium/subscriptions", empty_list())
         .route("/guilds/{guild_id}/integrations", empty_list())
-        .route("/guilds/{guild_id}/scheduled-events", empty_list())
 }
 
 async fn gateway(AxState(state): AxState<State>) -> Json<Value> {

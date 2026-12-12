@@ -13,8 +13,8 @@ emojis, stickers, reactions, per-guild member avatars and link previews (with a 
 against fetching private addresses). From stage 3: incoming webhooks (create, execute by
 token with files, edit and delete their messages), the audit log with reasons, threads
 (public, private and announcement, with members, archiving, locking and auto-archive) and
-forum channels (posts with tags, the post search the client's forum view uses), and
-message search with Discord's filters. Voice is stage 5.
+forum channels (posts with tags, the post search the client's forum view uses), message search with Discord's filters, and scheduled events with "interested" users.
+From stage 4: several processes can share one database (see below). Voice is stage 5.
 
 ## Run it
 
@@ -95,6 +95,6 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 
 1. Text MVP (this)
 2. Avatars, icons, attachments, reactions, custom emojis, stickers, member avatars, link previews (done)
-3. Threads, forums, webhooks, audit log, search (done); scheduled events
+3. Threads, forums, webhooks, audit log, search, scheduled events (done)
 4. Shared event bus and horizontal scaling (Postgres bus done); shared rate limits, cross-node RESUME
 5. Voice and video
