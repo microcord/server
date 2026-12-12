@@ -23,6 +23,7 @@ impl Caps {
     pub const CLIENT_STATE_V2: u64 = 1 << 10;
     pub const AUTO_CALL_CONNECT: u64 = 1 << 12;
     pub const DEBOUNCE_MESSAGE_REACTIONS: u64 = 1 << 13;
+    pub const AUTO_LOBBY_CONNECT: u64 = 1 << 16;
 
     pub fn has(&self, f: u64) -> bool {
         self.0 & f == f
@@ -204,6 +205,9 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
         "ad_personalization_toggles_disabled": false,
         "regional_feature_config": {},
     });
+    if caps.has(Caps::AUTO_LOBBY_CONNECT) {
+        ready["lobbies"] = json!(crate::api::lobbies::for_user(state, me.id).await?);
+    }
     if !caps.has(Caps::LAZY_USER_NOTES) {
         ready["notes"] = crate::api::misc::notes_map(state, me.id).await?;
     }

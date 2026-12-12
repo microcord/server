@@ -652,6 +652,12 @@ impl Conn {
                 sess.push("CALL_CREATE", c, cap).await;
             }
         }
+        // Without AUTO_LOBBY_CONNECT the lobbies come as LOBBY_CREATE after READY.
+        if !caps.has(Caps::AUTO_LOBBY_CONNECT) {
+            for l in crate::api::lobbies::for_user(&self.state, user.id).await.unwrap_or_default() {
+                sess.push("LOBBY_CREATE", l, cap).await;
+            }
+        }
         evict_oldest_sessions(&self.state, user.id).await;
         self.state.gateway.sessions.insert(session_id, sess.clone());
         self.state.gateway.presences.connect(user.id, &status, activities);

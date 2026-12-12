@@ -174,6 +174,22 @@ async fn lobby_json(state: &State, l: &Lobby, gateway: bool) -> ApiResult<Value>
     Ok(v)
 }
 
+/// Gateway lobby objects for every lobby the user is in, for READY (`lobbies`, with
+/// AUTO_LOBBY_CONNECT) or the LOBBY_CREATE burst after it.
+pub async fn for_user(state: &State, user_id: i64) -> ApiResult<Vec<Value>> {
+    let rows = sqlx::query_as::<_, Lobby>(&format!(
+        "SELECT {COLS} FROM lobbies WHERE id IN (SELECT lobby_id FROM lobby_members WHERE user_id = $1) ORDER BY id"
+    ))
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for l in &rows {
+        out.push(lobby_json(state, l, true).await?);
+    }
+    Ok(out)
+}
+
 async fn dispatch_members(state: &State, l: &Lobby, name: &str, data: Value) -> ApiResult<()> {
     state.dispatch(Target::Users(member_ids(state, l.id).await?), name, data);
     Ok(())

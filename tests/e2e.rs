@@ -5587,3 +5587,29 @@ async fn lobby_message_delete_oauth2_scope_and_region() {
     let (st, _) = s.req(M::DELETE, &format!("/lobbies/{olid}/members/@me"), Some(&lw), None).await;
     assert_eq!(st, 204);
 }
+
+#[tokio::test]
+async fn lobbies_in_ready() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("lbr_owner").await;
+    let (b, b_id) = s.user("lbr_bob").await;
+    let (_, l) = s.post("/lobbies", &a, json!({"metadata": {"map": "dust"}, "members": [{"id": b_id, "metadata": {"team": "red"}}]})).await;
+    let lid = l["id"].as_str().unwrap().to_string();
+
+    // AUTO_LOBBY_CONNECT: the lobbies come in READY, and no LOBBY_CREATE follows.
+    let mut g = Gw::connect(&s, "v=9").await;
+    let ready = g.identify(&b, 1 << 16).await;
+    let lobbies = ready["lobbies"].as_array().expect("lobbies in READY");
+    assert_eq!(lobbies.len(), 1, "{ready}");
+    let got = &lobbies[0];
+    assert_eq!((got["id"].clone(), got["metadata"]["map"].clone(), got["region"].clone()), (json!(lid), json!("dust"), json!("us-east")));
+    assert_eq!((got["members"][0]["metadata"]["team"].clone(), got["members"][0]["connected"].clone()), (json!("red"), json!(false)));
+    assert_eq!(got["voice_states"], json!([]));
+    assert!(g.none_within(300, "LOBBY_CREATE").await);
+
+    // Without it, READY has no lobbies and LOBBY_CREATE streams in after.
+    let mut g2 = Gw::connect(&s, "v=9").await;
+    let ready = g2.identify(&b, 0).await;
+    assert!(ready.get("lobbies").is_none());
+    assert_eq!(g2.wait("LOBBY_CREATE").await["id"], json!(lid));
+}
