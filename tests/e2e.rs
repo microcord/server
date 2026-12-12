@@ -2121,3 +2121,68 @@ async fn soundboard_stages_and_gateway_requests() {
     assert_eq!(st, StatusCode::NO_CONTENT);
     assert_eq!(ga.wait("GUILD_SOUNDBOARD_SOUND_DELETE").await["sound_id"], sid.as_str());
 }
+
+#[tokio::test]
+async fn automod_rules_block_and_alert() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("ama").await;
+    let (b, bid) = s.user("amb").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let (_, logs) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "mod-log"})).await;
+    let logs = logs["id"].as_str().unwrap().to_string();
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+
+    let rule = json!({"name": "No spoilers", "event_type": 1, "trigger_type": 1, "enabled": true,
+        "trigger_metadata": {"keyword_filter": ["spoiler*"], "regex_patterns": ["ending\\s+is"], "allow_list": ["spoilerfree"]},
+        "actions": [{"type": 1, "metadata": {"custom_message": "No spoilers please"}}, {"type": 2, "metadata": {"channel_id": logs}}]});
+    let (st, _) = s.post(&format!("/guilds/{gid}/auto-moderation/rules"), &b, rule.clone()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, r) = s.post(&format!("/guilds/{gid}/auto-moderation/rules"), &a, rule).await;
+    assert_eq!(st, 200, "{r}");
+    let rid = r["id"].as_str().unwrap().to_string();
+    assert_eq!(ga.wait("AUTO_MODERATION_RULE_CREATE").await["name"], "No spoilers");
+    let (st, _) = s.post(&format!("/guilds/{gid}/auto-moderation/rules"), &a, json!({"name": "bad", "trigger_type": 1, "trigger_metadata": {"regex_patterns": ["("]}, "actions": [{"type": 1}]})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Blocked, with an alert in the log channel.
+    let (st, e) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": "SPOILERS: he dies"})).await;
+    assert_eq!((st, e["code"].clone()), (StatusCode::BAD_REQUEST, json!(200000)));
+    let al = ga.wait("MESSAGE_CREATE").await;
+    assert_eq!((al["type"].clone(), al["channel_id"].clone(), al["author"]["id"].clone()), (json!(24), json!(logs), json!(bid)));
+    assert_eq!(al["embeds"][0]["description"], "SPOILERS: he dies");
+    let (st, _) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": "the ending   is sad"})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Allowed words, other words, and the owner pass.
+    for text in ["this chat is spoilerfree", "no spoil here"] {
+        let (st, v) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": text})).await;
+        assert_eq!(st, 200, "{text}: {v}");
+    }
+    let (st, _) = s.post(&format!("/channels/{general}/messages"), &a, json!({"content": "spoiler from the owner"})).await;
+    assert_eq!(st, 200);
+
+    // Exempting the channel lets it through; disabling the rule too.
+    let (_, v) = s.req(M::PATCH, &format!("/guilds/{gid}/auto-moderation/rules/{rid}"), Some(&a), Some(json!({"exempt_channels": [general]}))).await;
+    assert_eq!(v["exempt_channels"], json!([general]));
+    let (st, _) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": "spoiler"})).await;
+    assert_eq!(st, 200);
+
+    // Mention spam times the sender out.
+    let (st, _) = s.post(&format!("/guilds/{gid}/auto-moderation/rules"), &a, json!({"name": "Mentions", "trigger_type": 5, "enabled": true,
+        "trigger_metadata": {"mention_total_limit": 1}, "actions": [{"type": 3, "metadata": {"duration_seconds": 60}}]})).await;
+    assert_eq!(st, 200);
+    let (_, me_a) = s.get("/users/@me", &a).await;
+    let (st, _) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": format!("<@{}> <@{}> hi", me_a["id"].as_str().unwrap(), bid)})).await;
+    assert_eq!(st, 200);
+    let upd = ga.wait("GUILD_MEMBER_UPDATE").await;
+    assert!(upd["communication_disabled_until"].is_string(), "{upd}");
+    let (st, _) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": "hello?"})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (_, list) = s.get(&format!("/guilds/{gid}/auto-moderation/rules"), &a).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let (st, _) = s.req(M::DELETE, &format!("/guilds/{gid}/auto-moderation/rules/{rid}"), Some(&a), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+}

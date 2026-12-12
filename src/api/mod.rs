@@ -11,6 +11,7 @@ pub mod extras;
 pub mod polls;
 pub mod soundboard;
 pub mod stage;
+pub mod automod;
 pub mod guilds;
 pub mod invites;
 pub mod misc;
@@ -98,6 +99,7 @@ fn routes() -> Router<State> {
         .merge(polls::routes())
         .merge(soundboard::routes())
         .merge(stage::routes())
+        .merge(automod::routes())
         .merge(webhooks::routes())
         .merge(audit::routes())
 }

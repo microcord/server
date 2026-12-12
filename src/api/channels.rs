@@ -634,6 +634,24 @@ async fn create_message(
     users.sort_unstable();
     users.dedup();
 
+    if let Some(ctx) = &a.ctx {
+        let member_roles = crate::db::member(&state.db, ctx.guild_id, me.id).await?.map(|m| m.roles).unwrap_or_default();
+        super::automod::check_message(
+            &state,
+            super::automod::Candidate {
+                guild_id: ctx.guild_id,
+                channel_id: a.ch.id,
+                parent_id: a.ch.parent_id,
+                author_id: me.id,
+                roles: &member_roles,
+                exempt: a.has(perm::MANAGE_GUILD) || a.has(perm::ADMINISTRATOR),
+                content: &content,
+                mentions: parsed.users.iter().collect::<std::collections::HashSet<_>>().len() + parsed.roles.iter().collect::<std::collections::HashSet<_>>().len(),
+            },
+        )
+        .await?;
+    }
+
     let flags = b.flags.unwrap_or(0) & (1 << 2 | 1 << 12); // SUPPRESS_EMBEDS, SUPPRESS_NOTIFICATIONS
     let sticker_items = match &b.sticker_ids {
         Some(ids) if !ids.is_empty() => super::stickers::message_items(&state, me.id, a.ch.guild_id, ids, a.has(perm::USE_EXTERNAL_STICKERS)).await?,
