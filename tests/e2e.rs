@@ -5774,6 +5774,109 @@ async fn lobby_idle_timeout_shuts_it_down() {
 }
 
 #[tokio::test]
+async fn app_widget_profile_and_resolved_assets() {
+    let Some(s) = server_with(|c| c.app_widgets.max_configs_per_application = 2).await else { return };
+    use reqwest::Method as M;
+    let (a, _) = s.user("awr_owner").await;
+    let (b, b_id) = s.user("awr_other").await;
+    let (_, app) = s.post("/applications", &a, json!({"name": "Asset Game"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let app_num: i64 = app_id.parse().unwrap();
+
+    // A keyed application asset, referenced from a config by key (with a fallback by id).
+    let asset_id = s.state.next_id();
+    let other_id = s.state.next_id();
+    for (id, key) in [(asset_id, "rank_gold"), (other_id, "unused")] {
+        sqlx::query("INSERT INTO application_assets (id, application_id, kind, name, visibility, metadata) VALUES ($1, $2, 1, $3, 'public', $4)")
+            .bind(id)
+            .bind(app_num)
+            .bind(key)
+            .bind(json!({"content_type": "image/png", "width": 64, "height": 64, "is_animated": false}))
+            .execute(&s.state.db)
+            .await
+            .unwrap();
+    }
+    let field = json!({"value_type": "application_asset", "presentation_type": "image", "value": "rank_gold",
+                       "fallback": {"value_type": "application_asset", "presentation_type": "image", "value": asset_id.to_string()}});
+    let surfaces = json!({"widget_top": {"layout": "widget_top_hero", "components": {"header": {"fields": {"image": field}}}}});
+    let cfgs = format!("/applications/{app_id}/widget-configs");
+    let (st, cfg) = s.post(&cfgs, &a, json!({"display_name": "Ranks", "surfaces": surfaces})).await;
+    assert_eq!(st, 200, "{cfg}");
+    let resolved = cfg["resolved_assets"].as_array().unwrap();
+    assert_eq!(resolved.len(), 1, "{cfg}");
+    assert_eq!((resolved[0]["asset_id"].clone(), resolved[0]["key"].clone(), resolved[0]["asset_type"].clone()), (json!(asset_id.to_string()), json!("rank_gold"), json!("image")));
+    assert_eq!((resolved[0]["metadata"]["width"].clone(), resolved[0]["visibility"].clone()), (json!(64), json!("public")));
+    let cid = cfg["config_id"].as_str().unwrap().to_string();
+    let (_, v) = s.post(&format!("{cfgs}/{cid}/publish"), &a, json!({})).await;
+    assert_eq!(v["resolved_assets"][0]["key"], "rank_gold");
+    let (_, v) = s.get("/widget-configs/featured", &b).await;
+    assert_eq!(v["configs"][app_id.as_str()][0]["resolved_assets"][0]["key"], "rank_gold", "{v}");
+    // Without asset fields there is nothing to resolve.
+    let plain = json!({"widget_top": {"layout": "widget_top_hero", "components": {"header": {"fields": {"title": {"value_type": "custom_string", "presentation_type": "text", "value": "Hi"}}}}}});
+    let (_, v) = s.req(M::PATCH, &format!("{cfgs}/{cid}"), Some(&a), Some(json!({"surfaces": plain}))).await;
+    assert_eq!(v["resolved_assets"], json!([]));
+    // The configured limit applies.
+    let (st, _) = s.post(&cfgs, &a, json!({"display_name": "Two"})).await;
+    assert_eq!(st, 200);
+    let (st, v) = s.post(&cfgs, &a, json!({"display_name": "Three"})).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(30001)));
+
+    // Profile widgets show on the user's profile.
+    let (_, p) = s.get(&format!("/users/{b_id}/profile"), &a).await;
+    assert_eq!(p["widgets"], json!([]), "{p}");
+    let w = json!({"widgets": [{"data": {"type": "favorite_games", "games": [{"game_id": app_id, "comment": "Best", "tags": ["expert"]}]}},
+                               {"data": {"type": "application", "application_id": app_id}}]});
+    let (st, saved) = s.req(M::PUT, "/users/@me/widgets", Some(&b), Some(w)).await;
+    assert_eq!(st, 200, "{saved}");
+    let (st, p) = s.get(&format!("/users/{b_id}/profile"), &a).await;
+    assert_eq!(st, 200);
+    assert_eq!(p["widgets"], saved);
+    assert_eq!(p["widgets"][0]["data"]["games"][0], json!({"game_id": app_id, "comment": "Best", "tags": ["expert"]}));
+    assert_eq!(p["widgets"][1]["data"], json!({"type": "application", "application_id": app_id}));
+    assert!(p["widgets"][0]["id"].is_string() && p["widgets"][0]["updated_at"].is_string());
+    let (_, p) = s.get("/users/@me/profile", &b).await;
+    assert_eq!(p["widgets"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn app_widget_layouts_from_config() {
+    use dcb::config::{WidgetLayoutComponent, WidgetLayoutDefinition, WidgetLayoutField};
+    let Some(s) = server_with(|c| {
+        c.app_widgets.max_game_comment_length = 5;
+        c.app_widgets.layout_definitions = vec![WidgetLayoutDefinition {
+            key: "widget_bottom_progress".into(),
+            surface: "widget_bottom".into(),
+            display_name: "Goal".into(),
+            components: vec![WidgetLayoutComponent {
+                key: "bar".into(),
+                display_name: "Bar".into(),
+                required: true,
+                fields: vec![WidgetLayoutField { key: "done".into(), display_name: "Done".into(), required: true, allowed_presentation_types: vec!["number".into()] }],
+            }],
+        }];
+    })
+    .await
+    else {
+        return;
+    };
+    use reqwest::Method as M;
+    let (a, _) = s.user("awl_owner").await;
+    let (_, v) = s.get("/widget-configs/layout-definitions", &a).await;
+    assert_eq!(v, json!({"widget_bottom_progress": {"surface": "widget_bottom", "key": "widget_bottom_progress", "display_name": "Goal",
+        "components": {"bar": {"display_name": "Bar", "required": true, "fields": {"done": {"display_name": "Done", "required": true, "allowed_presentation_types": ["number"]}}}}}}));
+    let (_, app) = s.post("/applications", &a, json!({"name": "Layout Game"})).await;
+    let cfgs = format!("/applications/{}/widget-configs", app["id"].as_str().unwrap());
+    let field = json!({"value_type": "data", "presentation_type": "number", "value": "total_wins"});
+    let (st, _) = s.post(&cfgs, &a, json!({"display_name": "X", "surfaces": {"widget_top": {"layout": "widget_top_hero", "components": {}}}})).await;
+    assert_eq!(st, 400, "widget_top_hero isn't configured");
+    let (st, v) = s.post(&cfgs, &a, json!({"display_name": "X", "surfaces": {"widget_bottom": {"layout": "widget_bottom_progress", "components": {"bar": {"fields": {"done": field}}}}}})).await;
+    assert_eq!(st, 200, "{v}");
+    let long = json!({"widgets": [{"data": {"type": "favorite_games", "games": [{"game_id": "1", "comment": "too long"}]}}]});
+    let (st, _) = s.req(M::PUT, "/users/@me/widgets", Some(&a), Some(long)).await;
+    assert_eq!(st, 400);
+}
+
+#[tokio::test]
 async fn discovery_categories_and_terms_from_config() {
     use dcb::config::DiscoveryCategory;
     use reqwest::Method as M;

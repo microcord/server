@@ -11,7 +11,9 @@ use figment::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod app_widgets;
 mod discovery;
+pub use app_widgets::{AppWidgetsConfig, WidgetLayoutComponent, WidgetLayoutDefinition, WidgetLayoutField, PRESENTATION_TYPES as WIDGET_PRESENTATION_TYPES, SURFACES as WIDGET_SURFACES};
 pub use discovery::{DiscoveryCategory, DiscoveryConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +36,7 @@ pub struct Config {
     pub embeds: EmbedsConfig,
     pub search: SearchConfig,
     pub discovery: DiscoveryConfig,
+    pub app_widgets: AppWidgetsConfig,
     pub voice: VoiceConfig,
     pub applications: ApplicationsConfig,
     pub automod: AutomodConfig,
@@ -58,6 +61,7 @@ impl Default for Config {
             embeds: EmbedsConfig::default(),
             search: SearchConfig::default(),
             discovery: DiscoveryConfig::default(),
+            app_widgets: AppWidgetsConfig::default(),
             voice: VoiceConfig::default(),
             applications: ApplicationsConfig::default(),
             automod: AutomodConfig::default(),
@@ -618,6 +622,7 @@ impl Config {
             anyhow::bail!("api.default_version must be one of api.versions");
         }
         self.discovery.validate()?;
+        self.app_widgets.validate()?;
         Ok(())
     }
 

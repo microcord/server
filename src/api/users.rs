@@ -262,6 +262,7 @@ async fn get_profile(
         },
         "badges": [],
         "guild_badges": [],
+        "widgets": super::app_widgets::profile_widgets(&state, id).await?,
         "mutual_guilds": mutual.iter().map(|g| json!({"id": g.to_string(), "nick": null})).collect::<Vec<_>>(),
         "mutual_friends_count": 0,
         "mutual_friends": [],

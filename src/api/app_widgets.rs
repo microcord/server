@@ -37,10 +37,9 @@ pub fn routes() -> Router<State> {
 
 // ---- widget configs ---------------------------------------------------------------------
 
-const SURFACES: &[&str] = &["widget_top", "widget_bottom", "add_widget_preview", "mini_profile", "activity_accessory"];
+use crate::config::{AppWidgetsConfig, WIDGET_PRESENTATION_TYPES as PRESENTATIONS, WIDGET_SURFACES as SURFACES};
+
 const VALUE_TYPES: &[&str] = &["data", "custom_string", "application_asset", "application_localized_string"];
-const PRESENTATIONS: &[&str] = &["image", "number", "text", "duration"];
-const MAX_CONFIGS: i64 = 25;
 
 #[derive(sqlx::FromRow)]
 struct ConfigRow {
@@ -60,18 +59,101 @@ fn ts(t: &DateTime<Utc>) -> String {
 }
 
 impl ConfigRow {
-    fn json(&self) -> Value {
+    /// The widget config object, with `resolved_assets` taken from `assets` (the keyed
+    /// application assets of this config's application, at least).
+    fn json(&self, assets: &[AssetRow]) -> Value {
+        let refs = asset_refs(&self.surfaces);
+        let resolved: Vec<Value> = assets
+            .iter()
+            .filter(|a| a.application_id == self.application_id && (refs.contains(&a.name) || refs.contains(&a.id.to_string())))
+            .map(AssetRow::json)
+            .collect();
         json!({
             "application_id": self.application_id.to_string(),
             "config_id": self.id.to_string(),
             "display_name": self.display_name,
             "surfaces": self.surfaces,
             "status": self.status,
-            "resolved_assets": [],
+            "resolved_assets": resolved,
             "published_at": self.published_at.as_ref().map(ts),
             "updated_at": ts(&self.updated_at),
         })
     }
+}
+
+/// A keyed application asset (`/applications/{id}/assets`), as `resolved_assets` lists it.
+#[derive(sqlx::FromRow)]
+struct AssetRow {
+    id: i64,
+    application_id: i64,
+    name: String,
+    visibility: String,
+    metadata: Value,
+    updated_at: DateTime<Utc>,
+}
+
+impl AssetRow {
+    fn json(&self) -> Value {
+        json!({
+            "asset_id": self.id.to_string(),
+            "asset_type": "image",
+            "key": self.name,
+            "metadata": self.metadata,
+            "updated_at": self.updated_at.to_rfc3339(),
+            "visibility": self.visibility,
+        })
+    }
+}
+
+/// The values of every `application_asset` field in a config's surfaces, fallbacks
+/// included: each names an asset by key (or id).
+fn asset_refs(surfaces: &Value) -> std::collections::HashSet<String> {
+    fn walk(f: &Value, out: &mut std::collections::HashSet<String>) {
+        if f["value_type"] == "application_asset" {
+            if let Some(v) = f["value"].as_str() {
+                out.insert(v.to_string());
+            }
+        }
+        if f["fallback"].is_object() {
+            walk(&f["fallback"], out);
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    for s in surfaces.as_object().into_iter().flat_map(|m| m.values()) {
+        for c in s["components"].as_object().into_iter().flat_map(|m| m.values()) {
+            for f in c["fields"].as_object().into_iter().flat_map(|m| m.values()) {
+                walk(f, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// The keyed assets of these configs' applications, for `resolved_assets`.
+async fn assets_for(state: &State, rows: &[ConfigRow]) -> ApiResult<Vec<AssetRow>> {
+    let mut apps: Vec<i64> = rows.iter().filter(|r| !asset_refs(&r.surfaces).is_empty()).map(|r| r.application_id).collect();
+    apps.sort_unstable();
+    apps.dedup();
+    if apps.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(sqlx::query_as(
+        "SELECT id, application_id, name, visibility, metadata, updated_at FROM application_assets WHERE kind = 1 AND application_id = ANY($1) ORDER BY name",
+    )
+    .bind(&apps)
+    .fetch_all(&state.db)
+    .await?)
+}
+
+/// Config objects for `rows`, with their assets resolved.
+async fn configs_json(state: &State, rows: &[ConfigRow]) -> ApiResult<Vec<Value>> {
+    let assets = assets_for(state, rows).await?;
+    Ok(rows.iter().map(|r| r.json(&assets)).collect())
+}
+
+async fn config_json(state: &State, row: ConfigRow) -> ApiResult<Json<Value>> {
+    let assets = assets_for(state, std::slice::from_ref(&row)).await?;
+    Ok(Json(row.json(&assets)))
 }
 
 fn unknown_config() -> ApiError {
@@ -110,7 +192,7 @@ fn check_field(path: &str, f: &Value, depth: u8) -> ApiResult<()> {
 
 /// Validates the surfaces map: known surface types, each with a known layout and
 /// well-formed component fields.
-fn check_surfaces(v: &Value) -> ApiResult<Value> {
+fn check_surfaces(cfg: &AppWidgetsConfig, v: &Value) -> ApiResult<Value> {
     let m = v.as_object().ok_or_else(|| ApiError::field("surfaces", "DICT_TYPE_CONVERT", "Only dictionaries may be used in a DictType"))?;
     for (k, s) in m {
         if !SURFACES.contains(&k.as_str()) {
@@ -118,7 +200,7 @@ fn check_surfaces(v: &Value) -> ApiResult<Value> {
         }
         let so = s.as_object().ok_or_else(|| ApiError::field(&format!("surfaces.{k}"), "MODEL_TYPE_CONVERT", "Only dictionaries may be used in a ModelType"))?;
         let layout = so.get("layout").and_then(Value::as_str).unwrap_or("");
-        if !layouts().iter().any(|(key, surface, _, _)| *key == layout && *surface == k.as_str()) {
+        if !cfg.layout(layout).is_some_and(|l| l.surface == *k) {
             return Err(ApiError::field(&format!("surfaces.{k}.layout"), "BASE_TYPE_CHOICES", "Not a layout for this surface."));
         }
         let comps = match so.get("components") {
@@ -151,7 +233,7 @@ async fn list_configs(AxState(state): AxState<State>, Auth(me): Auth, Path(appli
         .bind(a.id)
         .fetch_all(&state.db)
         .await?;
-    Ok(Json(json!(rows.iter().map(ConfigRow::json).collect::<Vec<_>>())))
+    Ok(Json(json!(configs_json(&state, &rows).await?)))
 }
 
 async fn create_config(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
@@ -159,11 +241,12 @@ async fn create_config(AxState(state): AxState<State>, Auth(me): Auth, Path(appl
     let name = check_display_name(&b["display_name"])?;
     let surfaces = match b.get("surfaces") {
         None | Some(Value::Null) => json!({}),
-        Some(s) => check_surfaces(s)?,
+        Some(s) => check_surfaces(&state.cfg.app_widgets, s)?,
     };
+    let max = state.cfg.app_widgets.max_configs_per_application;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app_widget_configs WHERE application_id = $1").bind(a.id).fetch_one(&state.db).await?;
-    if count >= MAX_CONFIGS {
-        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 30001, format!("Maximum number of widget configs reached ({MAX_CONFIGS})")));
+    if count >= max {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 30001, format!("Maximum number of widget configs reached ({max})")));
     }
     let row = sqlx::query_as::<_, ConfigRow>(&format!(
         "INSERT INTO app_widget_configs (id, application_id, display_name, surfaces) VALUES ($1,$2,$3,$4) RETURNING {CONFIG_COLUMNS}"
@@ -174,7 +257,7 @@ async fn create_config(AxState(state): AxState<State>, Auth(me): Auth, Path(appl
     .bind(surfaces)
     .fetch_one(&state.db)
     .await?;
-    Ok(Json(row.json()))
+    config_json(&state, row).await
 }
 
 async fn patch_config(
@@ -191,7 +274,7 @@ async fn patch_config(
     };
     let surfaces = match b.get("surfaces") {
         None | Some(Value::Null) => cur.surfaces,
-        Some(s) => check_surfaces(s)?,
+        Some(s) => check_surfaces(&state.cfg.app_widgets, s)?,
     };
     let row = sqlx::query_as::<_, ConfigRow>(&format!(
         "UPDATE app_widget_configs SET display_name = $2, surfaces = $3, updated_at = now() WHERE id = $1 RETURNING {CONFIG_COLUMNS}"
@@ -201,7 +284,7 @@ async fn patch_config(
     .bind(surfaces)
     .fetch_one(&state.db)
     .await?;
-    Ok(Json(row.json()))
+    config_json(&state, row).await
 }
 
 async fn delete_config(AxState(state): AxState<State>, Auth(me): Auth, Path((application_id, config_id)): Path<(String, String)>) -> ApiResult<Response> {
@@ -220,7 +303,7 @@ async fn set_status(state: &State, me: &crate::models::UserRow, application_id: 
         "UPDATE app_widget_configs SET status = 'draft', published_at = NULL, updated_at = now() WHERE id = $1"
     };
     let row = sqlx::query_as::<_, ConfigRow>(&format!("{sql} RETURNING {CONFIG_COLUMNS}")).bind(cur.id).fetch_one(&state.db).await?;
-    Ok(Json(row.json()))
+    config_json(state, row).await
 }
 
 async fn publish(AxState(state): AxState<State>, Auth(me): Auth, Path((application_id, config_id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
@@ -231,19 +314,19 @@ async fn unpublish(AxState(state): AxState<State>, Auth(me): Auth, Path((applica
     set_status(&state, &me, &application_id, &config_id, false).await
 }
 
-fn by_app(rows: &[ConfigRow]) -> (Vec<Value>, Map<String, Value>) {
+async fn by_app(state: &State, rows: &[ConfigRow]) -> ApiResult<(Vec<Value>, Map<String, Value>)> {
     let mut ids = vec![];
     let mut m = Map::new();
-    for r in rows {
+    for (r, v) in rows.iter().zip(configs_json(state, rows).await?) {
         let k = r.application_id.to_string();
         if !m.contains_key(&k) {
             ids.push(json!(k));
         }
         if let Some(a) = m.entry(k).or_insert_with(|| json!([])).as_array_mut() {
-            a.push(r.json());
+            a.push(v);
         }
     }
-    (ids, m)
+    Ok((ids, m))
 }
 
 async fn developer_configs(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Json<Value>> {
@@ -253,7 +336,7 @@ async fn developer_configs(AxState(state): AxState<State>, Auth(me): Auth) -> Ap
     .bind(me.id)
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(json!({"configs": by_app(&rows).1})))
+    Ok(Json(json!({"configs": by_app(&state, &rows).await?.1})))
 }
 
 async fn featured_configs(AxState(state): AxState<State>, Auth(_me): Auth) -> ApiResult<Json<Value>> {
@@ -262,48 +345,23 @@ async fn featured_configs(AxState(state): AxState<State>, Auth(_me): Auth) -> Ap
     ))
     .fetch_all(&state.db)
     .await?;
-    let (ids, configs) = by_app(&rows);
+    let (ids, configs) = by_app(&state, &rows).await?;
     Ok(Json(json!({"application_ids": ids, "configs": configs})))
 }
 
-type Layout = (&'static str, &'static str, &'static str, &'static [(&'static str, &'static str, bool, &'static [(&'static str, &'static str, bool, &'static [&'static str])])]);
-
-/// The layouts a config's surfaces may use: (key, surface, display name, components).
-fn layouts() -> &'static [Layout] {
-    const IMG: &[&str] = &["image"];
-    const TXT: &[&str] = &["text"];
-    const STAT: &[&str] = &["number", "text", "duration"];
-    const HERO: &[(&str, &str, bool, &[&str])] = &[("image", "Image", true, IMG), ("title", "Title", true, TXT), ("subtitle", "Subtitle", false, TXT)];
-    const STATS: &[(&str, &str, bool, &[&str])] = &[("label", "Label", true, TXT), ("value", "Value", true, STAT)];
-    const ONE_STAT: &[(&str, &str, bool, &[&str])] = &[("image", "Image", false, IMG), ("label", "Label", true, TXT), ("value", "Value", true, STAT)];
-    const COLLECTION: &[(&str, &str, bool, &[&str])] = &[("image", "Image", true, IMG), ("label", "Label", false, TXT)];
-    const PROGRESS: &[(&str, &str, bool, &[&str])] = &[("label", "Label", true, TXT), ("current", "Current", true, &["number"]), ("goal", "Goal", true, &["number"])];
-    &[
-        ("activity_accessory_stat", "activity_accessory", "Stat", &[("stat", "Stat", true, ONE_STAT)]),
-        ("add_widget_preview_contained", "add_widget_preview", "Contained", &[("header", "Header", true, HERO)]),
-        ("add_widget_preview_hero", "add_widget_preview", "Hero", &[("header", "Header", true, HERO)]),
-        ("mini_profile_contained_stat", "mini_profile", "Contained Stat", &[("header", "Header", true, HERO), ("stat", "Stat", false, ONE_STAT)]),
-        ("mini_profile_hero_stat", "mini_profile", "Hero Stat", &[("header", "Header", true, HERO), ("stat", "Stat", false, ONE_STAT)]),
-        ("widget_bottom_collection", "widget_bottom", "Collection", &[("item_1", "Item 1", true, COLLECTION), ("item_2", "Item 2", false, COLLECTION), ("item_3", "Item 3", false, COLLECTION)]),
-        ("widget_bottom_progress", "widget_bottom", "Progress", &[("progress", "Progress", true, PROGRESS)]),
-        ("widget_bottom_stats", "widget_bottom", "Stats", &[("stat_1", "Stat 1", true, STATS), ("stat_2", "Stat 2", false, STATS), ("stat_3", "Stat 3", false, STATS)]),
-        ("widget_top_contained", "widget_top", "Contained", &[("header", "Header", true, HERO)]),
-        ("widget_top_hero", "widget_top", "Hero", &[("header", "Header", true, HERO)]),
-    ]
-}
-
-async fn layout_definitions(Auth(_me): Auth) -> Json<Value> {
+/// The layout definitions (`app_widgets.layout_definitions`), keyed by layout key.
+async fn layout_definitions(AxState(state): AxState<State>, Auth(_me): Auth) -> Json<Value> {
     let mut m = Map::new();
-    for (key, surface, name, comps) in layouts() {
+    for l in &state.cfg.app_widgets.layout_definitions {
         let mut cm = Map::new();
-        for (ck, cn, req, fields) in comps.iter() {
+        for c in &l.components {
             let mut fm = Map::new();
-            for (fk, fname, freq, allowed) in fields.iter() {
-                fm.insert((*fk).into(), json!({"display_name": fname, "required": freq, "allowed_presentation_types": allowed}));
+            for f in &c.fields {
+                fm.insert(f.key.clone(), json!({"display_name": f.display_name, "required": f.required, "allowed_presentation_types": f.allowed_presentation_types}));
             }
-            cm.insert((*ck).into(), json!({"display_name": cn, "required": req, "fields": fm}));
+            cm.insert(c.key.clone(), json!({"display_name": c.display_name, "required": c.required, "fields": fm}));
         }
-        m.insert((*key).into(), json!({"surface": surface, "components": cm, "key": key, "display_name": name}));
+        m.insert(l.key.clone(), json!({"surface": l.surface, "components": cm, "key": l.key, "display_name": l.display_name}));
     }
     Json(Value::Object(m))
 }
@@ -618,7 +676,7 @@ fn snowflake_str(v: &Value) -> Option<String> {
 }
 
 /// Validates one widget's data and returns it in canonical form.
-fn check_widget_data(i: usize, d: &Value) -> ApiResult<Value> {
+fn check_widget_data(i: usize, d: &Value, max_comment: usize) -> ApiResult<Value> {
     let p = format!("widgets.{i}.data");
     let kind = d["type"].as_str().unwrap_or("");
     let max = WIDGET_TYPES
@@ -649,8 +707,8 @@ fn check_widget_data(i: usize, d: &Value) -> ApiResult<Value> {
         let mut go = json!({"game_id": id});
         match &g["comment"] {
             Value::Null => {}
-            Value::String(s) if s.chars().count() <= 100 => go["comment"] = json!(s),
-            _ => return Err(ApiError::field(&format!("{gp}.comment"), "BASE_TYPE_MAX_LENGTH", "Must be 100 or fewer in length.")),
+            Value::String(s) if s.chars().count() <= max_comment => go["comment"] = json!(s),
+            _ => return Err(ApiError::field(&format!("{gp}.comment"), "BASE_TYPE_MAX_LENGTH", format!("Must be {max_comment} or fewer in length."))),
         }
         if let Some(tags) = g["tags"].as_array() {
             let mut skill = 0;
@@ -687,7 +745,7 @@ async fn put_widgets(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Js
     let now = ts(&Utc::now());
     let mut out: Vec<Value> = vec![];
     for (i, w) in list.iter().enumerate() {
-        let data = check_widget_data(i, &w["data"])?;
+        let data = check_widget_data(i, &w["data"], state.cfg.app_widgets.max_game_comment_length)?;
         let kind = data["type"].clone();
         if kind != "application" && out.iter().any(|o| o["data"]["type"] == kind) {
             return Err(ApiError::field(&format!("widgets.{i}.data.type"), "BASE_TYPE_INVALID", "Only one widget of each type is allowed."));
@@ -701,8 +759,9 @@ async fn put_widgets(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Js
         };
         out.push(json!({"id": id, "updated_at": updated_at, "data": data}));
     }
-    if out.len() > 25 {
-        return Err(ApiError::field("widgets", "BASE_TYPE_MAX_LENGTH", "Must be 25 or fewer in length."));
+    let max = state.cfg.app_widgets.max_profile_widgets;
+    if out.len() > max {
+        return Err(ApiError::field("widgets", "BASE_TYPE_MAX_LENGTH", format!("Must be {max} or fewer in length.")));
     }
     sqlx::query("INSERT INTO user_profile_widgets (user_id, widgets) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET widgets = $2")
         .bind(me.id)
@@ -710,6 +769,12 @@ async fn put_widgets(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Js
         .execute(&state.db)
         .await?;
     Ok(Json(json!(out)))
+}
+
+/// The game widgets on a user's profile, for the user profile's `widgets`.
+pub async fn profile_widgets(state: &State, user_id: i64) -> ApiResult<Value> {
+    let w: Option<Value> = sqlx::query_scalar("SELECT widgets FROM user_profile_widgets WHERE user_id = $1").bind(user_id).fetch_optional(&state.db).await?;
+    Ok(w.filter(Value::is_array).unwrap_or_else(|| json!([])))
 }
 
 async fn suggested_games(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Json<Value>> {
@@ -804,10 +869,10 @@ mod tests {
     #[test]
     fn widget_tags() {
         let ok = json!({"type": "favorite_games", "games": [{"game_id": "1", "tags": ["expert", "open_to_teach"]}]});
-        assert!(check_widget_data(0, &ok).is_ok());
+        assert!(check_widget_data(0, &ok, 100).is_ok());
         let two_skills = json!({"type": "favorite_games", "games": [{"game_id": "1", "tags": ["expert", "noob"]}]});
-        assert!(check_widget_data(0, &two_skills).is_err());
+        assert!(check_widget_data(0, &two_skills, 100).is_err());
         let too_many = json!({"type": "favorite_games", "games": [{"game_id": "1"}, {"game_id": "2"}]});
-        assert!(check_widget_data(0, &too_many).is_err());
+        assert!(check_widget_data(0, &too_many, 100).is_err());
     }
 }

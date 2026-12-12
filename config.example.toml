@@ -194,6 +194,29 @@ default_primary_category_id = 0   # must be a primary category in the list
 # and channel names (case-insensitive substring match).
 banned_terms = ["nsfw", "porn", "hentai"]
 
+[app_widgets]
+# Application profile widgets (widget configs, profile game widgets).
+max_configs_per_application = 25
+max_profile_widgets = 25
+max_game_comment_length = 100
+# The layouts a widget config's surfaces can use (GET /widget-configs/layout-definitions).
+# Layout keys and surfaces are Discord's; the components and fields inside Discord's
+# layouts aren't documented, so the built-in ones are dcb's own. Setting this replaces
+# the whole list. Surfaces: widget_top, widget_bottom, add_widget_preview, mini_profile,
+# activity_accessory. Presentation types: image, number, text, duration.
+# [[app_widgets.layout_definitions]]
+# key = "widget_top_hero"
+# surface = "widget_top"
+# display_name = "Hero"
+# [[app_widgets.layout_definitions.components]]
+# key = "header"
+# display_name = "Header"
+# required = true
+# fields = [
+#   { key = "image", display_name = "Image", required = true, allowed_presentation_types = ["image"] },
+#   { key = "title", display_name = "Title", required = true, allowed_presentation_types = ["text"] },
+# ]
+
 [automod]
 # SPAM rules: the same message this many times within the window counts as spam.
 spam_duplicates = 4
