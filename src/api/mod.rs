@@ -27,6 +27,7 @@ pub mod invites;
 pub mod friend_invites;
 pub mod voice_keys;
 pub mod member_guide;
+pub mod service_webhooks;
 pub mod misc;
 pub mod reactions;
 pub mod stickers;

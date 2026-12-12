@@ -4224,3 +4224,49 @@ async fn greet_summaries_handoff_and_signup_usernames() {
     let (_, t) = s.req(M::POST, "/unique-username/username-attempt-unauthed", None, Some(json!({"username": "nobody_has_this"}))).await;
     assert_eq!(t["taken"], false);
 }
+
+#[tokio::test]
+async fn slack_and_github_webhooks() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("svc_hook_owner").await;
+    let (_gid, ch) = s.guild(&a).await;
+    let (st, h) = s.post(&format!("/channels/{ch}/webhooks"), &a, json!({"name": "Services"})).await;
+    assert_eq!(st, 200, "{h}");
+    let (hid, token) = (h["id"].as_str().unwrap().to_string(), h["token"].as_str().unwrap().to_string());
+    let base = format!("{}/api/v9/webhooks/{hid}/{token}", s.api);
+
+    // Slack: links become Markdown, attachments become embeds.
+    let r = s.http.get(format!("{base}/slack")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = s.http.post(format!("{base}/slack?wait=true"))
+        .json(&json!({"text": "see <https://example.com|the site>", "username": "slackbot",
+            "attachments": [{"title": "Deploy", "text": "done", "color": "good", "fields": [{"title": "env", "value": "prod", "short": true}]}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let m: Value = r.json().await.unwrap();
+    assert_eq!(m["content"], "see [the site](https://example.com)");
+    assert_eq!(m["author"]["username"], "slackbot");
+    assert_eq!(m["embeds"][0]["title"], "Deploy");
+    assert_eq!(m["embeds"][0]["fields"][0]["name"], "env");
+
+    // GitHub: a push becomes an embed, an unknown event is accepted and ignored.
+    let push = json!({"ref": "refs/heads/main", "compare": "https://github.com/o/r/compare/a...b",
+        "repository": {"full_name": "o/r", "html_url": "https://github.com/o/r"},
+        "sender": {"login": "octo", "avatar_url": "https://example.com/a.png", "html_url": "https://github.com/octo"},
+        "commits": [{"id": "0123456789abcdef", "message": "Fix things\n\nbody", "url": "https://github.com/o/r/commit/0123456", "author": {"name": "Octo"}}]});
+    let r = s.http.post(format!("{base}/github?wait=true")).header("x-github-event", "push").json(&push).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let m: Value = r.json().await.unwrap();
+    assert_eq!(m["author"]["username"], "GitHub");
+    let embed = &m["embeds"][0];
+    assert!(embed["title"].as_str().unwrap().contains("o/r"), "{embed}");
+    assert!(embed["description"].as_str().unwrap().contains("Fix things"), "{embed}");
+    let r = s.http.post(format!("{base}/github")).header("x-github-event", "sponsorship").json(&json!({})).send().await.unwrap();
+    assert_eq!(r.status(), 204);
+
+    // Unknown services and bad tokens are refused.
+    let r = s.http.post(format!("{base}/gitlab")).json(&json!({})).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let r = s.http.get(format!("{}/api/v9/webhooks/{hid}/wrongtoken/slack", s.api)).send().await.unwrap();
+    assert!(r.status().is_client_error());
+}

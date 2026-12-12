@@ -88,6 +88,7 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/webhooks", get(guild_webhooks))
         .route("/webhooks/{webhook_id}", get(get_hook).patch(patch_hook).delete(delete_hook))
         .route("/webhooks/{webhook_id}/{token}", get(get_by_token).patch(patch_by_token).delete(delete_by_token).post(execute_any))
+        .route("/webhooks/{webhook_id}/{token}/{service}", get(service_check).post(service_execute))
         .route(
             "/webhooks/{webhook_id}/{token}/messages/{message_id}",
             get(get_message_any).patch(edit_message_any).delete(delete_message_any),
@@ -109,6 +110,43 @@ async fn execute_any(AxState(state): AxState<State>, Path((id, token)): Path<(St
     };
     let body = super::uploads::MessageBody::<Execute>::from_request(axum::extract::Request::from_parts(parts, body), &state).await?;
     execute(AxState(state), Path((id, token)), Query(q), body).await
+}
+
+fn unknown_service() -> ApiError {
+    ApiError::coded(axum::http::StatusCode::NOT_FOUND, 0, "404: Not Found")
+}
+
+/// GET /webhooks/{id}/{token}/{service}: checks the webhook and that the service is supported.
+async fn service_check(AxState(state): AxState<State>, Path((id, token, service)): Path<(String, String, String)>) -> ApiResult<Json<Value>> {
+    if service != "slack" && service != "github" {
+        return Err(unknown_service());
+    }
+    hook_by_token(&state, &id, &token).await?;
+    Ok(Json(json!({"message": "OK"})))
+}
+
+/// POST /webhooks/{id}/{token}/{slack|github}: posts a Slack- or GitHub-style payload.
+async fn service_execute(
+    AxState(state): AxState<State>,
+    Path((id, token, service)): Path<(String, String, String)>,
+    Query(q): Query<ExecuteQuery>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let body = match service.as_str() {
+        "slack" => super::service_webhooks::from_slack(&b),
+        "github" => {
+            hook_by_token(&state, &id, &token).await?;
+            let event = headers.get("x-github-event").and_then(|v| v.to_str().ok()).unwrap_or("");
+            match super::service_webhooks::from_github(event, &b) {
+                Some(v) => v,
+                None => return Ok(super::no_content()),
+            }
+        }
+        _ => return Err(unknown_service()),
+    };
+    let payload: Execute = serde_json::from_value(body).map_err(|e| ApiError::coded(axum::http::StatusCode::BAD_REQUEST, 50109, format!("The request body contains invalid JSON. ({e})")))?;
+    execute(AxState(state), Path((id, token)), Query(q), super::uploads::MessageBody { payload, files: vec![] }).await
 }
 
 async fn get_message_any(st: AxState<State>, Path((id, token, mid)): Path<(String, String, String)>, q: Query<ThreadQuery>) -> ApiResult<Json<Value>> {
