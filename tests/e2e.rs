@@ -5688,3 +5688,51 @@ async fn guild_integration_routes() {
     let (st, v) = s.post("/integrations/1/join", &a, json!({})).await;
     assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10005)));
 }
+
+#[tokio::test]
+async fn lobby_idle_timeout_shuts_it_down() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("lbi_owner").await;
+    let (b, b_id) = s.user("lbi_bob").await;
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, 0).await;
+    let (st, err) = s.post("/lobbies", &a, json!({"idle_timeout_seconds": 4})).await;
+    assert_eq!((st.as_u16(), err["code"].clone()), (400, json!(50035)));
+    let (_, l) = s.post("/lobbies", &a, json!({"idle_timeout_seconds": 5, "members": [{"id": b_id}]})).await;
+    let lid = l["id"].as_str().unwrap().to_string();
+    let lid_n: i64 = lid.parse().unwrap();
+    let backdate = |id: i64| {
+        let db = s.state.db.clone();
+        async move {
+            sqlx::query("UPDATE lobbies SET empty_since = empty_since - interval '1 minute' WHERE id = $1").bind(id).execute(&db).await.unwrap();
+        }
+    };
+
+    // With a member it never idles out.
+    backdate(lid_n).await;
+    assert!(!dcb::api::lobbies::shut_down_idle(&s.state).await.unwrap().contains(&lid_n));
+
+    // Empty, it lasts until its timeout passes, then the owner hears it's gone.
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{lid}/members/{b_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    assert!(!dcb::api::lobbies::shut_down_idle(&s.state).await.unwrap().contains(&lid_n));
+    backdate(lid_n).await;
+    assert!(dcb::api::lobbies::shut_down_idle(&s.state).await.unwrap().contains(&lid_n));
+    let ev = ga.wait("LOBBY_DELETE").await;
+    assert_eq!((ev["id"].clone(), ev["reason"].clone()), (json!(lid), json!("deleted")));
+    let (st, _) = s.get(&format!("/lobbies/{lid}"), &a).await;
+    assert_eq!(st, 404);
+
+    // A lobby made empty starts idle; someone joining stops the clock.
+    let (_, l2) = s.post("/lobbies", &a, json!({"idle_timeout_seconds": 5})).await;
+    let l2_n: i64 = l2["id"].as_str().unwrap().parse().unwrap();
+    let (st, _) = s.req(M::PUT, &format!("/lobbies/{l2_n}/members/{b_id}"), Some(&a), None).await;
+    assert_eq!(st, 200);
+    backdate(l2_n).await;
+    assert!(!dcb::api::lobbies::shut_down_idle(&s.state).await.unwrap().contains(&l2_n));
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{l2_n}/members/@me"), Some(&b), None).await;
+    assert_eq!(st, 204);
+    let empty: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar("SELECT empty_since FROM lobbies WHERE id = $1").bind(l2_n).fetch_one(&s.state.db).await.unwrap();
+    assert!(empty.is_some());
+}

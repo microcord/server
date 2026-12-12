@@ -119,6 +119,20 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Lobbies left empty past their idle timeout shut down.
+    {
+        let state = state.clone();
+        tasks.spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(5));
+            loop {
+                t.tick().await;
+                if let Err(e) = dcb::api::lobbies::shut_down_idle(&state).await {
+                    tracing::warn!("shutting down idle lobbies failed: {e:?}");
+                }
+            }
+        });
+    }
+
     // With api.single_port, the API's listener also serves the gateway, the CDN and
     // the voice WebSocket, so one TLS tunnel or proxy in front of it is enough.
     let single = cfg.api.single_port && cfg.has_role("api");

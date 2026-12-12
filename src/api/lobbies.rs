@@ -190,6 +190,39 @@ pub async fn for_user(state: &State, user_id: i64) -> ApiResult<Vec<Value>> {
     Ok(out)
 }
 
+/// Starts a lobby's idle clock when it has become empty, and stops it when it hasn't.
+async fn refresh_empty(state: &State, lobby_id: i64) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE lobbies SET empty_since = CASE WHEN EXISTS (SELECT 1 FROM lobby_members WHERE lobby_id = $1) THEN NULL
+         ELSE coalesce(empty_since, now()) END WHERE id = $1",
+    )
+    .bind(lobby_id)
+    .execute(&state.db)
+    .await?;
+    Ok(())
+}
+
+/// Shuts down lobbies that have had no members for their idle timeout, telling the
+/// application that owns each (its bot, or the user that made it). Returns their ids.
+pub async fn shut_down_idle(state: &State) -> ApiResult<Vec<i64>> {
+    let gone: Vec<(i64, i64, Option<i64>)> = sqlx::query_as(
+        "DELETE FROM lobbies l WHERE empty_since IS NOT NULL AND empty_since + make_interval(secs => idle_timeout_seconds) <= now()
+             AND NOT EXISTS (SELECT 1 FROM lobby_members m WHERE m.lobby_id = l.id)
+         RETURNING id, application_id, linked_channel_id",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    for (id, app, linked) in &gone {
+        let bot: Option<Option<i64>> = sqlx::query_scalar("SELECT bot_user_id FROM applications WHERE id = $1").bind(app).fetch_optional(&state.db).await?;
+        let owner = bot.flatten().unwrap_or(*app);
+        state.dispatch_user(owner, "LOBBY_DELETE", json!({"id": id_str(*id), "reason": "deleted"}));
+        if let Some(cid) = linked {
+            channel_update(state, *cid).await?;
+        }
+    }
+    Ok(gone.into_iter().map(|g| g.0).collect())
+}
+
 async fn dispatch_members(state: &State, l: &Lobby, name: &str, data: Value) -> ApiResult<()> {
     state.dispatch(Target::Users(member_ids(state, l.id).await?), name, data);
     Ok(())
@@ -306,6 +339,9 @@ async fn put_member(state: &State, l: &Lobby, uid: i64, metadata: Option<Value>,
     .bind(flags)
     .execute(&state.db)
     .await?;
+    if current.is_none() {
+        refresh_empty(state, l.id).await?;
+    }
     let ev = member_event(l, member_json(uid, &metadata, flags, true));
     let mut ids = member_ids(state, l.id).await?;
     if current.is_some() {
@@ -326,6 +362,7 @@ async fn drop_member(state: &State, l: &Lobby, uid: i64) -> ApiResult<()> {
         .fetch_optional(&state.db)
         .await?;
     if let Some((metadata, flags)) = gone {
+        refresh_empty(state, l.id).await?;
         let mut ids = member_ids(state, l.id).await?;
         ids.push(uid);
         state.dispatch(Target::Users(ids), "LOBBY_MEMBER_REMOVE", member_event(l, member_json(uid, &metadata, flags, true)));
@@ -339,7 +376,8 @@ async fn insert_lobby(state: &State, app: i64, secret: Option<&str>, body: &Valu
     let idle = int("idle_timeout_seconds", &body["idle_timeout_seconds"], 5, 604_800)?.unwrap_or(300);
     let flags = int("flags", &body["flags"], 0, 1)?.unwrap_or(0);
     Ok(sqlx::query_as::<_, Lobby>(&format!(
-        "INSERT INTO lobbies (id, application_id, secret, metadata, flags, idle_timeout_seconds) VALUES ($1, $2, $3, $4, $5, $6) RETURNING {COLS}"
+        "INSERT INTO lobbies (id, application_id, secret, metadata, flags, idle_timeout_seconds, empty_since)
+         VALUES ($1, $2, $3, $4, $5, $6, now()) RETURNING {COLS}"
     ))
     .bind(state.next_id())
     .bind(app)
@@ -368,6 +406,7 @@ async fn create(AxState(state): AxState<State>, caller: Caller, body: Option<Jso
             .execute(&state.db)
             .await?;
     }
+    refresh_empty(&state, l.id).await?;
     dispatch_members(&state, &l, "LOBBY_CREATE", lobby_json(&state, &l, true).await?).await?;
     Ok(Json(lobby_json(&state, &l, false).await?))
 }
