@@ -306,6 +306,8 @@ impl Default for LimitsConfig {
 #[serde(default)]
 pub struct RateLimitConfig {
     pub enabled: bool,
+    /// "memory" counts per process. "postgres" shares buckets between every process on the database.
+    pub store: String,
     /// Requests per second per user (or IP when not logged in).
     pub global_per_second: u32,
     /// Default bucket for any route.
@@ -320,6 +322,7 @@ impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            store: "memory".into(),
             global_per_second: 50,
             default_limit: 50,
             default_window_ms: 1_000,

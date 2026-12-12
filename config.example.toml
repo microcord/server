@@ -95,6 +95,9 @@ audit_log_retention_days = 45         # older audit log entries are deleted
 
 [rate_limits]
 enabled = true
+# "memory" counts per process. "postgres" shares buckets between every process on the
+# database, so limits hold behind a load balancer (one small query per request).
+store = "memory"
 global_per_second = 50
 default_limit = 50
 default_window_ms = 1000

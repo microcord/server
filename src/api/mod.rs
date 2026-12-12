@@ -194,10 +194,6 @@ async fn rate_limit(AxState(state): AxState<State>, req: Request, next: Next) ->
         })
         .unwrap_or_else(|| "anon".into());
 
-    if let Err(retry) = state.ratelimit.check("global", &key, rl.global_per_second, Duration::from_secs(1)) {
-        return ApiError::RateLimited { retry_after: retry, global: true }.into_response();
-    }
-
     let is_message_send = req.method() == Method::POST && template == "/channels/{channel_id}/messages";
     let (limit, window) = if is_message_send {
         (rl.message_limit, Duration::from_millis(rl.message_window_ms))
@@ -205,7 +201,18 @@ async fn rate_limit(AxState(state): AxState<State>, req: Request, next: Next) ->
         (rl.default_limit, Duration::from_millis(rl.default_window_ms))
     };
     let bucket = format!("{} {} {}", req.method(), template, major_param(req.uri().path()));
-    match state.ratelimit.check(&bucket, &key, limit, window) {
+    let mut checked = state
+        .ratelimit
+        .check_all(&[
+            crate::ratelimit::Ask { bucket: "global", key: &key, limit: rl.global_per_second, window: Duration::from_secs(1) },
+            crate::ratelimit::Ask { bucket: &bucket, key: &key, limit, window },
+        ])
+        .await;
+    let route = checked.pop().expect("two asks");
+    if let Some(Err(retry)) = checked.pop() {
+        return ApiError::RateLimited { retry_after: retry, global: true }.into_response();
+    }
+    match route {
         Err(retry) => ApiError::RateLimited { retry_after: retry, global: false }.into_response(),
         Ok(info) => {
             let mut res = next.run(req).await;

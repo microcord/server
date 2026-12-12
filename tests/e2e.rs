@@ -1275,3 +1275,34 @@ async fn scheduled_events() {
     let (st, _) = s.get(&format!("/guilds/{gid}/scheduled-events/{eid}"), &a).await;
     assert_eq!(st, 404);
 }
+
+#[tokio::test]
+async fn rate_limits_shared_between_nodes() {
+    let tweak = |c: &mut dcb::config::Config| {
+        c.rate_limits.enabled = true;
+        c.rate_limits.store = "postgres".into();
+        c.rate_limits.message_limit = 2;
+        c.rate_limits.message_window_ms = 60_000;
+    };
+    let Some(n1) = server_with(tweak).await else { return };
+    let Some(n2) = server_with(tweak).await else { return };
+    let (a, _) = n1.user("rl_shared").await;
+    let (_, ch) = n1.guild(&a).await;
+    let (st, _) = n1.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "one"})).await;
+    assert_eq!(st, 200);
+    let (st, _) = n2.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "two"})).await;
+    assert_eq!(st, 200);
+    // The third send is over the limit on either node, because both count in the same bucket.
+    let r = n1.http.post(format!("{}/api/v9/channels/{ch}/messages", n1.api)).header("authorization", &a).json(&json!({"content": "three"})).send().await.unwrap();
+    assert_eq!(r.status(), 429);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["global"], false);
+    assert!(body["retry_after"].as_f64().unwrap() > 50.0, "{body}");
+    let r = n2.http.post(format!("{}/api/v9/channels/{ch}/messages", n2.api)).header("authorization", &a).json(&json!({"content": "four"})).send().await.unwrap();
+    assert_eq!(r.status(), 429);
+    assert!(r.headers().get("retry-after").is_some());
+    // Other routes still have their own buckets.
+    let r = n2.http.get(format!("{}/api/v9/users/@me", n2.api)).header("authorization", &a).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("x-ratelimit-bucket").is_some());
+}

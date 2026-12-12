@@ -30,8 +30,9 @@ impl AppState {
         let ids = SnowflakeGen::new(cfg.snowflake.worker_id, cfg.snowflake.process_id);
         let messages: Arc<dyn MessageStore> = Arc::new(crate::store::PgMessageStore::new(db.clone()));
         let storage = crate::storage::from_config(&cfg.cdn)?;
+        let ratelimit = RateLimiter::from_config(&cfg.rate_limits.store, &db)?;
         let unfurler = if cfg.embeds.enabled { Some(Arc::new(crate::unfurl::Unfurler::new(&cfg.embeds, &cfg.cdn.public_url, &cfg.security.token_secret)?)) } else { None };
-        Ok(Self { cfg: Arc::new(cfg), db, bus, ids, messages, ratelimit: RateLimiter::new(), gateway: Arc::new(crate::gateway::Hub::new()), storage, unfurler })
+        Ok(Self { cfg: Arc::new(cfg), db, bus, ids, messages, ratelimit, gateway: Arc::new(crate::gateway::Hub::new()), storage, unfurler })
     }
 
     pub fn next_id(&self) -> i64 {

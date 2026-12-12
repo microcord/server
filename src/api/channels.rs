@@ -524,7 +524,7 @@ async fn create_message(
         // Slowmode.
         if a.ch.rate_limit_per_user > 0 && !a.has(perm::MANAGE_MESSAGES) && !a.has(perm::MANAGE_CHANNELS) && !a.has(perm::BYPASS_SLOWMODE) {
             let window = std::time::Duration::from_secs(a.ch.rate_limit_per_user as u64);
-            if let Err(retry) = state.ratelimit.check(&format!("slowmode:{}", a.ch.id), &me.id.to_string(), 1, window) {
+            if let Err(retry) = state.ratelimit.check(&format!("slowmode:{}", a.ch.id), &me.id.to_string(), 1, window).await {
                 return Err(ApiError::RateLimited { retry_after: retry, global: false });
             }
         }

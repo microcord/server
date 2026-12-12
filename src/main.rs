@@ -81,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
             let mut ticks = 0u64;
             loop {
                 t.tick().await;
-                state.ratelimit.sweep(Duration::from_secs(600));
+                state.ratelimit.sweep(Duration::from_secs(600)).await;
                 ticks += 1;
                 match dcb::api::threads::auto_archive(&state).await {
                     Ok(n) if n > 0 => tracing::debug!("archived {n} idle threads"),
