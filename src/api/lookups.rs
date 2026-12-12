@@ -31,7 +31,7 @@ pub fn routes() -> Router<State> {
         .route("/stickers/{sticker_id}/guild", get(sticker_guild))
         .route("/users/{user_id}/relationships", get(mutual_friends))
         .route("/users/@me/pomelo-attempt", post(pomelo_attempt))
-        .route("/users/@me/mentions/{message_id}", delete(|| async { no_content() }))
+        .route("/users/@me/mentions/{message_id}", delete(delete_mention))
         .route("/channels/{channel_id}/thread-members/@me/settings", patch(thread_settings))
         .route("/users/@me/application-command-index", empty_index())
         .route("/guilds/{guild_id}/application-command-index", empty_index())
@@ -372,4 +372,11 @@ async fn thread_settings(AxState(state): AxState<State>, Auth(me): Auth, Path(ch
     });
     state.dispatch_user(me.id, "THREAD_MEMBER_UPDATE", v.clone());
     Ok(axum::response::IntoResponse::into_response(Json(v)))
+}
+
+/// Recent mentions are worked out on read, so dismissing one only tells the user's other sessions.
+async fn delete_mention(AxState(state): AxState<State>, Auth(me): Auth, Path(message_id): Path<String>) -> ApiResult<Response> {
+    let id = parse_id("message_id", &message_id)?;
+    state.dispatch_user(me.id, "RECENT_MENTION_DELETE", json!({"message_id": id.to_string()}));
+    Ok(no_content())
 }

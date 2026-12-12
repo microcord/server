@@ -201,7 +201,7 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
         "regional_feature_config": {},
     });
     if !caps.has(Caps::LAZY_USER_NOTES) {
-        ready["notes"] = json!({});
+        ready["notes"] = crate::api::misc::notes_map(state, me.id).await?;
     }
     if caps.has(Caps::USER_SETTINGS_PROTO) {
         ready["user_settings_proto"] = json!(crate::api::users::settings_proto(state, me.id, 1).await?);

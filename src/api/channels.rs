@@ -970,6 +970,7 @@ async fn ack_pins(AxState(state): AxState<State>, Auth(me): Auth, Path(channel_i
     .bind(a.ch.id)
     .execute(&state.db)
     .await?;
+    state.dispatch_user(me.id, "CHANNEL_PINS_ACK", json!({"channel_id": a.ch.id.to_string(), "timestamp": chrono::Utc::now().to_rfc3339(), "version": 0}));
     Ok(no_content())
 }
 

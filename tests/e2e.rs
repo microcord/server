@@ -2347,3 +2347,25 @@ async fn announcement_follow_and_publish() {
     let (st, again) = s.post(&format!("/channels/{news}/messages/{mid}/crosspost"), &a, json!({})).await;
     assert_eq!((st, again["code"].clone()), (StatusCode::BAD_REQUEST, json!(40033)));
 }
+
+#[tokio::test]
+async fn user_notes_round_trip() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("na").await;
+    let (_b, bid) = s.user("nb").await;
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+    let (st, _) = s.get(&format!("/users/@me/notes/{bid}"), &a).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = s.req(M::PUT, &format!("/users/@me/notes/{bid}"), Some(&a), Some(json!({"note": "met at the meetup"}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(ga.wait("USER_NOTE_UPDATE").await["note"], "met at the meetup");
+    let (_, n) = s.get(&format!("/users/@me/notes/{bid}"), &a).await;
+    assert_eq!(n["note"], "met at the meetup");
+    let (_, all) = s.get("/users/@me/notes", &a).await;
+    assert_eq!(all[bid.as_str()], "met at the meetup");
+    s.req(M::PUT, &format!("/users/@me/notes/{bid}"), Some(&a), Some(json!({"note": ""}))).await;
+    let (st, _) = s.get(&format!("/users/@me/notes/{bid}"), &a).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

@@ -3,7 +3,7 @@
 
 use axum::extract::{Path, State as AxState};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -43,7 +43,7 @@ pub fn routes() -> Router<State> {
         .route("/users/@me/billing/country-code", get(country_code))
         .route("/users/@me/billing/localized-pricing-promo", get(|| async { Json(json!({"localized_pricing_promo": null})) }))
         .route("/users/@me/collectibles-purchases", empty_list())
-        .route("/users/@me/notes", get(|| async { Json(json!({})) }))
+        .route("/users/@me/notes", get(list_notes))
         .route("/users/@me/notes/{user_id}", get(get_note).put(put_note))
         .route("/applications/detectable", empty_list())
         .route("/outbound-promotions", empty_list())
@@ -112,13 +112,50 @@ async fn voice_regions() -> Json<Value> {
     Json(json!([{ "id": "local", "name": "Local", "optimal": true, "deprecated": false, "custom": false }]))
 }
 
-async fn get_note(Path(user_id): Path<String>) -> Response {
-    let _ = user_id;
-    super::super::error::ApiError::coded(StatusCode::NOT_FOUND, 10013, "Unknown User").into_response()
+/// All of the user's notes as {user_id: note}, which READY also carries.
+pub async fn notes_map(state: &State, user_id: i64) -> ApiResult<Value> {
+    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT target_id, note FROM user_notes WHERE user_id = $1").bind(user_id).fetch_all(&state.db).await?;
+    Ok(Value::Object(rows.into_iter().map(|(t, n)| (t.to_string(), json!(n))).collect()))
 }
 
-async fn put_note() -> Response {
-    no_content()
+async fn list_notes(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Json<Value>> {
+    Ok(Json(notes_map(&state, me.id).await?))
+}
+
+async fn get_note(AxState(state): AxState<State>, Auth(me): Auth, Path(user_id): Path<String>) -> ApiResult<Json<Value>> {
+    let target = parse_id("user_id", &user_id)?;
+    let note: Option<String> = sqlx::query_scalar("SELECT note FROM user_notes WHERE user_id = $1 AND target_id = $2").bind(me.id).bind(target).fetch_optional(&state.db).await?;
+    let note = note.ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, 10013, "Unknown User"))?;
+    Ok(Json(json!({"user_id": me.id.to_string(), "note_user_id": target.to_string(), "note": note})))
+}
+
+#[derive(Deserialize)]
+struct PutNote {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn put_note(AxState(state): AxState<State>, Auth(me): Auth, Path(user_id): Path<String>, Json(b): Json<PutNote>) -> ApiResult<Response> {
+    let target = parse_id("user_id", &user_id)?;
+    if crate::db::user(&state.db, target).await?.is_none() {
+        return Err(ApiError::unknown_user());
+    }
+    let note = b.note.unwrap_or_default();
+    if note.chars().count() > 256 {
+        return Err(ApiError::field("note", "BASE_TYPE_MAX_LENGTH", "Must be 256 or fewer in length."));
+    }
+    if note.is_empty() {
+        sqlx::query("DELETE FROM user_notes WHERE user_id = $1 AND target_id = $2").bind(me.id).bind(target).execute(&state.db).await?;
+    } else {
+        sqlx::query("INSERT INTO user_notes (user_id, target_id, note) VALUES ($1,$2,$3) ON CONFLICT (user_id, target_id) DO UPDATE SET note = $3")
+            .bind(me.id)
+            .bind(target)
+            .bind(&note)
+            .execute(&state.db)
+            .await?;
+    }
+    state.dispatch_user(me.id, "USER_NOTE_UPDATE", json!({"id": target.to_string(), "note": note}));
+    Ok(no_content())
 }
 
 // ----- read states -----

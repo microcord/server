@@ -333,7 +333,7 @@ pub async fn check_message(state: &State, c: Candidate<'_>) -> ApiResult<()> {
         return Ok(());
     }
     let mut blocked: Option<String> = None;
-    for (_, _, _, d) in rules(state, c.guild_id).await? {
+    for (rule_id, _, _, d) in rules(state, c.guild_id).await? {
         if !d["enabled"].as_bool().unwrap_or(false) || d["event_type"].as_i64() != Some(1) {
             continue;
         }
@@ -345,6 +345,18 @@ pub async fn check_message(state: &State, c: Candidate<'_>) -> ApiResult<()> {
         let Some((keyword, matched)) = rule_match(&d, &c) else { continue };
         let blocks = d["actions"].as_array().is_some_and(|a| a.iter().any(|x| x["type"] == 1));
         for act in d["actions"].as_array().into_iter().flatten() {
+            dispatch_managers(
+                state,
+                c.guild_id,
+                "AUTO_MODERATION_ACTION_EXECUTION",
+                json!({
+                    "guild_id": c.guild_id.to_string(), "action": act, "rule_id": rule_id.to_string(),
+                    "rule_trigger_type": d["trigger_type"], "user_id": c.author_id.to_string(),
+                    "channel_id": c.channel_id.to_string(), "message_id": null, "alert_system_message_id": null,
+                    "content": c.content, "matched_keyword": keyword, "matched_content": matched,
+                }),
+            )
+            .await?;
             match act["type"].as_i64() {
                 Some(1) => {
                     if blocked.is_none() {
