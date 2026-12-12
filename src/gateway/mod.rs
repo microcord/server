@@ -653,6 +653,10 @@ impl Conn {
             r.guilds = built.guild_ids;
             r.friends = built.friend_ids.into_iter().collect();
         }
+        // Registered before READY goes out: a client may act on READY at once
+        // (say, upload a voice key signed for this session id).
+        evict_oldest_sessions(&self.state, user.id).await;
+        self.state.gateway.sessions.insert(session_id, sess.clone());
         let cap = self.state.cfg.gateway.resume_buffer;
         let mut ready_payload = built.ready;
         ready_payload["auth_session_id_hash"] = json!(auth_hash);
@@ -671,8 +675,6 @@ impl Conn {
                 sess.push("LOBBY_CREATE", l, cap).await;
             }
         }
-        evict_oldest_sessions(&self.state, user.id).await;
-        self.state.gateway.sessions.insert(session_id, sess.clone());
         self.state.gateway.presences.connect(user.id, &status, activities);
         cluster::publish_presence(&self.state, user.id);
         broadcast_presence(&self.state, &sess);
