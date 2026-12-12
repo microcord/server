@@ -4645,3 +4645,34 @@ async fn small_client_routes() {
     let (st, _) = s.get("/sticker-packs/1", &a).await;
     assert_eq!(st, 404);
 }
+
+#[tokio::test]
+async fn commerce_routes_are_empty() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("shop_owner").await;
+    let (b, _) = s.user("shop_member").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let (st, v) = s.get("/users/@me/entitlements", &a).await;
+    assert_eq!((st.as_u16(), v), (200, json!([])));
+    let (st, v) = s.get("/quests/@me", &a).await;
+    assert_eq!(st, 200);
+    assert_eq!(v["quests"], json!([]));
+    let (st, v) = s.get("/users/@me/virtual-currency/balance", &a).await;
+    assert_eq!((st.as_u16(), v["balance"].clone()), (200, json!(0)));
+    let (st, v) = s.get("/store/skus/123", &a).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10032)));
+    let (st, _) = s.post("/store/skus/123/purchase", &a, json!({})).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.post("/users/@me/billing/subscriptions", &a, json!({})).await;
+    assert_eq!(st, 400);
+    let (st, v) = s.get("/users/@me/billing/subscriptions", &a).await;
+    assert_eq!((st.as_u16(), v), (200, json!([])));
+    let (st, v) = s.get(&format!("/guilds/{gid}/analytics/engagement/overview"), &a).await;
+    assert_eq!((st.as_u16(), v), (200, json!([])));
+    let (st, _) = s.get(&format!("/guilds/{gid}/analytics/engagement/overview"), &b).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.req(M::GET, "/users/@me/billing/location-info", Some(&a), None).await;
+    assert_eq!(st, 200);
+}

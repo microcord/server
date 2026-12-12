@@ -29,6 +29,7 @@ pub mod voice_keys;
 pub mod notification_center;
 pub mod remote_auth;
 pub mod small_routes;
+pub mod commerce;
 pub mod member_guide;
 pub mod service_webhooks;
 pub mod misc;
@@ -178,6 +179,7 @@ fn routes() -> Router<State> {
         .merge(notification_center::routes())
         .merge(remote_auth::routes())
         .merge(small_routes::routes())
+        .merge(commerce::routes())
         .merge(member_guide::routes())
         .merge(misc::routes())
         .merge(reactions::routes())
