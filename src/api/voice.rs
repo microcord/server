@@ -83,6 +83,7 @@ pub async fn guild_states_json(state: &State, guild_id: i64) -> ApiResult<Vec<Va
 
 /// Sends VOICE_STATE_UPDATE for a row, with the member attached as Discord does.
 async fn announce(state: &State, mut v: Value, guild_id: i64, user_id: i64) -> ApiResult<()> {
+    super::streams::voice_changed(state, user_id, v.get("channel_id").and_then(id_of)).await?;
     let m = crate::db::member(&state.db, guild_id, user_id).await?;
     let u = crate::db::user(&state.db, user_id).await?;
     if let Some(m) = m {

@@ -6,6 +6,7 @@ pub mod emojis;
 pub mod events;
 pub mod voice;
 pub mod calls;
+pub mod streams;
 pub mod guilds;
 pub mod invites;
 pub mod misc;
@@ -88,6 +89,7 @@ fn routes() -> Router<State> {
         .merge(events::routes())
         .merge(voice::routes())
         .merge(calls::routes())
+        .merge(streams::routes())
         .merge(webhooks::routes())
         .merge(audit::routes())
 }

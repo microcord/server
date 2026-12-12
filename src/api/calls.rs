@@ -177,6 +177,7 @@ pub async fn gateway_update(state: &State, user_id: i64, session_id: &str, d: &V
             }
         }
     }
+    super::streams::voice_changed(state, user_id, Some(channel_id)).await?;
     state.dispatch(Target::Users(a.recipients.clone()), "VOICE_STATE_UPDATE", me.json());
     if !same_session {
         let v = &state.cfg.voice;
@@ -246,6 +247,7 @@ async fn leave(state: &State, cur: &PrivateVoice) -> ApiResult<()> {
         return Ok(());
     }
     let recipients = crate::db::recipients(&state.db, cur.channel_id).await?;
+    super::streams::voice_changed(state, cur.user_id, None).await?;
     let mut v = cur.json();
     v["channel_id"] = Value::Null;
     state.dispatch(Target::Users(recipients.clone()), "VOICE_STATE_UPDATE", v);

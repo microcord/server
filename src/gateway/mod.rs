@@ -44,6 +44,11 @@ pub mod op {
     pub const HEARTBEAT_ACK: u64 = 11;
     pub const REQUEST_CALL_CONNECT: u64 = 13;
     pub const GUILD_SUBSCRIPTIONS: u64 = 14;
+    pub const CREATE_STREAM: u64 = 18;
+    pub const DELETE_STREAM: u64 = 19;
+    pub const WATCH_STREAM: u64 = 20;
+    pub const PING_STREAM: u64 = 21;
+    pub const SET_STREAM_PAUSED: u64 = 22;
     pub const GUILD_SUBSCRIPTIONS_BULK: u64 = 37;
 }
 
@@ -373,6 +378,20 @@ impl Conn {
                     if let Some(c) = call {
                         s.push("CALL_CREATE", c, self.state.cfg.gateway.resume_buffer).await;
                     }
+                }
+            }
+            op::CREATE_STREAM | op::DELETE_STREAM | op::WATCH_STREAM | op::PING_STREAM | op::SET_STREAM_PAUSED => {
+                let s = self.session()?.clone();
+                use crate::api::streams;
+                let r = match opcode {
+                    op::CREATE_STREAM => streams::create(&self.state, s.user_id, &s.id, &d).await,
+                    op::DELETE_STREAM => streams::delete(&self.state, s.user_id, &d).await,
+                    op::WATCH_STREAM => streams::watch(&self.state, s.user_id, &s.id, &d).await,
+                    op::PING_STREAM => streams::ping(&self.state, s.user_id, &s.id, &d).await,
+                    _ => streams::set_paused(&self.state, s.user_id, &d).await,
+                };
+                if let Err(e) = r {
+                    tracing::debug!("stream opcode {opcode} refused: {e:?}");
                 }
             }
             op::REQUEST_GUILD_MEMBERS => {

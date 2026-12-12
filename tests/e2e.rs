@@ -1768,10 +1768,18 @@ async fn dm_calls_ring_connect_and_end() {
     va.send_audio(1, b"hello in a dm", 0).await;
     assert_eq!(vb.recv_audio(3000).await.expect("B hears A").1, b"hello in a dm");
 
+    // Go Live works in a call too, and ends when its owner hangs up.
+    ga.send(json!({"op": 18, "d": {"type": "call", "guild_id": null, "channel_id": dm}})).await;
+    let st_key = format!("call:{dm}:{aid}");
+    assert_eq!(ga.wait("STREAM_CREATE").await["stream_key"], st_key.as_str());
+    gb.send(json!({"op": 20, "d": {"stream_key": st_key}})).await;
+    assert_eq!(gb.wait("STREAM_SERVER_UPDATE").await["guild_id"], Value::Null);
+
     // Both hang up; the call ends and its message says who took part.
     let (left, _) = dm_voice(&mut ga, &aid, None).await;
     assert_eq!(left["channel_id"], Value::Null);
     assert_eq!(Vc::recv(&mut vb.ws, 13).await["user_id"], json!(aid));
+    assert_eq!(gb.wait("STREAM_DELETE").await["reason"], "stream_ended");
     dm_voice(&mut gb, &bid, None).await;
     let ended = ga.wait("MESSAGE_UPDATE").await;
     assert_eq!(ended["id"], msg["id"]);
@@ -1783,4 +1791,84 @@ async fn dm_calls_ring_connect_and_end() {
     let (_, msgs) = s.get(&format!("/channels/{dm}/messages"), &b).await;
     assert_eq!(msgs[0]["type"], 3);
     assert!(msgs[0]["call"]["ended_timestamp"].is_string());
+}
+
+#[tokio::test]
+async fn go_live_streams() {
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("sa").await;
+    let (b, bid) = s.user("sb").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let (_, vc) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Stage left", "type": 2})).await;
+    let vch = vc["id"].as_str().unwrap().to_string();
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    let ra = ga.identify(&a, MODERN_CAPS).await;
+    let mut gb = Gw::connect(&s, "v=9&encoding=json").await;
+    let rb = gb.identify(&b, MODERN_CAPS).await;
+    let (sa, sb) = (ra["session_id"].as_str().unwrap().to_string(), rb["session_id"].as_str().unwrap().to_string());
+
+    // Streaming needs you to be in the channel.
+    let key = format!("guild:{gid}:{vch}:{aid}");
+    ga.send(json!({"op": 18, "d": {"type": "guild", "guild_id": gid, "channel_id": vch, "preferred_region": null}})).await;
+    let no = ga.wait("STREAM_DELETE").await;
+    assert_eq!((no["stream_key"].clone(), no["reason"].clone()), (json!(key), json!("invalid_channel")));
+
+    voice_join(&mut ga, &aid, &gid, Some(&vch)).await;
+    voice_join(&mut gb, &bid, &gid, Some(&vch)).await;
+    ga.send(json!({"op": 18, "d": {"type": "guild", "guild_id": gid, "channel_id": vch, "preferred_region": null}})).await;
+    let created = ga.wait("STREAM_CREATE").await;
+    assert_eq!(created["stream_key"], key.as_str());
+    assert_eq!((created["viewer_ids"].clone(), created["paused"].clone()), (json!([]), json!(false)));
+    let rtc = created["rtc_server_id"].as_str().unwrap().to_string();
+    let srv_a = ga.wait("STREAM_SERVER_UPDATE").await;
+    assert_eq!(srv_a["stream_key"], key.as_str());
+    assert_eq!(srv_a["guild_id"], gid.as_str());
+    let va = Vc::connect(&s, &srv_a, &rtc, &aid, &sa, dcb::voice::Mode::Aes256Gcm).await;
+
+    // B watches: B gets the same room, A sees a viewer.
+    gb.send(json!({"op": 20, "d": {"stream_key": key}})).await;
+    let seen = gb.wait("STREAM_CREATE").await;
+    assert_eq!((seen["rtc_server_id"].clone(), seen["viewer_ids"].clone()), (json!(rtc), json!([bid])));
+    let srv_b = gb.wait("STREAM_SERVER_UPDATE").await;
+    assert_eq!(gb.wait("STREAM_UPDATE").await["viewer_ids"], json!([bid]));
+    assert_eq!(ga.wait("STREAM_UPDATE").await["viewer_ids"], json!([bid]));
+    let vb = Vc::connect(&s, &srv_b, &rtc, &bid, &sb, dcb::voice::Mode::XChaCha20Poly1305).await;
+    va.send_audio(1, b"screen frame", 0).await;
+    assert_eq!(vb.recv_audio(3000).await.expect("B sees A's screen").1, b"screen frame");
+
+    // Pause, preview, region.
+    ga.send(json!({"op": 22, "d": {"stream_key": key, "paused": true}})).await;
+    assert_eq!(gb.wait("STREAM_UPDATE").await["paused"], true);
+    let enc = key.replace(':', "%3A");
+    let (st, _) = s.req(reqwest::Method::POST, &format!("/streams/{enc}/preview"), Some(&a), Some(json!({"thumbnail": format!("data:image/png;base64,{PNG_1X1}")}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, p) = s.get(&format!("/streams/{enc}/preview"), &b).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+    let url = p["url"].as_str().unwrap();
+    assert!(url.contains(&format!("/stream-previews/{rtc}/")));
+    let (st, _) = s.req(reqwest::Method::POST, &format!("/streams/{enc}/preview"), Some(&b), Some(json!({"thumbnail": format!("data:image/png;base64,{PNG_1X1}")}))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = s.req(reqwest::Method::PATCH, &format!("/streams/{enc}/stream"), Some(&a), Some(json!({"region": "rotterdam"}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(gb.wait("STREAM_UPDATE").await["region"], "rotterdam");
+
+    // B stops watching, then watches again; A leaving the channel ends the stream.
+    gb.send(json!({"op": 19, "d": {"stream_key": key}})).await;
+    assert_eq!(gb.wait("STREAM_DELETE").await["reason"], "user_requested");
+    loop {
+        if ga.wait("STREAM_UPDATE").await["viewer_ids"] == json!([]) {
+            break;
+        }
+    }
+    gb.send(json!({"op": 20, "d": {"stream_key": key}})).await;
+    gb.wait("STREAM_SERVER_UPDATE").await;
+    voice_join(&mut ga, &aid, &gid, None).await;
+    let end = gb.wait("STREAM_DELETE").await;
+    assert_eq!((end["stream_key"].clone(), end["reason"].clone()), (json!(key), json!("stream_ended")));
+    gb.send(json!({"op": 20, "d": {"stream_key": key}})).await;
+    assert_eq!(gb.wait("STREAM_DELETE").await["reason"], "stream_ended");
+    gb.send(json!({"op": 20, "d": {"stream_key": "nonsense"}})).await;
+    assert_eq!(gb.wait("STREAM_DELETE").await["reason"], "parse_failed");
+    drop((va, vb));
 }

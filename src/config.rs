@@ -512,6 +512,8 @@ pub struct VoiceConfig {
     pub udp_public_port: u16,
     pub token_ttl_secs: u64,
     pub heartbeat_interval_ms: u64,
+    /// Most people who can watch one Go Live stream at once; 0 means no limit.
+    pub max_stream_viewers: usize,
 }
 
 impl Default for VoiceConfig {
@@ -526,6 +528,7 @@ impl Default for VoiceConfig {
             udp_public_port: 0,
             token_ttl_secs: 300,
             heartbeat_interval_ms: 13_750,
+            max_stream_viewers: 50,
         }
     }
 }
