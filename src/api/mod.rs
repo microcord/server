@@ -12,6 +12,7 @@ pub mod activities;
 pub mod linked_roles;
 pub mod partner_sdk;
 pub mod channels;
+pub mod messages;
 pub mod emojis;
 pub mod events;
 pub mod voice;
@@ -228,6 +229,7 @@ fn routes() -> Router<State> {
         .merge(users::routes())
         .merge(guilds::routes())
         .merge(channels::routes())
+        .merge(messages::routes())
         .merge(invites::routes())
         .merge(friend_invites::routes())
         .merge(voice_keys::routes())

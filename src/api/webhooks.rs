@@ -13,7 +13,7 @@ use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::channels::{parse_mentions, AllowedMentions};
+use super::messages::{parse_mentions, AllowedMentions};
 use super::users::double_option;
 use super::{no_content, parse_id, Auth};
 use crate::error::{ApiError, ApiResult};

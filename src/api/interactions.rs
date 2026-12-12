@@ -959,7 +959,7 @@ fn check_modal(d: &Value) -> ApiResult<()> {
 
 /// Mentions an app's reply may make, by allowed_mentions; roles and @everyone only in guilds.
 async fn reply_mentions(state: &State, guild_id: Option<i64>, channel_id: i64, content: &str, am: &Value) -> ApiResult<(Vec<i64>, Vec<i64>, bool)> {
-    let parsed = super::channels::parse_mentions(content);
+    let parsed = super::messages::parse_mentions(content);
     let parse: Option<Vec<&str>> = am.get("parse").and_then(|p| p.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect());
     let list = |k: &str| am.get(k).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().and_then(|s| s.parse::<i64>().ok())).collect::<Vec<i64>>());
     let all = am.is_null() || (parse.is_none() && list("users").is_none() && list("roles").is_none());
@@ -1113,7 +1113,7 @@ async fn post_message(state: &State, ix: &InteractionRow, d: &Value, files: Vec<
         if !deferred && !content.is_empty() {
             let member_roles = crate::db::member(&state.db, g, ix.user_id).await?.map(|m| m.roles).unwrap_or_default();
             let parent = crate::db::channel(&state.db, ix.channel_id).await?.and_then(|c| c.parent_id);
-            let parsed = super::channels::parse_mentions(&content);
+            let parsed = super::messages::parse_mentions(&content);
             super::automod::check_message(
                 state,
                 super::automod::Candidate {

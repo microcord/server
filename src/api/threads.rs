@@ -379,7 +379,7 @@ async fn forum_post(
     let id = state.next_id();
     let t = insert_thread(state, id, &a.ch, ct::PUBLIC_THREAD, me.id, &name, duration, b.rate_limit_per_user.unwrap_or(a.ch.default_thread_rate_limit_per_user), None, &tags).await?;
     let attachments = super::uploads::build_attachments(state, me.id, t.id, refs, files).await?;
-    let parsed = super::channels::parse_mentions(&content);
+    let parsed = super::messages::parse_mentions(&content);
     let known = crate::db::members_by_ids(&state.db, gid, &parsed.users).await?;
     let mentions: Vec<i64> = parsed.users.iter().copied().filter(|u| known.iter().any(|m| m.user_id == *u)).collect();
     // The starter message shares the thread's id, like Discord's forum posts.
