@@ -19,8 +19,16 @@ pub fn routes() -> Router<State> {
         .route("/gateway", get(gateway))
         .route("/gateway/bot", get(gateway_bot))
         .route("/instance", get(instance))
-        .route("/users/@me/relationships", get(list_relationships).post(send_request))
+        .route("/users/@me/relationships", get(list_relationships).post(send_request).delete(bulk_remove))
+        .route("/users/@me/relationships/bulk", post(bulk_add))
         .route("/users/@me/relationships/{user_id}", put(put_relationship).delete(delete_relationship).patch(patch_relationship))
+        .route("/users/@me/relationships/{user_id}/ignore", put(ignore).delete(unignore))
+        // Game relationships come from the social layer SDK, which this server
+        // doesn't run, and friend suggestions from contact sync.
+        .route("/users/@me/game-relationships", get(|| async { Json(json!([])) }))
+        .route("/users/@me/game-relationships/{user_id}/{application_id}", put(unknown_game_relationship).delete(unknown_game_relationship))
+        .route("/friend-suggestions", get(|| async { Json(json!([])) }))
+        .route("/friend-suggestions/{user_id}", axum::routing::delete(|| async { no_content() }))
         .route("/read-states/ack-bulk", post(ack_bulk))
         .route("/voice/regions", get(voice_regions))
         .route("/guilds/{guild_id}/regions", get(voice_regions))
@@ -176,6 +184,7 @@ async fn ack_bulk(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<
 // ----- relationships -----
 
 pub mod rel {
+    pub const NONE: i16 = 0;
     pub const FRIEND: i16 = 1;
     pub const BLOCKED: i16 = 2;
     pub const INCOMING: i16 = 3;
@@ -183,8 +192,8 @@ pub mod rel {
 }
 
 pub async fn relationships_json(state: &State, user_id: i64) -> ApiResult<Vec<Value>> {
-    let rows: Vec<(i64, i16, Option<String>, chrono::DateTime<chrono::Utc>)> =
-        sqlx::query_as("SELECT target_id, type, nickname, since FROM relationships WHERE user_id = $1")
+    let rows: Vec<(i64, i16, Option<String>, chrono::DateTime<chrono::Utc>, bool, Option<String>)> =
+        sqlx::query_as("SELECT target_id, type, nickname, since, ignored, note FROM relationships WHERE user_id = $1")
             .bind(user_id)
             .fetch_all(&state.db)
             .await?;
@@ -192,17 +201,38 @@ pub async fn relationships_json(state: &State, user_id: i64) -> ApiResult<Vec<Va
     let users = crate::db::users(&state.db, &ids).await?;
     Ok(rows
         .iter()
-        .filter_map(|(id, kind, nick, since)| {
-            let u = users.get(id)?;
-            Some(json!({
-                "id": id.to_string(),
-                "type": kind,
-                "nickname": nick,
-                "user": u.public_json(),
-                "since": crate::models::ts(since),
-            }))
-        })
+        .filter_map(|(id, kind, nick, since, ignored, note)| Some(rel_json(*id, *kind, nick.as_deref(), users.get(id)?.public_json(), since, *ignored, note.as_deref())))
         .collect())
+}
+
+fn rel_json(id: i64, kind: i16, nick: Option<&str>, user: Value, since: &chrono::DateTime<chrono::Utc>, ignored: bool, note: Option<&str>) -> Value {
+    let mut v = json!({
+        "id": id.to_string(),
+        "type": kind,
+        "nickname": nick,
+        "user": user,
+        "since": crate::models::ts(since),
+        "user_ignored": ignored,
+        "is_spam_request": false,
+        "stranger_request": false,
+    });
+    if let Some(n) = note {
+        v["note"] = json!(n);
+    }
+    v
+}
+
+/// One relationship as clients see it, for RELATIONSHIP_ADD.
+async fn rel_row(state: &State, user_id: i64, target: i64) -> ApiResult<Option<Value>> {
+    let row: Option<(i16, Option<String>, chrono::DateTime<chrono::Utc>, bool, Option<String>)> =
+        sqlx::query_as("SELECT type, nickname, since, ignored, note FROM relationships WHERE user_id = $1 AND target_id = $2")
+            .bind(user_id)
+            .bind(target)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((kind, nick, since, ignored, note)) = row else { return Ok(None) };
+    let u = crate::db::user(&state.db, target).await?.ok_or_else(ApiError::unknown_user)?;
+    Ok(Some(rel_json(target, kind, nick.as_deref(), u.public_json(), &since, ignored, note.as_deref())))
 }
 
 async fn list_relationships(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Json<Value>> {
@@ -210,38 +240,59 @@ async fn list_relationships(AxState(state): AxState<State>, Auth(me): Auth) -> A
 }
 
 async fn set_rel(state: &State, user_id: i64, target: i64, kind: i16) -> ApiResult<()> {
+    set_rel_note(state, user_id, target, kind, None).await
+}
+
+/// Sets the relationship type, keeping an ignore. The note only stays on
+/// pending requests.
+async fn set_rel_note(state: &State, user_id: i64, target: i64, kind: i16, note: Option<&str>) -> ApiResult<()> {
     sqlx::query(
-        "INSERT INTO relationships (user_id, target_id, type) VALUES ($1,$2,$3)
-         ON CONFLICT (user_id, target_id) DO UPDATE SET type = EXCLUDED.type, since = now()",
+        "INSERT INTO relationships (user_id, target_id, type, note) VALUES ($1,$2,$3,$4)
+         ON CONFLICT (user_id, target_id) DO UPDATE SET type = EXCLUDED.type, since = now(), note = EXCLUDED.note",
     )
     .bind(user_id)
     .bind(target)
     .bind(kind)
+    .bind(note)
     .execute(&state.db)
     .await?;
-    let u = crate::db::user(&state.db, target).await?.ok_or_else(ApiError::unknown_user)?;
-    state.dispatch_user(
-        user_id,
-        "RELATIONSHIP_ADD",
-        json!({"id": target.to_string(), "type": kind, "nickname": null, "user": u.public_json(), "since": crate::models::ts(&chrono::Utc::now())}),
-    );
+    if let Some(v) = rel_row(state, user_id, target).await? {
+        state.dispatch_user(user_id, "RELATIONSHIP_ADD", v);
+    }
     Ok(())
 }
 
+/// Ends a relationship. An ignore outlives it as a relationship of type NONE.
 async fn clear_rel(state: &State, user_id: i64, target: i64) -> ApiResult<Option<i16>> {
-    let old: Option<i16> = sqlx::query_scalar("DELETE FROM relationships WHERE user_id = $1 AND target_id = $2 RETURNING type")
+    let old: Option<(i16, bool)> = sqlx::query_as("SELECT type, ignored FROM relationships WHERE user_id = $1 AND target_id = $2")
         .bind(user_id)
         .bind(target)
         .fetch_optional(&state.db)
         .await?;
-    if let Some(k) = old {
-        state.dispatch_user(user_id, "RELATIONSHIP_REMOVE", json!({"id": target.to_string(), "type": k}));
+    let Some((k, ignored)) = old else { return Ok(None) };
+    if k == rel::NONE {
+        return Ok(None);
     }
-    Ok(old)
+    if ignored {
+        sqlx::query("UPDATE relationships SET type = 0, nickname = NULL, note = NULL WHERE user_id = $1 AND target_id = $2")
+            .bind(user_id)
+            .bind(target)
+            .execute(&state.db)
+            .await?;
+    } else {
+        sqlx::query("DELETE FROM relationships WHERE user_id = $1 AND target_id = $2").bind(user_id).bind(target).execute(&state.db).await?;
+    }
+    state.dispatch_user(user_id, "RELATIONSHIP_REMOVE", json!({"id": target.to_string(), "type": k}));
+    if ignored {
+        if let Some(v) = rel_row(state, user_id, target).await? {
+            state.dispatch_user(user_id, "RELATIONSHIP_ADD", v);
+        }
+    }
+    Ok(Some(k))
 }
 
 async fn rel_type(state: &State, user_id: i64, target: i64) -> ApiResult<Option<i16>> {
-    Ok(sqlx::query_scalar("SELECT type FROM relationships WHERE user_id = $1 AND target_id = $2")
+    Ok(sqlx::query_scalar("SELECT type FROM relationships WHERE user_id = $1 AND target_id = $2 AND type <> 0")
         .bind(user_id)
         .bind(target)
         .fetch_optional(&state.db)
@@ -249,7 +300,7 @@ async fn rel_type(state: &State, user_id: i64, target: i64) -> ApiResult<Option<
 }
 
 /// Sends a friend request, or accepts one that is already incoming.
-async fn befriend(state: &State, me: i64, target: i64) -> ApiResult<()> {
+async fn befriend(state: &State, me: i64, target: i64, note: Option<&str>) -> ApiResult<()> {
     if me == target {
         return Err(ApiError::coded(StatusCode::BAD_REQUEST, 80003, "Cannot send friend request to self"));
     }
@@ -263,8 +314,8 @@ async fn befriend(state: &State, me: i64, target: i64) -> ApiResult<()> {
             set_rel(state, target, me, rel::FRIEND).await
         }
         _ => {
-            set_rel(state, me, target, rel::OUTGOING).await?;
-            set_rel(state, target, me, rel::INCOMING).await
+            set_rel_note(state, me, target, rel::OUTGOING, note).await?;
+            set_rel_note(state, target, me, rel::INCOMING, note).await
         }
     }
 }
@@ -274,6 +325,16 @@ struct SendRequest {
     username: String,
     #[serde(default)]
     discriminator: Option<Value>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+fn check_note(note: Option<String>) -> ApiResult<Option<String>> {
+    let note = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if note.as_ref().is_some_and(|n| n.chars().count() > 120) {
+        return Err(ApiError::field("note", "BASE_TYPE_MAX_LENGTH", "Must be 120 or fewer in length."));
+    }
+    Ok(note)
 }
 
 async fn send_request(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<SendRequest>) -> ApiResult<Response> {
@@ -290,7 +351,8 @@ async fn send_request(AxState(state): AxState<State>, Auth(me): Auth, Json(b): J
     let Some(target) = target else {
         return Err(ApiError::coded(StatusCode::BAD_REQUEST, 80004, "No users with DiscordTag exist"));
     };
-    befriend(&state, me.id, target).await?;
+    let note = check_note(b.note)?;
+    befriend(&state, me.id, target, note.as_deref()).await?;
     Ok(no_content())
 }
 
@@ -298,6 +360,8 @@ async fn send_request(AxState(state): AxState<State>, Auth(me): Auth, Json(b): J
 struct PutRelationship {
     #[serde(rename = "type")]
     kind: Option<i16>,
+    #[serde(default)]
+    note: Option<String>,
 }
 
 async fn put_relationship(
@@ -308,7 +372,9 @@ async fn put_relationship(
 ) -> ApiResult<Response> {
     let target = parse_id("user_id", &user_id)?;
     crate::db::user(&state.db, target).await?.ok_or_else(ApiError::unknown_user)?;
-    let kind = body.and_then(|b| b.0.kind).unwrap_or(rel::FRIEND);
+    let b = body.map(|b| b.0).unwrap_or_default();
+    let kind = b.kind.unwrap_or(rel::FRIEND);
+    let note = check_note(b.note)?;
     if kind == rel::BLOCKED {
         // Blocking drops any friendship or request on both sides.
         if rel_type(&state, target, me.id).await?.is_some_and(|k| k != rel::BLOCKED) {
@@ -316,7 +382,7 @@ async fn put_relationship(
         }
         set_rel(&state, me.id, target, rel::BLOCKED).await?;
     } else {
-        befriend(&state, me.id, target).await?;
+        befriend(&state, me.id, target, note.as_deref()).await?;
     }
     Ok(no_content())
 }
@@ -353,4 +419,137 @@ async fn delete_relationship(AxState(state): AxState<State>, Auth(me): Auth, Pat
         }
     }
     Ok(no_content())
+}
+
+/// Ignoring hides a user without blocking them.
+async fn ignore(AxState(state): AxState<State>, Auth(me): Auth, Path(user_id): Path<String>) -> ApiResult<Response> {
+    let target = parse_id("user_id", &user_id)?;
+    if target == me.id {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50035, "You cannot ignore yourself"));
+    }
+    crate::db::user(&state.db, target).await?.ok_or_else(ApiError::unknown_user)?;
+    let existed: Option<bool> = sqlx::query_scalar("SELECT ignored FROM relationships WHERE user_id = $1 AND target_id = $2")
+        .bind(me.id)
+        .bind(target)
+        .fetch_optional(&state.db)
+        .await?;
+    if existed == Some(true) {
+        return Ok(no_content());
+    }
+    sqlx::query(
+        "INSERT INTO relationships (user_id, target_id, type, ignored) VALUES ($1, $2, 0, true)
+         ON CONFLICT (user_id, target_id) DO UPDATE SET ignored = true",
+    )
+    .bind(me.id)
+    .bind(target)
+    .execute(&state.db)
+    .await?;
+    if let Some(v) = rel_row(&state, me.id, target).await? {
+        if existed.is_some() {
+            state.dispatch_user(me.id, "RELATIONSHIP_UPDATE", json!({"id": v["id"], "type": v["type"], "nickname": v["nickname"], "user_ignored": true}));
+        } else {
+            state.dispatch_user(me.id, "RELATIONSHIP_ADD", v);
+        }
+    }
+    Ok(no_content())
+}
+
+async fn unignore(AxState(state): AxState<State>, Auth(me): Auth, Path(user_id): Path<String>) -> ApiResult<Response> {
+    let target = parse_id("user_id", &user_id)?;
+    let row: Option<(i16, bool, Option<String>)> = sqlx::query_as("SELECT type, ignored, nickname FROM relationships WHERE user_id = $1 AND target_id = $2")
+        .bind(me.id)
+        .bind(target)
+        .fetch_optional(&state.db)
+        .await?;
+    match row {
+        Some((rel::NONE, true, _)) => {
+            sqlx::query("DELETE FROM relationships WHERE user_id = $1 AND target_id = $2").bind(me.id).bind(target).execute(&state.db).await?;
+            state.dispatch_user(me.id, "RELATIONSHIP_REMOVE", json!({"id": target.to_string(), "type": rel::NONE}));
+        }
+        Some((kind, true, nick)) => {
+            sqlx::query("UPDATE relationships SET ignored = false WHERE user_id = $1 AND target_id = $2").bind(me.id).bind(target).execute(&state.db).await?;
+            state.dispatch_user(me.id, "RELATIONSHIP_UPDATE", json!({"id": target.to_string(), "type": kind, "nickname": nick, "user_ignored": false}));
+        }
+        _ => {}
+    }
+    Ok(no_content())
+}
+
+#[derive(Deserialize, Default)]
+struct BulkRemoveQuery {
+    relationship_type: Option<i16>,
+    #[serde(default, deserialize_with = "crate::qbool::opt")]
+    only_spam: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct BulkRemoveBody {
+    #[serde(default)]
+    filters: Vec<i64>,
+}
+
+/// Declines incoming friend requests in bulk. Nothing here is flagged as spam,
+/// so the spam filter matches no request.
+async fn bulk_remove(
+    AxState(state): AxState<State>,
+    Auth(me): Auth,
+    axum::extract::Query(q): axum::extract::Query<BulkRemoveQuery>,
+    body: Option<Json<BulkRemoveBody>>,
+) -> ApiResult<Response> {
+    if q.relationship_type.is_some_and(|t| t != rel::INCOMING) {
+        return Err(ApiError::field("relationship_type", "BASE_TYPE_CHOICES", "Value must be one of (3,)."));
+    }
+    let filters = body.map(|b| b.0.filters).unwrap_or_default();
+    if filters.iter().any(|f| !matches!(f, 1 | 2)) {
+        return Err(ApiError::field("filters", "BASE_TYPE_CHOICES", "Value must be one of (1, 2)."));
+    }
+    if filters.contains(&1) || q.only_spam == Some(true) {
+        return Ok(no_content());
+    }
+    let only_ignored = filters.contains(&2);
+    let targets: Vec<i64> = sqlx::query_scalar("SELECT target_id FROM relationships WHERE user_id = $1 AND type = 3 AND (ignored OR NOT $2)")
+        .bind(me.id)
+        .bind(only_ignored)
+        .fetch_all(&state.db)
+        .await?;
+    for t in targets {
+        clear_rel(&state, me.id, t).await?;
+        if rel_type(&state, t, me.id).await? == Some(rel::OUTGOING) {
+            clear_rel(&state, t, me.id).await?;
+        }
+    }
+    Ok(no_content())
+}
+
+#[derive(Deserialize)]
+struct BulkAdd {
+    user_ids: Vec<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    token: Option<String>,
+}
+
+/// Sends friend requests to several users at once (Discord uses it after
+/// contact sync).
+async fn bulk_add(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<BulkAdd>) -> ApiResult<Json<Value>> {
+    if b.user_ids.len() > 100 {
+        return Err(ApiError::field("user_ids", "BASE_TYPE_MAX_LENGTH", "Must be 100 or fewer in length."));
+    }
+    let (mut ok, mut failed) = (vec![], vec![]);
+    for id in b.user_ids {
+        let target = id.parse::<i64>().ok();
+        let exists = match target {
+            Some(t) => crate::db::user(&state.db, t).await?.is_some_and(|u| !u.bot),
+            None => false,
+        };
+        match target {
+            Some(t) if exists && befriend(&state, me.id, t, None).await.is_ok() => ok.push(json!(id)),
+            _ => failed.push(json!(id)),
+        }
+    }
+    Ok(Json(json!({ "successful_requests": ok, "failed_requests": failed })))
+}
+
+async fn unknown_game_relationship() -> ApiError {
+    ApiError::coded(StatusCode::NOT_FOUND, 10070, "Unknown Relationship")
 }

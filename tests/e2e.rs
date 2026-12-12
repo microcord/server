@@ -3503,3 +3503,66 @@ async fn account_settings_pages() {
     let (_, list) = s.get("/users/@me/video-filters/assets", &a).await;
     assert_eq!(list, json!([]));
 }
+
+#[tokio::test]
+async fn relationship_ignores_notes_and_bulk_changes() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("rel").await;
+    let (b, bid) = s.user("rel").await;
+    let (c, cid) = s.user("rel").await;
+    let (_, did) = s.user("rel").await;
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+
+    // Ignoring a stranger adds a relationship of type 0; unignoring removes it.
+    let (st, _) = s.req(M::PUT, &format!("/users/@me/relationships/{bid}/ignore"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let ev = ga.wait("RELATIONSHIP_ADD").await;
+    assert_eq!((ev["type"].clone(), ev["user_ignored"].clone()), (json!(0), json!(true)));
+    let (_, list) = s.get("/users/@me/relationships", &a).await;
+    assert_eq!(list[0]["user_ignored"], true);
+    let (st, _) = s.req(M::DELETE, &format!("/users/@me/relationships/{bid}/ignore"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    assert_eq!(ga.wait("RELATIONSHIP_REMOVE").await["type"], 0);
+    let (_, list) = s.get("/users/@me/relationships", &a).await;
+    assert_eq!(list, json!([]));
+
+    // A request with a note; ignoring the sender keeps the request.
+    let (st, _) = s.req(M::PUT, &format!("/users/@me/relationships/{}", aid), Some(&b), Some(json!({"note": "Saw you flying by"}))).await;
+    assert_eq!(st, 204);
+    let ev = ga.wait("RELATIONSHIP_ADD").await;
+    assert_eq!((ev["type"].clone(), ev["note"].clone()), (json!(3), json!("Saw you flying by")));
+    s.req(M::PUT, &format!("/users/@me/relationships/{bid}/ignore"), Some(&a), None).await;
+    let ev = ga.wait("RELATIONSHIP_UPDATE").await;
+    assert_eq!((ev["type"].clone(), ev["user_ignored"].clone()), (json!(3), json!(true)));
+    let (st, _) = s.req(M::PUT, &format!("/users/@me/relationships/{}", aid), Some(&c), Some(json!({"note": "x".repeat(121)}))).await;
+    assert_eq!(st, 400, "notes are 120 characters at most");
+    s.req(M::PUT, &format!("/users/@me/relationships/{}", aid), Some(&c), None).await;
+    ga.wait("RELATIONSHIP_ADD").await;
+
+    // Declining only the ignored requests leaves C's; the ignore stays.
+    let (st, _) = s.req(M::DELETE, "/users/@me/relationships?relationship_type=3", Some(&a), Some(json!({"filters": [2]}))).await;
+    assert_eq!(st, 204);
+    assert_eq!(ga.wait("RELATIONSHIP_REMOVE").await["id"], bid.as_str());
+    let (_, list) = s.get("/users/@me/relationships", &a).await;
+    let kinds: std::collections::HashMap<String, (i64, bool)> =
+        list.as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap().to_string(), (r["type"].as_i64().unwrap(), r["user_ignored"].as_bool().unwrap()))).collect();
+    assert_eq!(kinds[&bid], (0, true));
+    assert_eq!(kinds[&cid], (3, false));
+    let (_, bl) = s.get("/users/@me/relationships", &b).await;
+    assert_eq!(bl, json!([]), "B's outgoing request went too");
+    let (st, _) = s.req(M::DELETE, "/users/@me/relationships?relationship_type=1", Some(&a), None).await;
+    assert_eq!(st, 400);
+
+    // Bulk add: one real user, one unknown id.
+    let (st, r) = s.post("/users/@me/relationships/bulk", &a, json!({"user_ids": [did, "123"], "token": "t"})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["successful_requests"], json!([did]));
+    assert_eq!(r["failed_requests"], json!(["123"]));
+
+    let (_, g) = s.get("/users/@me/game-relationships", &a).await;
+    assert_eq!(g, json!([]));
+    let (_, f) = s.get("/friend-suggestions", &a).await;
+    assert_eq!(f, json!([]));
+}
