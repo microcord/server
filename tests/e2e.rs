@@ -4676,3 +4676,105 @@ async fn commerce_routes_are_empty() {
     let (st, _) = s.req(M::GET, "/users/@me/billing/location-info", Some(&a), None).await;
     assert_eq!(st, 200);
 }
+
+#[tokio::test]
+async fn teams_and_application_extras() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("teamowner").await;
+    let (b, b_id) = s.user("teammate").await;
+    let (c, _) = s.user("outsider").await;
+    sqlx::query("UPDATE users SET verified = true WHERE id = ANY($1)")
+        .bind(vec![a_id.parse::<i64>().unwrap(), b_id.parse::<i64>().unwrap()])
+        .execute(&s.state.db)
+        .await
+        .unwrap();
+
+    // Teams: create, invite, accept, roles.
+    let (st, team) = s.post("/teams", &a, json!({"name": "Crew"})).await;
+    assert!(st.is_success(), "{team}");
+    let team_id = team["id"].as_str().unwrap().to_string();
+    assert_eq!(team["owner_user_id"], json!(a_id));
+    let (_, bme) = s.get("/users/@me", &b).await;
+    let (st, m) = s.post(&format!("/teams/{team_id}/members"), &a, json!({"username": bme["username"], "discriminator": bme["discriminator"], "role": "developer"})).await;
+    assert!(st.is_success(), "{m}");
+    assert_eq!(m["membership_state"], 1);
+    let tok: String = sqlx::query_scalar("SELECT invite_token FROM team_members WHERE user_id = $1").bind(b_id.parse::<i64>().unwrap()).fetch_one(&s.state.db).await.unwrap();
+    let (st, _) = s.post("/teams/invite/accept", &b, json!({"token": tok})).await;
+    assert!(st.is_success(), "{st}");
+    let (st, teams) = s.get("/teams", &b).await;
+    assert_eq!(st, 200);
+    assert!(teams.as_array().unwrap().iter().any(|t| t["id"] == json!(team_id)), "{teams}");
+    let (st, _) = s.get(&format!("/teams/{team_id}"), &c).await;
+    assert!(st.is_client_error());
+
+    // Transfer an app to the team; a developer member can now edit it.
+    let (_, app) = s.post("/applications", &a, json!({"name": "Team App"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let (st, moved) = s.post(&format!("/applications/{app_id}/transfer"), &a, json!({"team_id": team_id})).await;
+    assert_eq!(st, 200, "{moved}");
+    assert_eq!(moved["team"]["id"], json!(team_id));
+    let (st, edited) = s.req(M::PATCH, &format!("/applications/{app_id}"), Some(&b), Some(json!({"description": "by a teammate"}))).await;
+    assert_eq!(st, 200, "{edited}");
+    let (st, _) = s.req(M::PATCH, &format!("/applications/{app_id}"), Some(&c), Some(json!({"description": "nope"}))).await;
+    assert!(st.is_client_error());
+    let (st, apps) = s.get(&format!("/teams/{team_id}/applications"), &b).await;
+    assert_eq!(st, 200);
+    assert_eq!(apps[0]["id"], json!(app_id));
+    let (st, e) = s.post(&format!("/teams/{team_id}/delete"), &a, json!({})).await;
+    assert_eq!(st, 400, "a team that owns apps can't be deleted: {e}");
+
+    // Testers.
+    let (_, cme) = s.get("/users/@me", &c).await;
+    let (st, t) = s.post(&format!("/oauth2/applications/{app_id}/allowlist"), &a, json!({"username": cme["username"], "discriminator": cme["discriminator"]})).await;
+    assert_eq!(st, 200, "{t}");
+    let (_, list) = s.get(&format!("/oauth2/applications/{app_id}/allowlist"), &a).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Rich presence assets.
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let (st, asset) = s.post(&format!("/oauth2/applications/{app_id}/assets"), &a, json!({"name": "Logo", "type": 1, "image": png})).await;
+    assert_eq!(st, 201, "{asset}");
+    assert_eq!(asset["name"], "logo");
+    let (_, assets) = s.get(&format!("/oauth2/applications/{app_id}/assets"), &c).await;
+    assert_eq!(assets[0]["id"], asset["id"]);
+    let r = reqwest::get(format!("{}/app-assets/{app_id}/{}.png", s.cdn, asset["id"].as_str().unwrap())).await.unwrap();
+    assert_eq!(r.status(), 200);
+
+    // Embedded activity: config, shelf, launch, leave.
+    let (st, _) = s.post(&format!("/applications/{app_id}/set-embedded"), &a, json!({"embedded": true})).await;
+    assert_eq!(st, 204);
+    let (st, cfg) = s.req(M::PATCH, &format!("/applications/{app_id}/embedded-activity-config"), Some(&a), Some(json!({"supported_platforms": ["web", "android"], "shelf_rank": 3}))).await;
+    assert_eq!(st, 200, "{cfg}");
+    assert_eq!(cfg["supported_platforms"], json!(["web", "android"]));
+    let (_, shelf) = s.get("/activities/shelf", &c).await;
+    assert!(shelf["applications"].as_array().unwrap().iter().any(|x| x["id"] == json!(app_id)), "{shelf}");
+    let (_, ch) = s.guild(&a).await;
+    let mut gw = Gw::connect(&s, "v=9").await;
+    gw.identify(&a, 0).await;
+    let (st, e) = s.post(&format!("/activities/{ch}/{app_id}"), &a, json!({})).await;
+    assert_eq!(st, 204, "{e}");
+    let ev = gw.wait("EMBEDDED_ACTIVITY_UPDATE_V2").await;
+    assert_eq!(ev["participants"][0]["user_id"], json!(a_id));
+    let iid = ev["instance_id"].as_str().unwrap().to_string();
+    let (st, inst) = s.get(&format!("/applications/{app_id}/activity-instances/{}", ev["composite_instance_id"].as_str().unwrap()), &a).await;
+    assert_eq!(st, 200, "{inst}");
+    let (st, _) = s.post(&format!("/applications/{app_id}/activities/{}/instances/{iid}/leave", ev["location"]["id"].as_str().unwrap()), &a, json!({})).await;
+    assert_eq!(st, 204);
+    let ev = gw.wait("EMBEDDED_ACTIVITY_UPDATE_V2").await;
+    assert_eq!(ev["participants"], json!([]));
+
+    // Linked roles metadata and proxy config.
+    let (st, md) = s.req(M::PUT, &format!("/applications/{app_id}/role-connections/metadata"), Some(&a), Some(json!([{"type": 7, "key": "verified", "name": "Verified", "description": "Has verified"}]))).await;
+    assert_eq!(st, 200, "{md}");
+    let (st, px) = s.post(&format!("/applications/{app_id}/proxy-config"), &a, json!({"url_map": [{"prefix": "/api", "target": "example.com"}]})).await;
+    assert_eq!(st, 200, "{px}");
+    assert_eq!(px["url_map"][0]["prefix"], "/api");
+
+    // Managed links (with and without a trailing slash).
+    let (st, link) = s.post(&format!("/applications/{app_id}/managed-links/"), &a, json!({"title": "Join", "description": "Come play", "image": png})).await;
+    assert_eq!(st, 201, "{link}");
+    let lid = link["link_id"].as_str().unwrap();
+    let (st, got) = s.get(&format!("/applications/{app_id}/managed-links/{lid}"), &c).await;
+    assert_eq!((st, got["title"].clone()), (StatusCode::OK, json!("Join")));
+}

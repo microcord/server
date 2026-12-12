@@ -27,7 +27,7 @@ pub fn router(state: State) -> Router {
         .with_state(state)
 }
 
-const IMAGE_KINDS: [&str; 9] = ["avatars", "banners", "icons", "splashes", "discovery-splashes", "channel-icons", "role-icons", "guild-events", "stream-previews"];
+const IMAGE_KINDS: [&str; 12] = ["app-icons", "app-assets", "team-icons", "avatars", "banners", "icons", "splashes", "discovery-splashes", "channel-icons", "role-icons", "guild-events", "stream-previews"];
 
 fn serve(data: Vec<u8>) -> Response {
     let ct = crate::storage::sniff(&data);

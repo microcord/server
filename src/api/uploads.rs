@@ -86,6 +86,20 @@ pub async fn request_slots(
     Ok(Json(json!({ "attachments": out })))
 }
 
+/// An upload slot not tied to a channel: (upload_url, upload_filename). The file lands
+/// at `pending/{slot}` where slot is the part of upload_filename before the slash.
+pub fn slot_for(state: &State, user_id: i64, filename: &str, size: u64) -> (String, String) {
+    let cdn = state.cfg.cdn.public_url.trim_end_matches('/');
+    let exp = chrono::Utc::now().timestamp() + SLOT_SECS;
+    let mut r = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut r);
+    let key: String = r.iter().map(|b| format!("{b:02x}")).collect();
+    let slot = format!("{user_id}-{key}");
+    let payload = format!("{slot}.{exp}.{size}");
+    let token = format!("{payload}.{}", sign(&state.cfg.security.token_secret, &payload));
+    (format!("{cdn}/_upload/{token}"), format!("{slot}/{}", clean_filename(filename)))
+}
+
 /// PUT {cdn}/_upload/{token}: the file body for a slot.
 pub async fn receive(AxState(state): AxState<State>, Path(token): Path<String>, body: axum::body::Body) -> Response {
     let refuse = |s: StatusCode| (s, "upload refused").into_response();

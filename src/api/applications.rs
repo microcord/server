@@ -33,6 +33,7 @@ pub fn routes() -> Router<State> {
         .route("/oauth2/applications/@me", get(get_me))
         .route(app, get(get_one).patch(patch_one))
         .route(&format!("{app}/delete"), post(delete_app))
+        .route(&format!("{app}/transfer"), post(transfer))
         .route(&format!("{app}/public"), get(public_one))
         .route(&format!("{app}/rpc"), get(public_one))
         .route(&format!("{app}/bot"), post(create_bot).patch(patch_bot))
@@ -76,9 +77,10 @@ pub struct AppRow {
     pub secret: String,
     pub settings: sqlx::types::Json<Value>,
     pub created_at: DateTime<Utc>,
+    pub team_id: Option<i64>,
 }
 
-const APP_COLUMNS: &str = "id, owner_id, name, description, icon, bot_user_id, bot_public, bot_require_code_grant, flags, interactions_endpoint_url, verify_key, signing_key, secret, settings, created_at";
+pub(crate) const APP_COLUMNS: &str = "id, owner_id, name, description, icon, bot_user_id, bot_public, bot_require_code_grant, flags, interactions_endpoint_url, verify_key, signing_key, secret, settings, created_at, team_id";
 
 impl AppRow {
     fn setting(&self, k: &str) -> Value {
@@ -208,9 +210,54 @@ pub(crate) async fn managed_app(state: &State, me: &UserRow, application_id: &st
     }
     .ok_or_else(unknown_application)?;
     if a.owner_id != me.id && a.bot_user_id != Some(me.id) {
+        match super::teams::role_in_team_of(state, a.team_id, me.id).await? {
+            None => return Err(unknown_application()),
+            Some(r) if r < super::teams::Role::Developer => return Err(ApiError::missing_access()),
+            Some(_) => {}
+        }
+    }
+    Ok(a)
+}
+
+/// Like [`managed_app`], also letting read-only team members look.
+pub(crate) async fn viewable_app(state: &State, me: &UserRow, application_id: &str) -> ApiResult<AppRow> {
+    let a = if application_id == "@me" {
+        app_by_bot(state, me.id).await?
+    } else {
+        app(state, parse_id("application_id", application_id)?).await?
+    }
+    .ok_or_else(unknown_application)?;
+    if a.owner_id != me.id && a.bot_user_id != Some(me.id) && super::teams::role_in_team_of(state, a.team_id, me.id).await?.is_none() {
         return Err(unknown_application());
     }
     Ok(a)
+}
+
+/// Whether `me` may change the app: its owner, its bot, or a team developer or better.
+pub(crate) async fn can_edit(state: &State, me: &UserRow, a: &AppRow) -> ApiResult<bool> {
+    if a.owner_id == me.id || a.bot_user_id == Some(me.id) {
+        return Ok(true);
+    }
+    Ok(super::teams::role_in_team_of(state, a.team_id, me.id).await?.is_some_and(|r| r >= super::teams::Role::Developer))
+}
+
+/// The application, if `me` may change it.
+pub(crate) async fn editable_app(state: &State, me: &UserRow, application_id: &str) -> ApiResult<AppRow> {
+    let a = managed_app(state, me, application_id).await?;
+    if !can_edit(state, me, &a).await? {
+        return Err(ApiError::missing_access());
+    }
+    Ok(a)
+}
+
+/// Apps a team owns, as full objects.
+pub async fn team_apps_json(state: &State, team_id: i64) -> ApiResult<Vec<Value>> {
+    let rows = sqlx::query_as::<_, AppRow>(&format!("SELECT {APP_COLUMNS} FROM applications WHERE team_id = $1 ORDER BY id")).bind(team_id).fetch_all(&state.db).await?;
+    let mut out = vec![];
+    for a in &rows {
+        out.push(full_for(state, a).await?);
+    }
+    Ok(out)
 }
 
 // ---- applications -------------------------------------------------------------------
@@ -302,27 +349,50 @@ async fn create(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<Cr
 }
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
-struct ListQuery {
+pub(crate) struct ListQuery {
     #[serde(default, deserialize_with = "crate::qbool::opt")]
     with_team_applications: Option<bool>,
 }
 
-async fn list_mine(AxState(state): AxState<State>, Auth(me): Auth, Query(_q): Query<ListQuery>) -> ApiResult<Json<Value>> {
-    let rows = sqlx::query_as::<_, AppRow>(&format!("SELECT {APP_COLUMNS} FROM applications WHERE owner_id = $1 ORDER BY id")).bind(me.id).fetch_all(&state.db).await?;
-    let bots: Vec<i64> = rows.iter().filter_map(|a| a.bot_user_id).collect();
-    let users = crate::db::users(&state.db, &bots).await?;
-    Ok(Json(Value::Array(rows.iter().map(|a| a.full_json(Some(&me), a.bot_user_id.and_then(|b| users.get(&b)))).collect())))
+/// The user's own apps and, when asked, those of teams they are an accepted member of.
+pub(crate) async fn my_apps(state: &State, me: &UserRow, with_teams: bool) -> ApiResult<Vec<AppRow>> {
+    Ok(sqlx::query_as::<_, AppRow>(&format!(
+        "SELECT {APP_COLUMNS} FROM applications WHERE (owner_id = $1 AND team_id IS NULL)
+         OR ($2 AND team_id IN (SELECT id FROM teams WHERE owner_user_id = $1 UNION SELECT team_id FROM team_members WHERE user_id = $1 AND membership_state = 2))
+         ORDER BY id"
+    ))
+    .bind(me.id)
+    .bind(with_teams)
+    .fetch_all(&state.db)
+    .await?)
 }
 
-async fn full_for(state: &State, a: &AppRow) -> ApiResult<Value> {
+async fn list_mine(AxState(state): AxState<State>, Auth(me): Auth, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+    let rows = my_apps(&state, &me, q.with_team_applications.unwrap_or(false)).await?;
+    let mut out = vec![];
+    for a in &rows {
+        out.push(full_for(&state, a).await?);
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+pub(crate) async fn full_for(state: &State, a: &AppRow) -> ApiResult<Value> {
     let owner = crate::db::user(&state.db, a.owner_id).await?;
     let bot = bot_of(state, a).await?;
-    Ok(a.full_json(owner.as_ref(), bot.as_ref()))
+    let mut v = a.full_json(owner.as_ref(), bot.as_ref());
+    if let Some(t) = match a.team_id {
+        Some(t) => super::teams::team(state, t).await?,
+        None => None,
+    } {
+        v["team"] = super::teams::team_json(state, &t).await?;
+        // Team-owned apps show a stand-in owner named after the team.
+        v["owner"] = json!({"id": t.id.to_string(), "username": format!("team{}", t.id), "discriminator": "0000", "global_name": null, "avatar": t.icon, "flags": 1024, "public_flags": 1024});
+    }
+    Ok(v)
 }
 
 async fn get_one(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>) -> ApiResult<Json<Value>> {
-    let a = managed_app(&state, &me, &application_id).await?;
+    let a = viewable_app(&state, &me, &application_id).await?;
     Ok(Json(full_for(&state, &a).await?))
 }
 
@@ -441,14 +511,47 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<
 
 async fn owned(state: &State, me: &UserRow, application_id: &str) -> ApiResult<AppRow> {
     let a = managed_app(state, me, application_id).await?;
-    if a.owner_id != me.id {
+    if a.bot_user_id == Some(me.id) || !can_edit(state, me, &a).await? {
         return Err(ApiError::missing_access());
     }
     Ok(a)
 }
 
+/// Destructive actions (delete, transfer): the app's owner, or the owning team's owner.
+async fn owned_strict(state: &State, me: &UserRow, application_id: &str) -> ApiResult<AppRow> {
+    let a = managed_app(state, me, application_id).await?;
+    if a.owner_id != me.id || a.bot_user_id == Some(me.id) {
+        return Err(ApiError::missing_access());
+    }
+    Ok(a)
+}
+
+#[derive(Deserialize)]
+struct TransferBody {
+    team_id: String,
+}
+
+async fn transfer(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>, headers: axum::http::HeaderMap, Json(b): Json<TransferBody>) -> ApiResult<Json<Value>> {
+    let a = owned_strict(&state, &me, &application_id).await?;
+    super::mfa::require_mfa(&state, &me, &headers).await?;
+    if a.team_id.is_some() {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50001, "Team-owned applications can't be transferred"));
+    }
+    let t = super::teams::team(&state, parse_id("team_id", &b.team_id)?).await?.ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, 10030, "Unknown Team"))?;
+    if super::teams::role_of(&state, &t, me.id).await?.is_none_or(|r| r < super::teams::Role::Admin) {
+        return Err(ApiError::missing_access());
+    }
+    let a = sqlx::query_as::<_, AppRow>(&format!("UPDATE applications SET team_id = $2, owner_id = $3 WHERE id = $1 RETURNING {APP_COLUMNS}"))
+        .bind(a.id)
+        .bind(t.id)
+        .bind(t.owner_user_id)
+        .fetch_one(&state.db)
+        .await?;
+    Ok(Json(full_for(&state, &a).await?))
+}
+
 async fn delete_app(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>, headers: axum::http::HeaderMap) -> ApiResult<Response> {
-    let a = owned(&state, &me, &application_id).await?;
+    let a = owned_strict(&state, &me, &application_id).await?;
     super::mfa::require_mfa(&state, &me, &headers).await?;
     if let Some(bot) = bot_of(&state, &a).await? {
         let guilds: Vec<i64> = sqlx::query_scalar("SELECT guild_id FROM members WHERE user_id = $1").bind(bot.id).fetch_all(&state.db).await?;
