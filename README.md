@@ -59,6 +59,17 @@ Bot libraries work by changing their base URLs. `scripts/discordpy_probe.py` doe
 discord.py: it logs in, receives the guild, sends a message and a file, reacts, gets a
 message and replies.
 
+## Run several processes
+
+Set `bus.kind = "postgres"` and `snowflake.auto = true`, then start as many processes
+as you like against the same database, each with the roles it should serve
+(`roles = ["gateway"]`, `roles = ["api"]`, ...), behind any load balancer. Events and
+presences travel between them through Postgres; no Redis or NATS needed.
+
+Limits today: rate limits are counted per process, and a gateway RESUME only works on
+the process that held the session (a client that lands elsewhere is told to identify
+again, which Discord clients do on their own).
+
 ## Tests
 
 ```sh
@@ -85,5 +96,5 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 1. Text MVP (this)
 2. Avatars, icons, attachments, reactions, custom emojis, stickers, member avatars, link previews (done)
 3. Threads, forums, webhooks, audit log, search (done); scheduled events
-4. Shared event bus and horizontal scaling, Redis-backed rate limits
+4. Shared event bus and horizontal scaling (Postgres bus done); shared rate limits, cross-node RESUME
 5. Voice and video

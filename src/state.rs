@@ -26,7 +26,7 @@ pub type State = Arc<AppState>;
 
 impl AppState {
     pub fn new(cfg: Config, db: PgPool) -> anyhow::Result<Self> {
-        let bus = crate::bus::from_config(&cfg.bus)?;
+        let bus = crate::bus::from_config(&cfg.bus, &db)?;
         let ids = SnowflakeGen::new(cfg.snowflake.worker_id, cfg.snowflake.process_id);
         let messages: Arc<dyn MessageStore> = Arc::new(crate::store::PgMessageStore::new(db.clone()));
         let storage = crate::storage::from_config(&cfg.cdn)?;

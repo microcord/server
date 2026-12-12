@@ -1,6 +1,7 @@
 //! WebSocket gateway: hello, identify, READY, heartbeats, resume, event fan-out,
 //! presence, member requests and lazy member lists.
 
+pub mod cluster;
 pub mod compress;
 pub mod etf;
 pub mod memberlist;
@@ -60,6 +61,7 @@ pub mod close {
 pub struct Hub {
     pub sessions: DashMap<String, Arc<Session>>,
     pub presences: Presences,
+    pub cluster_started: std::sync::atomic::AtomicBool,
 }
 
 impl Hub {
@@ -170,6 +172,7 @@ impl Session {
 }
 
 pub fn router(state: State) -> Router {
+    cluster::start(state.clone());
     Router::new().route("/", get(upgrade)).fallback(get(upgrade)).with_state(state)
 }
 
@@ -344,6 +347,7 @@ impl Conn {
                 let status = d.get("status").and_then(|v| v.as_str()).unwrap_or("online").to_string();
                 let activities = d.get("activities").cloned().filter(|a| a.is_array()).unwrap_or(json!([]));
                 self.state.gateway.presences.update(s.user_id, &status, activities);
+                cluster::publish_presence(&self.state, s.user_id);
                 broadcast_presence(&self.state, &s);
             }
             op::VOICE_STATE_UPDATE => {
@@ -426,6 +430,7 @@ impl Conn {
         }
         self.state.gateway.sessions.insert(session_id, sess.clone());
         self.state.gateway.presences.connect(user.id, &status, activities);
+        cluster::publish_presence(&self.state, user.id);
         broadcast_presence(&self.state, &sess);
         tokio::spawn(pump(self.state.clone(), sess.clone(), bus_rx));
         self.session = Some(sess);
@@ -542,7 +547,9 @@ async fn pump(state: State, sess: Arc<Session>, mut rx: broadcast::Receiver<Even
         }
     }
     state.gateway.sessions.remove(&sess.id);
-    if state.gateway.presences.disconnect(sess.user_id) {
+    let changed = state.gateway.presences.disconnect(sess.user_id);
+    cluster::publish_presence(&state, sess.user_id);
+    if changed {
         broadcast_presence(&state, &sess);
     }
 }

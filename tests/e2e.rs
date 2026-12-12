@@ -19,6 +19,10 @@ struct Server {
 }
 
 async fn server() -> Option<Server> {
+    server_with(|_| {}).await
+}
+
+async fn server_with(tweak: impl FnOnce(&mut dcb::config::Config)) -> Option<Server> {
     let url = std::env::var("DCB_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://dcb@127.0.0.1/dcb_test".into());
     let db = match sqlx::postgres::PgPoolOptions::new().max_connections(10).acquire_timeout(Duration::from_secs(3)).connect(&url).await {
         Ok(db) => db,
@@ -51,6 +55,7 @@ async fn server() -> Option<Server> {
     let n = WORKER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     cfg.snowflake.worker_id = n % 32;
     cfg.snowflake.process_id = ((std::process::id() as u8) ^ (n / 32)) % 32;
+    tweak(&mut cfg);
     let state = Arc::new(dcb::state::AppState::new(cfg, db).unwrap());
 
     let api_app = dcb::api::router(state.clone());
@@ -1091,4 +1096,94 @@ async fn message_search() {
     assert_eq!(st, 403);
     let (st, _) = s.get(&format!("/guilds/{gid}/messages/search?offset=99999"), &b).await;
     assert_eq!(st, 400);
+}
+
+#[tokio::test]
+async fn two_nodes_share_events() {
+    // Two full servers on one database, joined by the postgres event bus.
+    let channel = format!("dcb_test_{}", rand_suffix());
+    let c1 = channel.clone();
+    let Some(n1) = server_with(move |c| {
+        c.bus.kind = "postgres".into();
+        c.bus.channel = c1;
+        c.gateway.resume_timeout_secs = 1;
+    })
+    .await
+    else {
+        return;
+    };
+    let c2 = channel.clone();
+    let n2 = server_with(move |c| {
+        c.bus.kind = "postgres".into();
+        c.bus.channel = c2;
+        c.gateway.resume_timeout_secs = 1;
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let (a, a_id) = n1.user("node_a").await;
+    let (b, b_id) = n2.user("node_b").await;
+    let (_, ch) = n1.guild(&a).await;
+    n2.join(&a, &ch, &b).await;
+
+    let mut ga = Gw::connect(&n1, "v=9").await;
+    ga.identify(&a, 0).await;
+    let mut gb = Gw::connect(&n2, "v=9").await;
+    gb.identify(&b, 0).await;
+    // b coming online on node 2 reaches a on node 1.
+    loop {
+        let p = ga.wait("PRESENCE_UPDATE").await;
+        if p["user"]["id"] == b_id && p["status"] == "online" {
+            break;
+        }
+    }
+
+    // A message sent through node 1's API reaches node 2's gateway, and back.
+    let (st, _) = n1.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "hello from node 1"})).await;
+    assert_eq!(st, 200);
+    assert_eq!(gb.wait("MESSAGE_CREATE").await["content"], "hello from node 1");
+    n2.post(&format!("/channels/{ch}/messages"), &b, json!({"content": "hi from node 2"})).await;
+    while ga.wait("MESSAGE_CREATE").await["content"] != "hi from node 2" {}
+
+    // Events bigger than a NOTIFY payload go through the side table.
+    let embeds: Vec<Value> = (0..10).map(|i| json!({"title": format!("e{i}"), "description": "x".repeat(2000)})).collect();
+    let (st, m) = n1.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "big", "embeds": embeds})).await;
+    assert_eq!(st, 200, "{m}");
+    let big = loop {
+        let m = gb.wait("MESSAGE_CREATE").await;
+        if m["content"] == "big" {
+            break m;
+        }
+    };
+    assert_eq!(big["embeds"].as_array().unwrap().len(), 10);
+
+    // Node 1 knows b is online through node 2: a fresh READY there lists b.
+    let mut ga2 = Gw::connect(&n1, "v=9").await;
+    let ready = ga2.identify(&a, 0).await;
+    let pres = ready["guilds"][0]["presences"].as_array().cloned().unwrap_or_default();
+    assert!(pres.iter().any(|p| p["user"]["id"] == b_id && p["status"] == "online"), "presences: {pres:?}");
+
+    // b leaves node 2: node 1 hears it.
+    drop(gb);
+    loop {
+        let p = ga.wait("PRESENCE_UPDATE").await;
+        if p["user"]["id"] == b_id && p["status"] == "offline" {
+            break;
+        }
+    }
+    let _ = a_id;
+}
+
+#[tokio::test]
+async fn snowflake_ids_are_claimed_once() {
+    let url = std::env::var("DCB_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://dcb@127.0.0.1/dcb_test".into());
+    let Ok(db) = sqlx::postgres::PgPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(3)).connect(&url).await else { return };
+    let (w1, p1, c1) = dcb::snowflake::claim_ids(&db).await.unwrap();
+    let (w2, p2, _c2) = dcb::snowflake::claim_ids(&db).await.unwrap();
+    assert_ne!((w1, p1), (w2, p2));
+    // Released when the holding connection goes away.
+    sqlx::Connection::close(c1.detach()).await.unwrap();
+    let (w3, p3, _c3) = dcb::snowflake::claim_ids(&db).await.unwrap();
+    assert_eq!((w3, p3), (w1, p1));
 }

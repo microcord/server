@@ -44,14 +44,19 @@ max_connections = 20
 migrate = true                         # run migrations at startup
 
 [bus]
-# How nodes share events. "memory" works for a single process. A shared bus for
-# several nodes is planned; until then run one process with all roles.
+# How processes share events.
+#   "memory":   one process runs every role.
+#   "postgres": any number of api/gateway/cdn processes share events through
+#               Postgres LISTEN/NOTIFY; no other service needed.
 kind = "memory"
-capacity = 65536
+capacity = 65536                  # events a slow session may lag behind before it's dropped
+channel = "dcb_events"            # give each deployment sharing a database its own
 
 [snowflake]
 # Every running process MUST have a unique (worker_id, process_id) pair, 0-31 each,
-# or two processes can hand out the same id.
+# or two processes can hand out the same id. With auto = true each process claims
+# a free pair from the database at startup (up to 1024 processes).
+auto = false
 worker_id = 0
 process_id = 0
 

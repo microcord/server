@@ -179,20 +179,27 @@ impl Default for DatabaseConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BusConfig {
-    /// "memory" (single process). "nats" comes with the scaling stage.
+    /// "memory" for a single process, "postgres" to share events between processes.
     pub kind: String,
+    /// Events a slow gateway session may fall behind by before it is disconnected.
     pub capacity: usize,
+    /// LISTEN/NOTIFY channel for the postgres bus. Separate deployments sharing a
+    /// database need different channels.
+    pub channel: String,
 }
 
 impl Default for BusConfig {
     fn default() -> Self {
-        Self { kind: "memory".into(), capacity: 65_536 }
+        Self { kind: "memory".into(), capacity: 65_536, channel: "dcb_events".into() }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnowflakeConfig {
+    /// Claim a free worker/process pair from the database at startup, so many
+    /// processes can start from one config file. Ignores the two ids below.
+    pub auto: bool,
     /// 0..=31, unique per machine.
     pub worker_id: u8,
     /// 0..=31, unique per process on a machine.
@@ -201,7 +208,7 @@ pub struct SnowflakeConfig {
 
 impl Default for SnowflakeConfig {
     fn default() -> Self {
-        Self { worker_id: 0, process_id: 0 }
+        Self { auto: false, worker_id: 0, process_id: 0 }
     }
 }
 

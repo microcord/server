@@ -58,6 +58,17 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let mut cfg = cfg;
+    // Held for the life of the process so no other process takes the same ids.
+    let _id_lock = if cfg.snowflake.auto {
+        let (w, p, conn) = dcb::snowflake::claim_ids(&db).await.context("claiming snowflake ids")?;
+        tracing::info!("snowflake ids: worker {w}, process {p}");
+        cfg.snowflake.worker_id = w;
+        cfg.snowflake.process_id = p;
+        Some(conn)
+    } else {
+        None
+    };
     let state = Arc::new(AppState::new(cfg.clone(), db)?);
     let mut tasks = tokio::task::JoinSet::new();
 
