@@ -142,6 +142,14 @@ pub struct GatewayConfig {
     /// Largest message a client may send, in bytes. Discord's own limit is 4096; lazy
     /// member list subscriptions are the biggest real payloads and stay well under this.
     pub max_payload_bytes: usize,
+    /// Messages a connection may send per minute (heartbeats included) before it is
+    /// closed with 4008. Discord allows 120.
+    pub messages_per_minute: u32,
+    /// IDENTIFYs one user may send per minute, across all their connections.
+    pub identifies_per_minute: u32,
+    /// Live and resumable sessions one user may hold on one node; identifying past this
+    /// closes their oldest session.
+    pub max_sessions_per_user: usize,
 }
 
 impl Default for GatewayConfig {
@@ -158,6 +166,9 @@ impl Default for GatewayConfig {
             reaction_debounce_ms: 1000,
             remote_auth_origins: vec![],
             max_payload_bytes: 64 * 1024,
+            messages_per_minute: 120,
+            identifies_per_minute: 12,
+            max_sessions_per_user: 16,
         }
     }
 }

@@ -68,6 +68,7 @@ pub mod close {
     pub const NOT_AUTHENTICATED: u16 = 4003;
     pub const AUTHENTICATION_FAILED: u16 = 4004;
     pub const ALREADY_AUTHENTICATED: u16 = 4005;
+    pub const RATE_LIMITED: u16 = 4008;
     pub const SESSION_TIMED_OUT: u16 = 4009;
     pub const INVALID_API_VERSION: u16 = 4012;
 }
@@ -95,6 +96,33 @@ enum Out {
     Close(u16, &'static str),
 }
 
+/// Outgoing queue of one connection. It is bounded, so a client that stops reading can't
+/// make the server hold its events without limit: when the queue is full, sends fail, the
+/// session detaches (still resumable) and the writer gives up on the stalled socket.
+#[derive(Clone)]
+struct OutTx {
+    tx: mpsc::Sender<Out>,
+    overflow: Arc<Notify>,
+}
+
+impl OutTx {
+    fn send(&self, out: Out) -> Result<(), ()> {
+        match self.tx.try_send(out) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.overflow.notify_one();
+                Err(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+        }
+    }
+}
+
+/// Messages a connection may queue before it counts as stalled.
+const OUT_QUEUE: usize = 2048;
+/// How long one write to the socket may take before the connection is dropped.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
 struct Buffered {
     seq: u64,
     t: Arc<str>,
@@ -104,7 +132,7 @@ struct Buffered {
 struct Inner {
     seq: u64,
     buffer: VecDeque<Buffered>,
-    out: Option<(u64, mpsc::UnboundedSender<Out>)>,
+    out: Option<(u64, OutTx)>,
     detached_at: Option<Instant>,
 }
 
@@ -127,6 +155,7 @@ pub struct Session {
     /// Set when another node took this session over: its presence lives on there.
     handed_off: AtomicBool,
     close_notify: Notify,
+    created: Instant,
     /// What SESSIONS_REPLACE shows for this session.
     info: StdMutex<SessionInfo>,
     /// When this session last asked for a guild's whole member list (opcode 8).
@@ -159,6 +188,7 @@ impl Session {
             closed: AtomicBool::new(false),
             handed_off: AtomicBool::new(false),
             close_notify: Notify::new(),
+            created: Instant::now(),
             full_member_requests: StdMutex::new(HashMap::new()),
             reactions: StdMutex::new(HashMap::new()),
             auth_hash: StdMutex::new(String::new()),
@@ -166,7 +196,7 @@ impl Session {
         }
     }
 
-    async fn attach(&self, conn: u64, tx: mpsc::UnboundedSender<Out>) {
+    async fn attach(&self, conn: u64, tx: OutTx) {
         let mut i = self.inner.lock().await;
         if let Some((_, old)) = i.out.take() {
             let _ = old.send(Out::Close(close::UNKNOWN_ERROR, "Session resumed elsewhere"));
@@ -186,6 +216,14 @@ impl Session {
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.close_notify.notify_waiters();
+    }
+
+    /// Ends the session and closes its socket, if one is attached.
+    async fn evict(&self, reason: &'static str) {
+        if let Some((_, tx)) = self.inner.lock().await.out.take() {
+            let _ = tx.send(Out::Close(close::SESSION_TIMED_OUT, reason));
+        }
+        self.close();
     }
 
     /// Assigns a sequence number, buffers the event for resume and sends it if attached.
@@ -295,8 +333,10 @@ async fn handle(state: State, socket: WebSocket, q: ConnectQuery) {
         return;
     }
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
-    let writer = tokio::spawn(async move {
+    let (tx, mut rx) = mpsc::channel::<Out>(OUT_QUEUE);
+    let overflow = Arc::new(Notify::new());
+    let tx = OutTx { tx, overflow: overflow.clone() };
+    let mut writer = tokio::spawn(async move {
         while let Some(out) = rx.recv().await {
             if let Out::Close(code, reason) = out {
                 let _ = sink.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
@@ -311,11 +351,11 @@ async fn handle(state: State, socket: WebSocket, q: ConnectQuery) {
                     Err(_) => break,
                 }
             };
-            if sink.send(msg).await.is_err() {
+            if !matches!(tokio::time::timeout(WRITE_TIMEOUT, sink.send(msg)).await, Ok(Ok(()))) {
                 break;
             }
         }
-        let _ = sink.close().await;
+        let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.close()).await;
     });
 
     let hb = state.cfg.gateway.heartbeat_interval_ms;
@@ -326,6 +366,7 @@ async fn handle(state: State, socket: WebSocket, q: ConnectQuery) {
     let heartbeat_timeout = Duration::from_millis(hb + hb / 2 + 5000);
     let identify_deadline = Instant::now() + Duration::from_secs(state.cfg.gateway.identify_timeout_secs);
     let mut client_close: Option<u16> = None;
+    let mut limiter = MessageLimiter::new(state.cfg.gateway.messages_per_minute);
 
     loop {
         let wait = if conn.session.is_none() {
@@ -333,7 +374,13 @@ async fn handle(state: State, socket: WebSocket, q: ConnectQuery) {
         } else {
             heartbeat_timeout
         };
-        let msg = match tokio::time::timeout(wait, stream.next()).await {
+        let next = tokio::select! {
+            r = tokio::time::timeout(wait, stream.next()) => r,
+            // The writer only stops when the socket is gone or the client stopped reading.
+            _ = &mut writer => break,
+            _ = overflow.notified() => break,
+        };
+        let msg = match next {
             Err(_) => {
                 let _ = tx.send(Out::Close(close::SESSION_TIMED_OUT, "Session timed out"));
                 break;
@@ -341,6 +388,10 @@ async fn handle(state: State, socket: WebSocket, q: ConnectQuery) {
             Ok(None) | Ok(Some(Err(_))) => break,
             Ok(Some(Ok(m))) => m,
         };
+        if matches!(msg, Message::Text(_) | Message::Binary(_)) && !limiter.allow() {
+            let _ = tx.send(Out::Close(close::RATE_LIMITED, "You are being rate limited."));
+            break;
+        }
         let payload = match msg {
             Message::Text(t) => serde_json::from_str::<Value>(t.as_str()).ok(),
             Message::Binary(b) => match encoding {
@@ -375,12 +426,58 @@ async fn handle(state: State, socket: WebSocket, q: ConnectQuery) {
     }
     drop(conn);
     drop(tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    if !writer.is_finished() && tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+        writer.abort();
+    }
+}
+
+/// Makes room for one more session of this user by ending their oldest ones beyond
+/// `gateway.max_sessions_per_user`; dropped (resumable) sessions go first.
+async fn evict_oldest_sessions(state: &State, user_id: i64) {
+    let max = state.cfg.gateway.max_sessions_per_user.max(1);
+    let mine: Vec<Arc<Session>> = state.gateway.sessions.iter().filter(|s| s.user_id == user_id).map(|s| s.value().clone()).collect();
+    if mine.len() < max {
+        return;
+    }
+    let excess = mine.len() + 1 - max;
+    let mut keyed = Vec::with_capacity(mine.len());
+    for s in mine {
+        let attached = s.inner.lock().await.out.is_some();
+        keyed.push((attached, s.created, s));
+    }
+    keyed.sort_by_key(|(attached, created, _)| (*attached, *created));
+    for (_, _, s) in keyed.into_iter().take(excess) {
+        s.evict("Too many sessions").await;
+    }
+}
+
+/// Counts client messages over a sliding minute, like Discord's 120 per 60 seconds.
+struct MessageLimiter {
+    limit: usize,
+    times: VecDeque<Instant>,
+}
+
+impl MessageLimiter {
+    fn new(limit: u32) -> Self {
+        Self { limit: limit.max(1) as usize, times: VecDeque::new() }
+    }
+
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        while self.times.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
+            self.times.pop_front();
+        }
+        if self.times.len() >= self.limit {
+            return false;
+        }
+        self.times.push_back(now);
+        true
+    }
 }
 
 struct Conn {
     state: State,
-    tx: mpsc::UnboundedSender<Out>,
+    tx: OutTx,
     conn_id: u64,
     session: Option<Arc<Session>>,
 }
@@ -403,8 +500,8 @@ impl Conn {
             op::RESUME => self.resume(d).await?,
             op::PRESENCE_UPDATE => {
                 let s = self.session()?.clone();
-                let status = d.get("status").and_then(|v| v.as_str()).unwrap_or("online").to_string();
-                let activities = d.get("activities").cloned().filter(|a| a.is_array()).unwrap_or(json!([]));
+                let status = clean_status(d.get("status")).to_string();
+                let activities = clean_activities(d.get("activities"));
                 s.set_info(None, &status, activities.clone());
                 self.state.gateway.presences.update(s.user_id, &status, activities);
                 cluster::publish_presence(&self.state, s.user_id);
@@ -457,7 +554,8 @@ impl Conn {
             op::REMOTE_COMMAND => {
                 // Delivered to the user's session with that ID, on whichever node holds it.
                 let s = self.session()?.clone();
-                if d.get("target_session_id").and_then(|v| v.as_str()).is_some() {
+                let small = serde_json::to_string(&d).map(|j| j.len() <= 4096).unwrap_or(false);
+                if small && d.get("target_session_id").and_then(|v| v.as_str()).is_some() {
                     self.state.dispatch(Target::User(s.user_id), "REMOTE_COMMAND", d);
                 }
             }
@@ -482,7 +580,7 @@ impl Conn {
             op::GUILD_SUBSCRIPTIONS_BULK => {
                 let s = self.session()?.clone();
                 if let Some(subs) = d.get("subscriptions").and_then(|v| v.as_object()) {
-                    for (gid, sub) in subs {
+                    for (gid, sub) in subs.iter().take(MAX_BULK_SUBSCRIPTIONS) {
                         if let Ok(gid) = gid.parse::<i64>() {
                             subscribe(&self.state, &s, gid, sub).await;
                         }
@@ -508,16 +606,15 @@ impl Conn {
             Ok(Some(u)) => u,
             _ => return Err((close::AUTHENTICATION_FAILED, "Authentication failed.")),
         };
+        let limit = self.state.cfg.gateway.identifies_per_minute;
+        if self.state.ratelimit.check("gateway_identify", &user.id.to_string(), limit, Duration::from_secs(60)).await.is_err() {
+            return Err((close::RATE_LIMITED, "You are being rate limited."));
+        }
         let auth_hash = if user.bot { String::new() } else { crate::auth::session_hash(token) };
         let caps = Caps(d.get("capabilities").and_then(|v| v.as_u64()).unwrap_or(0));
         let presence = d.get("presence").cloned().unwrap_or(Value::Null);
-        let status = presence
-            .get("status")
-            .and_then(|v| v.as_str())
-            .filter(|s| ["online", "idle", "dnd", "invisible"].contains(s))
-            .unwrap_or("online")
-            .to_string();
-        let activities = presence.get("activities").cloned().filter(|a| a.is_array()).unwrap_or(json!([]));
+        let status = clean_status(presence.get("status")).to_string();
+        let activities = clean_activities(presence.get("activities"));
         let props = d.get("properties").cloned().unwrap_or(json!({}));
         let client_info = json!({
             "client": if props.get("browser").and_then(|b| b.as_str()) == Some("Discord Client") { "desktop" } else { "web" },
@@ -555,6 +652,7 @@ impl Conn {
                 sess.push("CALL_CREATE", c, cap).await;
             }
         }
+        evict_oldest_sessions(&self.state, user.id).await;
         self.state.gateway.sessions.insert(session_id, sess.clone());
         self.state.gateway.presences.connect(user.id, &status, activities);
         cluster::publish_presence(&self.state, user.id);
@@ -569,13 +667,19 @@ impl Conn {
         if self.session.is_some() {
             return Err((close::ALREADY_AUTHENTICATED, "You're already authenticated."));
         }
-        let invalid = |tx: &mpsc::UnboundedSender<Out>| {
+        let invalid = |tx: &OutTx| {
             let _ = tx.send(Out::Op(op_payload(op::INVALID_SESSION, json!(false))));
         };
         let token = d.get("token").and_then(|v| v.as_str()).unwrap_or_default();
         let sid = d.get("session_id").and_then(|v| v.as_str()).unwrap_or_default();
         let client_seq = d.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
         let user = crate::api::authenticate(&self.state, token).await.ok().flatten();
+        if let Some(u) = &user {
+            let limit = self.state.cfg.gateway.identifies_per_minute;
+            if self.state.ratelimit.check("gateway_resume", &u.id.to_string(), limit, Duration::from_secs(60)).await.is_err() {
+                return Err((close::RATE_LIMITED, "You are being rate limited."));
+            }
+        }
         let sess = self.state.gateway.sessions.get(sid).map(|s| s.clone());
         if let (Some(user), None) = (&user, &sess) {
             if self.state.bus.shared() {
@@ -696,6 +800,37 @@ fn id_of(v: &Value) -> Option<i64> {
         Value::Number(n) => n.as_i64(),
         _ => None,
     }
+}
+
+/// A status a client may set; anything else counts as online.
+fn clean_status(v: Option<&Value>) -> &'static str {
+    match v.and_then(|v| v.as_str()) {
+        Some("idle") => "idle",
+        Some("dnd") => "dnd",
+        Some("invisible") => "invisible",
+        Some("offline") => "invisible",
+        _ => "online",
+    }
+}
+
+/// Most activities a presence may carry, and their largest total size as JSON. Presences
+/// go to every guild and friend, so an unbounded one would be copied to thousands of
+/// sessions.
+const MAX_ACTIVITIES: usize = 5;
+const MAX_ACTIVITIES_BYTES: usize = 4096;
+
+/// Keeps the activity objects a client sent, within the limits above.
+fn clean_activities(v: Option<&Value>) -> Value {
+    let mut out = Vec::new();
+    let mut size = 0;
+    for a in v.and_then(|v| v.as_array()).into_iter().flatten().filter(|a| a.is_object()).take(MAX_ACTIVITIES) {
+        size += serde_json::to_string(a).map(|s| s.len()).unwrap_or(usize::MAX / 2);
+        if size > MAX_ACTIVITIES_BYTES {
+            break;
+        }
+        out.push(a.clone());
+    }
+    Value::Array(out)
 }
 
 /// Tells the user's guilds and friends about their current presence.
@@ -986,17 +1121,24 @@ async fn send_list(state: &State, sess: &Session, gid: i64, cid: i64, ranges: &[
     }
 }
 
+/// Channels whose member list one session may follow per guild.
+const MAX_LIST_CHANNELS: usize = 5;
+/// Guilds one bulk subscription (opcode 37) may name.
+const MAX_BULK_SUBSCRIPTIONS: usize = 100;
+
 async fn subscribe(state: &State, sess: &Session, gid: i64, d: &Value) {
     if !sess.routing.lock().unwrap().guilds.contains(&gid) {
         return;
     }
     if let Some(chs) = d.get("channels") {
-        let parsed = memberlist::parse_channel_ranges(chs);
+        let mut parsed: Vec<_> = memberlist::parse_channel_ranges(chs).into_iter().collect();
+        parsed.sort_by_key(|(cid, _)| *cid);
+        parsed.truncate(MAX_LIST_CHANNELS);
         {
             let mut r = sess.routing.lock().unwrap();
             let entry = r.lists.entry(gid).or_default();
             // Keep subscriptions small, like Discord: only the latest channels.
-            if entry.len() > 5 {
+            if entry.len() + parsed.len() > MAX_LIST_CHANNELS {
                 entry.clear();
             }
             for (cid, ranges) in &parsed {
@@ -1113,7 +1255,7 @@ async fn chunk_from(
 
 async fn request_members(state: &State, sess: &Session, d: &Value) {
     let gids: Vec<i64> = match d.get("guild_id") {
-        Some(Value::Array(a)) => a.iter().filter_map(id_of).collect(),
+        Some(Value::Array(a)) => a.iter().filter_map(id_of).take(10).collect(),
         Some(v) => id_of(v).into_iter().collect(),
         None => vec![],
     };
@@ -1131,8 +1273,22 @@ async fn request_members(state: &State, sess: &Session, d: &Value) {
             send_chunk(state, sess, gid, &ids, nonce, presences).await;
             continue;
         }
-        let query = d.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let query: String = d.get("query").and_then(|v| v.as_str()).unwrap_or("").chars().take(100).collect();
+        let query = query.as_str();
         let limit = d.get("limit").and_then(|v| v.as_i64()).unwrap_or(0);
+        if !query.is_empty() {
+            // Prefix searches scan the guild's members, so they get their own budget.
+            let key = sess.user_id.to_string();
+            if let Err(wait) = state.ratelimit.check("gateway_member_search", &key, 30, Duration::from_secs(30)).await {
+                let mut meta = json!({"guild_id": gid.to_string()});
+                if let Some(n) = nonce {
+                    meta["nonce"] = n.clone();
+                }
+                let payload = json!({"opcode": op::REQUEST_GUILD_MEMBERS, "retry_after": wait, "meta": meta});
+                sess.push("RATE_LIMITED", payload, state.cfg.gateway.resume_buffer).await;
+                continue;
+            }
+        }
         if query.is_empty() {
             // Asking for a whole guild is costly: once per guild per window, then RATE_LIMITED.
             let window = Duration::from_secs(state.cfg.gateway.full_member_request_secs);
@@ -1156,7 +1312,8 @@ async fn request_members(state: &State, sess: &Session, d: &Value) {
                 continue;
             }
         }
-        let limit = if limit <= 0 { if query.is_empty() { 1000 } else { 100 } } else { limit.min(1000) };
+        let cap = if query.is_empty() { 1000 } else { 100 };
+        let limit = if limit <= 0 { cap } else { limit.min(cap) };
         let pattern = format!("{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         let members = sqlx::query_as::<_, crate::models::MemberRow>(&format!(
             "SELECT {} FROM members m JOIN users u ON u.id = m.user_id
@@ -1177,6 +1334,24 @@ async fn request_members(state: &State, sess: &Session, d: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presences_are_trimmed() {
+        assert_eq!(clean_status(Some(&json!("dnd"))), "dnd");
+        assert_eq!(clean_status(Some(&json!("x".repeat(9000)))), "online");
+        let many: Vec<Value> = (0..50).map(|i| json!({"name": format!("game {i}"), "type": 0})).collect();
+        assert_eq!(clean_activities(Some(&Value::Array(many))).as_array().unwrap().len(), MAX_ACTIVITIES);
+        let huge = json!([{"name": "x".repeat(10_000)}]);
+        assert_eq!(clean_activities(Some(&huge)), json!([]));
+        assert_eq!(clean_activities(Some(&json!("nope"))), json!([]));
+    }
+
+    #[test]
+    fn message_limiter_counts_a_minute() {
+        let mut l = MessageLimiter::new(3);
+        assert!(l.allow() && l.allow() && l.allow());
+        assert!(!l.allow());
+    }
 
     #[test]
     fn json_dispatch_encoding() {

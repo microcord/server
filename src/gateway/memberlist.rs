@@ -138,7 +138,7 @@ pub async fn build(state: &State, guild_id: i64, ch: &ChannelRow, ranges: &[(usi
 
     let mut ops = vec![];
     for (start, end) in ranges {
-        let end = (*end).min(start + 199);
+        let end = (*end).min(start.saturating_add(199));
         let slice: Vec<Value> = items.iter().skip(*start).take(end.saturating_sub(*start) + 1).cloned().collect();
         ops.push(json!({"op": "SYNC", "range": [start, end], "items": slice}));
     }

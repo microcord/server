@@ -464,6 +464,61 @@ async fn bad_token_closes_with_4004() {
 }
 
 #[tokio::test]
+async fn gateway_limits_floods_and_bad_frames() {
+    let Some(s) = server_with(|c| {
+        c.gateway.messages_per_minute = 6;
+        c.gateway.max_sessions_per_user = 2;
+        c.gateway.max_payload_bytes = 8 * 1024;
+    })
+    .await
+    else {
+        return;
+    };
+    let (tok, _) = s.user("flood").await;
+
+    // Too many messages in a minute closes the connection with 4008.
+    let mut g = Gw::connect(&s, "v=9&encoding=json").await;
+    g.identify(&tok, MODERN_CAPS).await;
+    for _ in 0..8 {
+        g.send(json!({"op": 1, "d": null})).await;
+    }
+    assert_eq!(g.close_code().await, 4008);
+
+    // A frame over the size limit is refused.
+    let mut g = Gw::connect(&s, "v=9&encoding=json").await;
+    g.send(json!({"op": 2, "d": {"token": "x".repeat(16 * 1024)}})).await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match g.ws.next().await {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "oversized frame was accepted");
+
+    // Deeply nested ETF is a decode error, not a crash.
+    let mut g = Gw::connect(&s, "v=9&encoding=etf").await;
+    let mut b = vec![131u8];
+    for _ in 0..4000 {
+        b.extend([104u8, 1]);
+    }
+    b.push(106);
+    g.ws.send(Message::Binary(b.into())).await.unwrap();
+    assert_eq!(g.close_code().await, 4002);
+
+    // Identifying past max_sessions_per_user ends the oldest session.
+    let mut a = Gw::connect(&s, "v=9&encoding=json").await;
+    a.identify(&tok, MODERN_CAPS).await;
+    let mut b = Gw::connect(&s, "v=9&encoding=json").await;
+    b.identify(&tok, MODERN_CAPS).await;
+    let mut c = Gw::connect(&s, "v=9&encoding=json").await;
+    c.identify(&tok, MODERN_CAPS).await;
+    assert_eq!(a.close_code().await, 4009);
+}
+
+#[tokio::test]
 async fn dms_and_friends() {
     let Some(s) = server().await else { return };
     let (a, a_id) = s.user("dm_a").await;
