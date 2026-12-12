@@ -423,7 +423,7 @@ fn only_bots() -> ApiError {
 }
 
 /// The application, when `me` is its bot.
-async fn as_app_bot(state: &State, me: &crate::models::UserRow, application_id: &str) -> ApiResult<i64> {
+pub(crate) async fn as_app_bot(state: &State, me: &crate::models::UserRow, application_id: &str) -> ApiResult<i64> {
     if !me.bot {
         return Err(only_bots());
     }

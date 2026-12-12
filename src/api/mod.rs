@@ -59,6 +59,7 @@ pub mod discovery;
 pub mod lobbies;
 pub mod app_widgets;
 pub mod computed_perms;
+pub mod app_identities;
 
 use std::time::Duration;
 
@@ -188,6 +189,7 @@ fn routes() -> Router<State> {
     Router::new()
         .merge(auth::routes())
         .merge(computed_perms::routes())
+        .merge(app_identities::routes())
         .merge(mfa::routes())
         .merge(join_requests::routes())
         .merge(applications::routes())

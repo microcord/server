@@ -6885,3 +6885,33 @@ async fn computed_permission_routes_and_nick_alias() {
     let (_, m) = s.get(&format!("/guilds/{gid}/members/{bid}"), &a).await;
     assert_eq!(m["nick"], "bee");
 }
+
+#[tokio::test]
+async fn application_identity_lookups_and_delete() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("aid_a").await;
+    let (b, b_id) = s.user("aid_b").await;
+    let (bot, app_id) = s.app_bot(&a, "Identity Game").await;
+    let _ = oauth_token(&s, &a, &app_id, &b, "identify").await;
+    let (st, v) = s.req(M::PATCH, &format!("/applications/{app_id}/users/{b_id}/identities/p-7/profile"), Some(&bot), Some(json!({"username": "Seven"}))).await;
+    assert!(st.is_success(), "{st} {v}");
+
+    let want = json!({"identities": [{"user_id": b_id, "provider_type": "NONE", "provider_issued_user_id": "p-7"}]});
+    let (st, v) = s.get(&format!("/users/{b_id}/application-identities/{app_id}"), &bot).await;
+    assert_eq!((st.as_u16(), v), (200, want.clone()));
+    let (_, v) = s.get(&format!("/applications/{app_id}/application-identities/NONE/p-7"), &bot).await;
+    assert_eq!(v, want);
+    let (_, v) = s.get(&format!("/applications/{app_id}/application-identities/STEAM/p-7"), &bot).await;
+    assert_eq!(v, json!({"identities": []}));
+    let (st, v) = s.get(&format!("/users/{b_id}/application-identities/{app_id}"), &a).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (403, json!(20002)), "only the app's bot");
+
+    let del = format!("/users/{b_id}/application-identities/{app_id}/NONE/p-7/delete");
+    let (st, _) = s.req(M::POST, &del, Some(&bot), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.req(M::POST, &del, Some(&bot), None).await;
+    assert_eq!(st, 404);
+    let (_, v) = s.get(&format!("/users/{b_id}/application-identities/{app_id}"), &bot).await;
+    assert_eq!(v, json!({"identities": []}));
+}
