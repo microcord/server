@@ -1,9 +1,10 @@
 //! The rest of the developer-application surface: testers, rich presence and keyed
-//! assets, embedded activities (config, shelf, running instances), activity links,
-//! linked roles, identity providers, disclosures and the application directory.
+//! assets, per-app settings (embedding, proxy config, verification), identity
+//! providers, disclosures and the application directory. Embedded activities are in
+//! `activities.rs`, linked roles in `linked_roles.rs`.
 
 use axum::extract::{Multipart, Path, Query, State as AxState};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -13,16 +14,14 @@ use serde_json::{json, Map, Value};
 
 use super::applications::{app, editable_app, full_for, unknown_application, viewable_app, AppRow, APP_COLUMNS};
 use super::{no_content, parse_id, Auth};
-use crate::bus::Target;
 use crate::error::{ApiError, ApiResult, FormErrors};
 use crate::models::UserRow;
-use crate::permissions as perm;
 use crate::state::State;
 
 /// Application flag: the app can run as an embedded activity.
-const FLAG_EMBEDDED: i64 = 1 << 17;
+pub(super) const FLAG_EMBEDDED: i64 = 1 << 17;
 /// Application flag: social SDK enabled.
-const FLAG_SOCIAL_SDK: i64 = 1 << 27;
+pub(super) const FLAG_SOCIAL_SDK: i64 = 1 << 27;
 
 pub fn routes() -> Router<State> {
     let app = "/applications/{application_id}";
@@ -44,26 +43,11 @@ pub fn routes() -> Router<State> {
         .route(&format!("{app}/{{asset_key}}"), axum::routing::patch(patch_asset).delete(delete_asset))
         .route(&format!("{app}/attachment"), post(attachment))
         .route(&format!("{app}/disclosures"), get(get_disclosures).post(ack_disclosures))
-        .route(&format!("{app}/role-connections/metadata"), get(get_rc_metadata).put(put_rc_metadata))
-        .route(&format!("{app}/managed-links"), get(list_links).post(create_managed_link))
-        .route(&format!("{app}/managed-links/"), get(list_links).post(create_managed_link))
-        .route(&format!("{app}/managed-links/{{link_id}}"), get(get_managed_link).patch(patch_managed_link).delete(delete_managed_link))
-        .route(&format!("{app}/quick-links"), post(create_quick_link))
-        .route(&format!("{app}/quick-links/"), post(create_quick_link))
-        .route(&format!("{app}/quick-links/{{link_id}}"), get(get_quick_link))
         .route(&format!("{app}/verification"), get(verification))
         .route(&format!("{app}/auto-verification"), post(auto_verification))
         .route(&format!("{app}/social-sdk/enable"), post(enable_social_sdk))
         .route(&format!("{app}/external-identity-provider-configurations"), get(list_idps))
         .route(&format!("{app}/external-identity-provider-configurations/{{provider_type}}"), put(put_idp).delete(delete_idp))
-        .route(&format!("{app}/activity-instances/{{instance_id}}"), get(get_instance))
-        .route(&format!("{app}/activities/{{location_id}}/instances/{{instance_id}}/leave"), post(leave_instance))
-        .route("/activities/shelf", get(shelf))
-        .route("/activities/{a}/test-mode", get(test_mode))
-        .route("/activities/{a}/instances/{b}", get(channel_instances))
-        .route("/activities/{a}/{b}", post(launch))
-        .route("/users/@me/applications/role-connections", get(my_role_connections))
-        .route("/users/@me/applications/{application_id}/role-connection", get(get_role_connection).put(put_role_connection).delete(delete_role_connection))
         .route("/unverified-applications", post(report_unverified))
         .route("/unverified-applications/icons", post(unverified_icon))
         .route("/social-sdk/releases", get(sdk_releases))
@@ -76,11 +60,11 @@ pub fn routes() -> Router<State> {
         .route("/application-directory-static/search", get(dir_search))
 }
 
-fn setting(a: &AppRow, k: &str) -> Value {
+pub(super) fn setting(a: &AppRow, k: &str) -> Value {
     a.settings.0.get(k).cloned().unwrap_or(Value::Null)
 }
 
-async fn set_setting(state: &State, app_id: i64, k: &str, v: Value) -> ApiResult<()> {
+pub(super) async fn set_setting(state: &State, app_id: i64, k: &str, v: Value) -> ApiResult<()> {
     sqlx::query("UPDATE applications SET settings = jsonb_set(settings, $2, $3, true) WHERE id = $1")
         .bind(app_id)
         .bind(vec![k.to_string()])
@@ -90,7 +74,7 @@ async fn set_setting(state: &State, app_id: i64, k: &str, v: Value) -> ApiResult
     Ok(())
 }
 
-fn random_token(n: usize) -> String {
+pub(super) fn random_token(n: usize) -> String {
     use base64::Engine;
     use rand::Rng;
     let mut b = vec![0u8; n];
@@ -98,7 +82,7 @@ fn random_token(n: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
 }
 
-fn str_field(errs: &mut FormErrors, b: &Value, k: &str, min: usize, max: usize, required: bool) -> Option<String> {
+pub(super) fn str_field(errs: &mut FormErrors, b: &Value, k: &str, min: usize, max: usize, required: bool) -> Option<String> {
     match b.get(k) {
         Some(Value::String(s)) => {
             let n = s.chars().count();
@@ -253,7 +237,7 @@ async fn delete_rp_asset(AxState(state): AxState<State>, Auth(me): Auth, Path((a
 // ---- keyed application assets -------------------------------------------------------
 
 #[derive(sqlx::FromRow)]
-struct AssetRow {
+pub(super) struct AssetRow {
     id: i64,
     name: String,
     visibility: String,
@@ -262,12 +246,12 @@ struct AssetRow {
 }
 
 impl AssetRow {
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         json!({"asset_id": self.id.to_string(), "asset_type": "image", "key": self.name, "metadata": self.metadata.0, "updated_at": self.updated_at.to_rfc3339(), "visibility": self.visibility})
     }
 }
 
-async fn keyed_assets(state: &State, app_id: i64, public_only: bool) -> ApiResult<Vec<AssetRow>> {
+pub(super) async fn keyed_assets(state: &State, app_id: i64, public_only: bool) -> ApiResult<Vec<AssetRow>> {
     Ok(sqlx::query_as(
         "SELECT id, name, visibility, metadata, updated_at FROM application_assets WHERE application_id = $1 AND kind = 1 AND (NOT $2 OR visibility = 'public') ORDER BY name",
     )
@@ -496,7 +480,7 @@ async fn set_embedded(AxState(state): AxState<State>, Auth(me): Auth, Path(appli
     Ok(no_content())
 }
 
-fn activity_config(a: &AppRow) -> Value {
+pub(super) fn activity_config(a: &AppRow) -> Value {
     let mut v = json!({
         "application_id": a.id.to_string(),
         "activity_preview_video_asset_id": null,
@@ -681,440 +665,6 @@ async fn delete_idp(AxState(state): AxState<State>, Auth(me): Auth, Path((applic
     all.remove(&provider);
     set_setting(&state, a.id, "identity_providers", Value::Object(all)).await?;
     Ok(no_content())
-}
-
-// ---- linked roles -------------------------------------------------------------------
-
-async fn get_rc_metadata(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>) -> ApiResult<Json<Value>> {
-    let a = app(&state, parse_id("application_id", &application_id)?).await?.ok_or_else(unknown_application)?;
-    let _ = me;
-    Ok(Json(setting(&a, "role_connection_metadata").as_array().cloned().map(Value::Array).unwrap_or_else(|| json!([]))))
-}
-
-async fn put_rc_metadata(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>, Json(b): Json<Vec<Value>>) -> ApiResult<Json<Value>> {
-    let a = super::applications::managed_app(&state, &me, &application_id).await?;
-    if b.len() > 5 {
-        return Err(ApiError::field("", "BASE_TYPE_MAX_LENGTH", "Must be 5 or fewer in length."));
-    }
-    let mut errs = FormErrors::default();
-    let mut out = vec![];
-    for (i, m) in b.iter().enumerate() {
-        let t = m.get("type").and_then(|v| v.as_i64()).unwrap_or(0);
-        if !(1..=8).contains(&t) {
-            errs.add(&format!("{i}.type"), "BASE_TYPE_CHOICES", "Value must be between 1 and 8.");
-        }
-        let key = m.get("key").and_then(|v| v.as_str()).unwrap_or("");
-        if key.is_empty() || key.len() > 50 || !key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
-            errs.add(&format!("{i}.key"), "BASE_TYPE_INVALID", "Keys are 1-50 characters of a-z, 0-9 and _.");
-        }
-        str_field(&mut errs, m, "name", 1, 100, true);
-        str_field(&mut errs, m, "description", 1, 200, true);
-        let mut c = json!({"type": t, "key": key, "name": m["name"], "description": m["description"]});
-        for k in ["name_localizations", "description_localizations"] {
-            if let Some(v) = m.get(k).filter(|v| v.is_object()) {
-                c[k] = v.clone();
-            }
-        }
-        out.push(c);
-    }
-    errs.into_result()?;
-    set_setting(&state, a.id, "role_connection_metadata", Value::Array(out.clone())).await?;
-    Ok(Json(Value::Array(out)))
-}
-
-async fn role_connection_json(state: &State, a: &AppRow, uid: i64, full: bool) -> ApiResult<Value> {
-    let row: Option<(Option<String>, Option<String>, sqlx::types::Json<Value>)> =
-        sqlx::query_as("SELECT platform_name, platform_username, metadata FROM application_role_connections WHERE application_id = $1 AND user_id = $2")
-            .bind(a.id)
-            .bind(uid)
-            .fetch_optional(&state.db)
-            .await?;
-    let (name, username, meta) = row.map(|(n, u, m)| (n, u, m.0)).unwrap_or((None, None, json!({})));
-    let mut v = json!({"platform_name": name, "platform_username": username, "metadata": meta});
-    if full {
-        v["application"] = a.partial_json(None);
-        v["application_metadata"] = setting(a, "role_connection_metadata").as_array().cloned().map(Value::Array).unwrap_or_else(|| json!([]));
-    }
-    Ok(v)
-}
-
-/// The app this request may read a role connection for: an OAuth2 token for that app
-/// (role_connections.write), or the user themselves.
-async fn rc_app(state: &State, application_id: &str) -> ApiResult<AppRow> {
-    app(state, parse_id("application_id", application_id)?).await?.ok_or_else(unknown_application)
-}
-
-async fn get_role_connection(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>) -> ApiResult<Json<Value>> {
-    let a = rc_app(&state, &application_id).await?;
-    Ok(Json(role_connection_json(&state, &a, me.id, false).await?))
-}
-
-async fn put_role_connection(
-    AxState(state): AxState<State>,
-    Auth(me): Auth,
-    scopes: Option<axum::Extension<super::OAuthScopes>>,
-    Path(application_id): Path<String>,
-    Json(b): Json<Value>,
-) -> ApiResult<Json<Value>> {
-    let a = rc_app(&state, &application_id).await?;
-    // Only the app may write a user's connection, through its OAuth2 token.
-    if scopes.is_none() {
-        return Err(ApiError::coded(StatusCode::UNAUTHORIZED, 0, "401: Unauthorized"));
-    }
-    let mut errs = FormErrors::default();
-    let name = str_field(&mut errs, &b, "platform_name", 0, 50, false);
-    let username = str_field(&mut errs, &b, "platform_username", 0, 100, false);
-    let defs = setting(&a, "role_connection_metadata").as_array().cloned().unwrap_or_default();
-    let mut meta = Map::new();
-    if let Some(m) = b.get("metadata").and_then(|v| v.as_object()) {
-        for (k, v) in m {
-            if !defs.iter().any(|d| d["key"] == json!(k)) {
-                errs.add(&format!("metadata.{k}"), "BASE_TYPE_INVALID", "Unknown metadata key.");
-                continue;
-            }
-            let s = match v {
-                Value::String(s) => s.clone(),
-                Value::Bool(x) => (if *x { "1" } else { "0" }).into(),
-                other => other.to_string(),
-            };
-            meta.insert(k.clone(), Value::String(s));
-        }
-    }
-    errs.into_result()?;
-    sqlx::query(
-        "INSERT INTO application_role_connections (application_id, user_id, platform_name, platform_username, metadata) VALUES ($1,$2,$3,$4,$5)
-         ON CONFLICT (application_id, user_id) DO UPDATE SET platform_name = EXCLUDED.platform_name, platform_username = EXCLUDED.platform_username, metadata = EXCLUDED.metadata",
-    )
-    .bind(a.id)
-    .bind(me.id)
-    .bind(name)
-    .bind(username)
-    .bind(sqlx::types::Json(Value::Object(meta)))
-    .execute(&state.db)
-    .await?;
-    let full = role_connection_json(&state, &a, me.id, true).await?;
-    state.dispatch_user(me.id, "USER_CONNECTIONS_UPDATE", json!({}));
-    Ok(Json(json!({"platform_name": full["platform_name"], "platform_username": full["platform_username"], "metadata": full["metadata"]})))
-}
-
-/// DELETE: the app drops the user's connection, through its OAuth2 token like PUT.
-async fn delete_role_connection(
-    AxState(state): AxState<State>,
-    Auth(me): Auth,
-    scopes: Option<axum::Extension<super::OAuthScopes>>,
-    Path(application_id): Path<String>,
-) -> ApiResult<Response> {
-    let a = rc_app(&state, &application_id).await?;
-    if scopes.is_none() {
-        return Err(ApiError::coded(StatusCode::UNAUTHORIZED, 0, "401: Unauthorized"));
-    }
-    let gone = sqlx::query("DELETE FROM application_role_connections WHERE application_id = $1 AND user_id = $2").bind(a.id).bind(me.id).execute(&state.db).await?.rows_affected();
-    if gone > 0 {
-        state.dispatch_user(me.id, "USER_CONNECTIONS_UPDATE", json!({}));
-    }
-    Ok(super::no_content())
-}
-
-async fn my_role_connections(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Json<Value>> {
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT application_id FROM application_role_connections WHERE user_id = $1 ORDER BY application_id").bind(me.id).fetch_all(&state.db).await?;
-    let mut out = vec![];
-    for id in ids {
-        if let Some(a) = app(&state, id).await? {
-            out.push(role_connection_json(&state, &a, me.id, true).await?);
-        }
-    }
-    Ok(Json(Value::Array(out)))
-}
-
-// ---- activity links ------------------------------------------------------------------
-
-const MANAGED: i16 = 0;
-const QUICK: i16 = 1;
-
-async fn link_body(state: &State, a: &AppRow, b: &Value, link_id: &str, partial: bool, old: Option<&Value>) -> ApiResult<Value> {
-    let mut errs = FormErrors::default();
-    let title = str_field(&mut errs, b, "title", 1, 32, !partial);
-    let description = str_field(&mut errs, b, "description", 1, 64, !partial);
-    let custom_id = str_field(&mut errs, b, "custom_id", 1, 256, false);
-    if !partial && b.get("image").is_none() {
-        errs.add("image", "BASE_TYPE_REQUIRED", "This field is required");
-    }
-    errs.into_result()?;
-    let mut v = old.cloned().unwrap_or_else(|| json!({"application_id": a.id.to_string(), "link_id": link_id}));
-    if let Some(t) = title {
-        v["title"] = json!(t);
-    }
-    if let Some(d) = description {
-        v["description"] = json!(d);
-    }
-    if b.get("custom_id").is_some() {
-        v["custom_id"] = json!(custom_id);
-    }
-    if let Some(img) = b.get("image").and_then(|v| v.as_str()) {
-        let hash = crate::storage::store_image(state, "image", &format!("app-assets/{}", a.id), Some(img)).await?;
-        v["asset_path"] = json!(hash);
-    }
-    Ok(v)
-}
-
-async fn list_links(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>) -> ApiResult<Json<Value>> {
-    let a = super::applications::managed_app(&state, &me, &application_id).await?;
-    let rows: Vec<sqlx::types::Json<Value>> = sqlx::query_scalar("SELECT data FROM activity_links WHERE application_id = $1 AND kind = 0 ORDER BY link_id").bind(a.id).fetch_all(&state.db).await?;
-    Ok(Json(Value::Array(rows.into_iter().map(|r| r.0).collect())))
-}
-
-async fn create_managed_link(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>, Json(b): Json<Value>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let a = super::applications::managed_app(&state, &me, &application_id).await?;
-    let id = random_token(6);
-    let v = link_body(&state, &a, &b, &id, false, None).await?;
-    sqlx::query("INSERT INTO activity_links (link_id, application_id, kind, data) VALUES ($1,$2,0,$3)").bind(&id).bind(a.id).bind(sqlx::types::Json(&v)).execute(&state.db).await?;
-    Ok((StatusCode::CREATED, Json(v)))
-}
-
-async fn find_link(state: &State, app_id: i64, link_id: &str, kind: i16) -> ApiResult<Value> {
-    let v: Option<sqlx::types::Json<Value>> = sqlx::query_scalar("SELECT data FROM activity_links WHERE link_id = $1 AND application_id = $2 AND kind = $3 AND (expires_at IS NULL OR expires_at > now())")
-        .bind(link_id)
-        .bind(app_id)
-        .bind(kind)
-        .fetch_optional(&state.db)
-        .await?;
-    v.map(|j| j.0).ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, 10086, "Unknown Activity Link"))
-}
-
-async fn get_managed_link(AxState(state): AxState<State>, Auth(me): Auth, Path((application_id, link_id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
-    let a = app(&state, parse_id("application_id", &application_id)?).await?.ok_or_else(unknown_application)?;
-    let _ = me;
-    Ok(Json(find_link(&state, a.id, &link_id, MANAGED).await?))
-}
-
-async fn patch_managed_link(AxState(state): AxState<State>, Auth(me): Auth, Path((application_id, link_id)): Path<(String, String)>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
-    let a = super::applications::managed_app(&state, &me, &application_id).await?;
-    let old = find_link(&state, a.id, &link_id, MANAGED).await?;
-    let v = link_body(&state, &a, &b, &link_id, true, Some(&old)).await?;
-    sqlx::query("UPDATE activity_links SET data = $2 WHERE link_id = $1").bind(&link_id).bind(sqlx::types::Json(&v)).execute(&state.db).await?;
-    Ok(Json(v))
-}
-
-async fn delete_managed_link(AxState(state): AxState<State>, Auth(me): Auth, Path((application_id, link_id)): Path<(String, String)>) -> ApiResult<Response> {
-    let a = super::applications::managed_app(&state, &me, &application_id).await?;
-    let r = sqlx::query("DELETE FROM activity_links WHERE link_id = $1 AND application_id = $2 AND kind = 0").bind(&link_id).bind(a.id).execute(&state.db).await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError::coded(StatusCode::NOT_FOUND, 10086, "Unknown Activity Link"));
-    }
-    Ok(no_content())
-}
-
-async fn create_quick_link(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>, Json(b): Json<Value>) -> ApiResult<(StatusCode, Json<Value>)> {
-    let a = app(&state, parse_id("application_id", &application_id)?).await?.ok_or_else(unknown_application)?;
-    let _ = me;
-    let id = random_token(6);
-    let v = link_body(&state, &a, &b, &id, false, None).await?;
-    sqlx::query("INSERT INTO activity_links (link_id, application_id, kind, data, expires_at) VALUES ($1,$2,1,$3, now() + interval '30 days')")
-        .bind(&id)
-        .bind(a.id)
-        .bind(sqlx::types::Json(&v))
-        .execute(&state.db)
-        .await?;
-    Ok((StatusCode::CREATED, Json(v)))
-}
-
-async fn get_quick_link(AxState(state): AxState<State>, Path((application_id, link_id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
-    let a = app(&state, parse_id("application_id", &application_id)?).await?.ok_or_else(unknown_application)?;
-    Ok(Json(find_link(&state, a.id, &link_id, QUICK).await?))
-}
-
-// ---- embedded activities -----------------------------------------------------------
-
-#[derive(Deserialize)]
-struct GuildQuery {
-    #[allow(dead_code)]
-    guild_id: Option<String>,
-}
-
-/// Activities on the shelf: every embedded app, by shelf rank.
-async fn shelf_json(state: &State, only: Option<i64>) -> ApiResult<Value> {
-    let rows = sqlx::query_as::<_, AppRow>(&format!(
-        "SELECT {APP_COLUMNS} FROM applications WHERE flags & $1 <> 0 AND ($2::bigint IS NULL OR id = $2) ORDER BY id"
-    ))
-    .bind(FLAG_EMBEDDED)
-    .bind(only)
-    .fetch_all(&state.db)
-    .await?;
-    let mut activities: Vec<Value> = rows.iter().map(activity_config).collect();
-    activities.sort_by_key(|c| c["shelf_rank"].as_i64().unwrap_or(100));
-    let mut assets = Map::new();
-    for a in &rows {
-        assets.insert(a.id.to_string(), Value::Array(keyed_assets(state, a.id, true).await?.iter().map(AssetRow::json).collect()));
-    }
-    Ok(json!({"activities": activities, "applications": rows.iter().map(|a| a.partial_json(None)).collect::<Vec<_>>(), "assets": assets}))
-}
-
-async fn shelf(AxState(state): AxState<State>, Auth(_me): Auth, Query(_q): Query<GuildQuery>) -> ApiResult<Json<Value>> {
-    Ok(Json(shelf_json(&state, None).await?))
-}
-
-async fn test_mode(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>) -> ApiResult<Json<Value>> {
-    let a = viewable_app(&state, &me, &application_id).await?;
-    Ok(Json(json!({"application_id": a.id.to_string()})))
-}
-
-#[derive(sqlx::FromRow)]
-struct InstanceRow {
-    instance_id: i64,
-    application_id: i64,
-    channel_id: i64,
-    guild_id: Option<i64>,
-    launch_id: i64,
-    participants: sqlx::types::Json<Value>,
-}
-
-impl InstanceRow {
-    fn location_id(&self) -> String {
-        match self.guild_id {
-            Some(g) => format!("gc-{g}-{}", self.channel_id),
-            None => format!("pc-{}", self.channel_id),
-        }
-    }
-    fn json(&self) -> Value {
-        json!({
-            "application_id": self.application_id.to_string(),
-            "composite_instance_id": format!("i-{}-{}", self.instance_id, self.location_id()),
-            "instance_id": self.instance_id.to_string(),
-            "launch_id": self.launch_id.to_string(),
-            "location": {"id": self.location_id(), "kind": if self.guild_id.is_some() { "gc" } else { "pc" }, "channel_id": self.channel_id.to_string(), "guild_id": self.guild_id.map(|g| g.to_string())},
-            "participants": self.participants.0,
-        })
-    }
-}
-
-const INSTANCE_COLUMNS: &str = "instance_id, application_id, channel_id, guild_id, launch_id, participants";
-
-/// Tells everyone who can see the channel that the activity changed.
-async fn instance_changed(state: &State, i: &InstanceRow) -> ApiResult<()> {
-    let target = match i.guild_id {
-        Some(g) => Target::Guild { guild_id: g, channel_id: Some(i.channel_id) },
-        None => Target::Users(crate::db::recipients(&state.db, i.channel_id).await?),
-    };
-    let mut v = i.json();
-    v["guild_id"] = json!(i.guild_id.map(|g| g.to_string()));
-    v["channel_id"] = json!(i.channel_id.to_string());
-    state.dispatch(target, "EMBEDDED_ACTIVITY_UPDATE_V2", v);
-    Ok(())
-}
-
-async fn launch(AxState(state): AxState<State>, Auth(me): Auth, headers: HeaderMap, Path((channel_id, application_id)): Path<(String, String)>) -> ApiResult<Response> {
-    let access = super::channels::channel_access(&state, &channel_id, me.id).await?;
-    let a = app(&state, parse_id("application_id", &application_id)?).await?.ok_or_else(unknown_application)?;
-    if a.flags & FLAG_EMBEDDED == 0 {
-        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50035, "This application is not an embedded activity"));
-    }
-    if let Some(gid) = access.ch.guild_id {
-        if access.perms & perm::USE_EMBEDDED_ACTIVITIES == 0 {
-            return Err(ApiError::missing_permissions());
-        }
-        if access.perms & perm::USE_EXTERNAL_APPS == 0 && !super::applications::is_installed(&state, a.id, super::applications::INSTALL_GUILD, gid).await? {
-            return Err(ApiError::missing_permissions());
-        }
-    }
-    let session = headers.get("x-discord-session-id").and_then(|v| v.to_str().ok()).unwrap_or("").chars().take(64).collect::<String>();
-    let member = match access.ch.guild_id {
-        Some(g) => crate::db::member(&state.db, g, me.id).await?.map(|m| m.json(Some(&me))),
-        None => None,
-    };
-    let participant = json!({"user_id": me.id.to_string(), "member": member, "session_id": session, "nonce": null});
-    let id = state.next_id();
-    let row: InstanceRow = sqlx::query_as(&format!(
-        "INSERT INTO activity_instances (instance_id, application_id, channel_id, guild_id, launch_id, participants) VALUES ($1,$2,$3,$4,$1,$5)
-         ON CONFLICT (application_id, channel_id) DO UPDATE SET participants =
-           (SELECT coalesce(jsonb_agg(p), '[]'::jsonb) FROM jsonb_array_elements(activity_instances.participants) p WHERE p->>'user_id' <> $6) || $5
-         RETURNING {INSTANCE_COLUMNS}"
-    ))
-    .bind(id)
-    .bind(a.id)
-    .bind(access.ch.id)
-    .bind(access.ch.guild_id)
-    .bind(sqlx::types::Json(json!([participant])))
-    .bind(me.id.to_string())
-    .fetch_one(&state.db)
-    .await?;
-    instance_changed(&state, &row).await?;
-    Ok(no_content())
-}
-
-async fn channel_instances(AxState(state): AxState<State>, Auth(me): Auth, Path((application_id, channel_id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
-    let access = super::channels::channel_access(&state, &channel_id, me.id).await?;
-    let aid = parse_id("application_id", &application_id)?;
-    let rows: Vec<InstanceRow> = sqlx::query_as(&format!("SELECT {INSTANCE_COLUMNS} FROM activity_instances WHERE application_id = $1 AND channel_id = $2"))
-        .bind(aid)
-        .bind(access.ch.id)
-        .fetch_all(&state.db)
-        .await?;
-    Ok(Json(json!({"instances": rows.iter().map(|r| r.instance_id.to_string()).collect::<Vec<_>>()})))
-}
-
-fn instance_id_of(composite: &str) -> ApiResult<i64> {
-    // i-{instance}-{location} or a bare instance id.
-    let raw = composite.strip_prefix("i-").map(|r| r.split('-').next().unwrap_or("")).unwrap_or(composite);
-    parse_id("instance_id", raw)
-}
-
-/// The app's own bot (or an OAuth2 token for it) may look up an instance.
-async fn get_instance(AxState(state): AxState<State>, Auth(me): Auth, Path((application_id, instance_id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
-    let a = app(&state, parse_id("application_id", &application_id)?).await?.ok_or_else(unknown_application)?;
-    let iid = instance_id_of(&instance_id)?;
-    let row: InstanceRow = sqlx::query_as(&format!("SELECT {INSTANCE_COLUMNS} FROM activity_instances WHERE instance_id = $1 AND application_id = $2"))
-        .bind(iid)
-        .bind(a.id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, 10087, "Unknown Activity Instance"))?;
-    let is_app = a.bot_user_id == Some(me.id) || a.owner_id == me.id;
-    let is_participant = row.participants.0.as_array().is_some_and(|p| p.iter().any(|x| x["user_id"] == json!(me.id.to_string())));
-    if !is_app && !is_participant {
-        return Err(ApiError::coded(StatusCode::NOT_FOUND, 10087, "Unknown Activity Instance"));
-    }
-    Ok(Json(row.json()))
-}
-
-async fn leave_instance(AxState(state): AxState<State>, Auth(me): Auth, Path((application_id, _location_id, instance_id)): Path<(String, String, String)>) -> ApiResult<Response> {
-    let aid = parse_id("application_id", &application_id)?;
-    let iid = instance_id_of(&instance_id)?;
-    let row: Option<InstanceRow> = sqlx::query_as(&format!(
-        "UPDATE activity_instances SET participants =
-           (SELECT coalesce(jsonb_agg(p), '[]'::jsonb) FROM jsonb_array_elements(participants) p WHERE p->>'user_id' <> $3)
-         WHERE instance_id = $1 AND application_id = $2 RETURNING {INSTANCE_COLUMNS}"
-    ))
-    .bind(iid)
-    .bind(aid)
-    .bind(me.id.to_string())
-    .fetch_optional(&state.db)
-    .await?;
-    let row = row.ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, 10087, "Unknown Activity Instance"))?;
-    if row.participants.0.as_array().is_none_or(|p| p.is_empty()) {
-        sqlx::query("DELETE FROM activity_instances WHERE instance_id = $1").bind(row.instance_id).execute(&state.db).await?;
-    }
-    instance_changed(&state, &row).await?;
-    Ok(no_content())
-}
-
-/// Drops a user from every activity in a channel (they left the voice channel or the call).
-pub async fn leave_all(state: &State, user_id: i64, channel_id: i64) -> ApiResult<()> {
-    let rows: Vec<InstanceRow> = sqlx::query_as(&format!(
-        "UPDATE activity_instances SET participants =
-           (SELECT coalesce(jsonb_agg(p), '[]'::jsonb) FROM jsonb_array_elements(participants) p WHERE p->>'user_id' <> $2)
-         WHERE channel_id = $1 AND participants @> jsonb_build_array(jsonb_build_object('user_id', $2::text)) RETURNING {INSTANCE_COLUMNS}"
-    ))
-    .bind(channel_id)
-    .bind(user_id.to_string())
-    .fetch_all(&state.db)
-    .await?;
-    for row in rows {
-        if row.participants.0.as_array().is_none_or(|p| p.is_empty()) {
-            sqlx::query("DELETE FROM activity_instances WHERE instance_id = $1").bind(row.instance_id).execute(&state.db).await?;
-        }
-        instance_changed(state, &row).await?;
-    }
-    Ok(())
 }
 
 // ---- unverified applications --------------------------------------------------------
