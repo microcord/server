@@ -145,11 +145,17 @@ impl VoiceServer {
     /// Drops this user's connections in this guild that no longer match their
     /// voice state (they left, moved, or joined from another session), telling
     /// the others in the room.
-    pub fn kick_stale(&self, guild_id: i64, user_id: i64, channel_id: Option<i64>, session_id: Option<&str>) {
+    /// `guild_id` None means a DM or group DM call, whose peers carry the
+    /// channel id in place of a guild id.
+    pub fn kick_stale(&self, guild_id: Option<i64>, user_id: i64, channel_id: Option<i64>, session_id: Option<&str>) {
+        let scope = |p: &Peer| match guild_id {
+            Some(g) => p.guild_id == g,
+            None => p.guild_id == p.channel_id,
+        };
         let peers: Vec<Arc<Peer>> = self
             .rooms
             .iter()
-            .filter_map(|r| r.get(&user_id).filter(|p| p.guild_id == guild_id && (Some(p.channel_id) != channel_id || Some(p.session_id.as_str()) != session_id)).cloned())
+            .filter_map(|r| r.get(&user_id).filter(|p| scope(p) && (Some(p.channel_id) != channel_id || Some(p.session_id.as_str()) != session_id)).cloned())
             .collect();
         for p in peers {
             p.conn.store(0, Ordering::SeqCst);
@@ -204,8 +210,8 @@ async fn watch_states(server: Arc<VoiceServer>) {
             continue;
         }
         let d = &ev.data;
-        let (Some(guild_id), Some(user_id)) = (d.get("guild_id").and_then(id_of), d.get("user_id").and_then(id_of)) else { continue };
-        server.kick_stale(guild_id, user_id, d.get("channel_id").and_then(id_of), d.get("session_id").and_then(|v| v.as_str()));
+        let Some(user_id) = d.get("user_id").and_then(id_of) else { continue };
+        server.kick_stale(d.get("guild_id").and_then(id_of), user_id, d.get("channel_id").and_then(id_of), d.get("session_id").and_then(|v| v.as_str()));
     }
 }
 

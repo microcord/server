@@ -1691,3 +1691,96 @@ async fn voice_channels_carry_audio() {
         }
     }
 }
+
+/// Opcode 4 for a DM call; returns my voice state and the voice server, skipping other events.
+async fn dm_voice(g: &mut Gw, uid: &str, ch: Option<&str>) -> (Value, Option<Value>) {
+    g.send(json!({"op": 4, "d": {"guild_id": null, "channel_id": ch, "self_mute": false, "self_deaf": false}})).await;
+    let (mut st, mut sv) = (None, None);
+    while st.is_none() || (ch.is_some() && sv.is_none()) {
+        let v = g.recv().await;
+        if v["t"] == "VOICE_STATE_UPDATE" && v["d"]["user_id"] == uid {
+            st = Some(v["d"].clone());
+        } else if v["t"] == "VOICE_SERVER_UPDATE" {
+            sv = Some(v["d"].clone());
+        }
+    }
+    (st.unwrap(), sv)
+}
+
+#[tokio::test]
+async fn dm_calls_ring_connect_and_end() {
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("ca").await;
+    let (b, bid) = s.user("cb").await;
+    let (st, dm) = s.post("/users/@me/channels", &a, json!({"recipient_id": bid})).await;
+    assert_eq!(st, 200, "{dm}");
+    let dm = dm["id"].as_str().unwrap().to_string();
+
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    let ra = ga.identify(&a, MODERN_CAPS).await;
+    let mut gb = Gw::connect(&s, "v=9&encoding=json").await;
+    let rb = gb.identify(&b, MODERN_CAPS).await;
+    let (sa, sb) = (ra["session_id"].as_str().unwrap().to_string(), rb["session_id"].as_str().unwrap().to_string());
+
+    let (st, el) = s.get(&format!("/channels/{dm}/call"), &a).await;
+    assert_eq!((st, el["ringable"].clone()), (StatusCode::OK, json!(true)));
+
+    // A starts the call: a call message is posted and B is rung.
+    let (state_a, server_a) = dm_voice(&mut ga, &aid, Some(&dm)).await;
+    assert_eq!((state_a["channel_id"].clone(), state_a.get("guild_id").cloned().unwrap_or(Value::Null)), (json!(dm), Value::Null));
+    let server_a = server_a.unwrap();
+    assert_eq!(server_a["guild_id"], Value::Null);
+    assert_eq!(server_a["channel_id"], dm.as_str());
+    let msg = gb.wait("MESSAGE_CREATE").await;
+    assert_eq!((msg["type"].clone(), msg["call"]["participants"].clone()), (json!(3), json!([aid])));
+    assert_eq!(msg["call"]["ended_timestamp"], Value::Null);
+    let call = gb.wait("CALL_CREATE").await;
+    assert_eq!(call["channel_id"], dm.as_str());
+    assert_eq!(call["message_id"], msg["id"]);
+    assert_eq!(call["ringing"], json!([bid]));
+    assert_eq!(call["voice_states"][0]["user_id"], aid.as_str());
+
+    // B declines the ring, A rings again.
+    let (st, _) = s.req(reqwest::Method::POST, &format!("/channels/{dm}/call/stop-ringing"), Some(&b), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(gb.wait("CALL_UPDATE").await["ringing"], json!([]));
+    assert_eq!(ga.wait("CALL_UPDATE").await["ringing"], json!([]));
+    let (st, _) = s.req(reqwest::Method::POST, &format!("/channels/{dm}/call/ring"), Some(&a), Some(json!({"recipients": null}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(gb.wait("CALL_UPDATE").await["ringing"], json!([bid]));
+    assert_eq!(ga.wait("CALL_UPDATE").await["ringing"], json!([bid]));
+
+    // Asking for the call over the gateway (opcode 13) gets CALL_CREATE again.
+    gb.send(json!({"op": 13, "d": {"channel_id": dm}})).await;
+    assert_eq!(gb.wait("CALL_CREATE").await["ringing"], json!([bid]));
+    // A client that connects with AUTO_CALL_CONNECT is told about the call right after READY.
+    let mut gb2 = Gw::connect(&s, "v=9&encoding=json").await;
+    gb2.identify(&b, MODERN_CAPS | 1 << 12).await;
+    assert_eq!(gb2.wait("CALL_CREATE").await["channel_id"], dm.as_str());
+    drop(gb2);
+
+    // B picks up: the ring stops and both connect to the voice server.
+    let (_, server_b) = dm_voice(&mut gb, &bid, Some(&dm)).await;
+    assert_eq!(ga.wait("CALL_UPDATE").await["ringing"], json!([]));
+    let mut va = Vc::connect(&s, &server_a, &dm, &aid, &sa, dcb::voice::Mode::Aes256Gcm).await;
+    let mut vb = Vc::connect(&s, &server_b.unwrap(), &dm, &bid, &sb, dcb::voice::Mode::XChaCha20Poly1305).await;
+    assert_eq!(Vc::recv(&mut va.ws, 11).await["user_ids"], json!([bid]));
+    va.send_audio(1, b"hello in a dm", 0).await;
+    assert_eq!(vb.recv_audio(3000).await.expect("B hears A").1, b"hello in a dm");
+
+    // Both hang up; the call ends and its message says who took part.
+    let (left, _) = dm_voice(&mut ga, &aid, None).await;
+    assert_eq!(left["channel_id"], Value::Null);
+    assert_eq!(Vc::recv(&mut vb.ws, 13).await["user_id"], json!(aid));
+    dm_voice(&mut gb, &bid, None).await;
+    let ended = ga.wait("MESSAGE_UPDATE").await;
+    assert_eq!(ended["id"], msg["id"]);
+    assert_eq!(ended["call"]["participants"], json!([aid, bid]));
+    assert!(ended["call"]["ended_timestamp"].is_string());
+    assert_eq!(ga.wait("CALL_DELETE").await["channel_id"], dm.as_str());
+    let (st, _) = s.req(reqwest::Method::POST, &format!("/channels/{dm}/call/ring"), Some(&a), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, msgs) = s.get(&format!("/channels/{dm}/messages"), &b).await;
+    assert_eq!(msgs[0]["type"], 3);
+    assert!(msgs[0]["call"]["ended_timestamp"].is_string());
+}

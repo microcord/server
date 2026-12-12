@@ -42,6 +42,7 @@ pub mod op {
     pub const INVALID_SESSION: u64 = 9;
     pub const HELLO: u64 = 10;
     pub const HEARTBEAT_ACK: u64 = 11;
+    pub const REQUEST_CALL_CONNECT: u64 = 13;
     pub const GUILD_SUBSCRIPTIONS: u64 = 14;
     pub const GUILD_SUBSCRIPTIONS_BULK: u64 = 37;
 }
@@ -361,6 +362,19 @@ impl Conn {
                     tracing::debug!("voice state update refused: {e:?}");
                 }
             }
+            op::REQUEST_CALL_CONNECT => {
+                let s = self.session()?.clone();
+                if let Some(cid) = d.get("channel_id").and_then(id_of) {
+                    // Only a recipient sees the call.
+                    let call = match crate::api::channels::channel_access(&self.state, &cid.to_string(), s.user_id).await {
+                        Ok(_) => crate::api::calls::call_json(&self.state, cid).await.ok().flatten(),
+                        Err(_) => None,
+                    };
+                    if let Some(c) = call {
+                        s.push("CALL_CREATE", c, self.state.cfg.gateway.resume_buffer).await;
+                    }
+                }
+            }
             op::REQUEST_GUILD_MEMBERS => {
                 let s = self.session()?.clone();
                 request_members(&self.state, &s, &d).await;
@@ -434,6 +448,11 @@ impl Conn {
         sess.push("READY", built.ready, cap).await;
         if let Some(s) = built.supplemental {
             sess.push("READY_SUPPLEMENTAL", s, cap).await;
+        }
+        if caps.has(Caps::AUTO_CALL_CONNECT) {
+            for c in crate::api::calls::calls_for_user(&self.state, user.id).await.unwrap_or_default() {
+                sess.push("CALL_CREATE", c, cap).await;
+            }
         }
         self.state.gateway.sessions.insert(session_id, sess.clone());
         self.state.gateway.presences.connect(user.id, &status, activities);

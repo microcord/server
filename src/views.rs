@@ -111,6 +111,9 @@ pub async fn messages_json(state: &State, msgs: &[MessageRow]) -> ApiResult<Vec<
         if m.kind == 19 || m.kind == 21 {
             v["referenced_message"] = referenced(state, m).await?;
         }
+        if m.kind == 3 {
+            v["call"] = crate::api::calls::message_call(state, m.id).await?;
+        }
         if m.flags & crate::api::threads::HAS_THREAD != 0 {
             if let Some(t) = crate::db::channel(&state.db, m.id).await?.filter(|t| crate::models::channel_type::is_thread(t.kind)) {
                 v["thread"] = t.json(true);

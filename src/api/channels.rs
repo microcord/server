@@ -276,6 +276,7 @@ async fn delete_channel(AxState(state): AxState<State>, Auth(me): Auth,
 }
 
 async fn leave_group(state: &State, a: &Access, user_id: i64) -> ApiResult<()> {
+    super::calls::recipient_removed(state, a.ch.id, user_id).await?;
     sqlx::query("DELETE FROM channel_recipients WHERE channel_id = $1 AND user_id = $2").bind(a.ch.id).bind(user_id).execute(&state.db).await?;
     let remaining: Vec<i64> = a.recipients.iter().copied().filter(|r| *r != user_id).collect();
     let users = crate::db::users(&state.db, &a.recipients).await?;

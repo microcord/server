@@ -172,8 +172,7 @@ fn id_of(v: &Value) -> Option<i64> {
 /// Refusals are silent, as on Discord: the client just doesn't get the updates.
 pub async fn gateway_update(state: &State, user_id: i64, session_id: &str, d: &Value) -> ApiResult<()> {
     let Some(guild_id) = d.get("guild_id").and_then(id_of) else {
-        // Private calls aren't supported yet.
-        return Ok(());
+        return super::calls::gateway_update(state, user_id, session_id, d).await;
     };
     let old = row(state, guild_id, user_id).await?;
     let Some(channel_id) = d.get("channel_id").and_then(id_of) else {
@@ -232,6 +231,7 @@ pub async fn gateway_update(state: &State, user_id: i64, session_id: &str, d: &V
 
 /// A gateway session ended for good: its voice states go with it.
 pub async fn drop_session(state: &State, session_id: &str) -> ApiResult<()> {
+    super::calls::drop_session(state, session_id).await?;
     let rows: Vec<VoiceRow> = sqlx::query_as(&format!("{SELECT} WHERE v.session_id = $1")).bind(session_id).fetch_all(&state.db).await?;
     for r in rows {
         let gone = sqlx::query("DELETE FROM voice_states WHERE guild_id = $1 AND user_id = $2 AND session_id = $3")
