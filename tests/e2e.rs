@@ -57,6 +57,7 @@ async fn server_with(tweak: impl FnOnce(&mut dcb::config::Config)) -> Option<Ser
     cfg.gateway.heartbeat_interval_ms = 5000;
     cfg.rate_limits.enabled = false;
     cfg.embeds.allow_private_networks = true;
+    cfg.features.guild_features = vec!["VANITY_URL".into()];
     cfg.cdn.public_url = cdn.clone();
     cfg.cdn.local_path = std::env::temp_dir().join(format!("dcb-e2e-{}", rand_suffix())).to_string_lossy().into_owned();
     // Each in-process server is a separate "node", so give each its own snowflake worker id,
@@ -3900,4 +3901,60 @@ async fn automod_alert_actions_and_incidents() {
     assert!(g["incidents_data"]["raid_detected_at"].is_null(), "{g}");
     let (st, _) = s.post(&format!("/guilds/{gid}/auto-moderation/clear-mention-raid"), &a, json!({})).await;
     assert_eq!(st, 204);
+}
+
+#[tokio::test]
+async fn bulk_bans_guild_mfa_and_vanity_urls() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("bb_a").await;
+    let (b, b_id) = s.user("bb_b").await;
+    let (c, c_id) = s.user("bb_c").await;
+    let (d, _) = s.user("bb_d").await;
+    let (gid, general) = s.guild(&a).await;
+    for t in [&b, &c] {
+        s.join(&a, &general, t).await;
+    }
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, 0).await;
+
+    let (st, _) = s.post(&format!("/guilds/{gid}/bulk-ban"), &b, json!({"user_ids": [c_id]})).await;
+    assert_eq!(st, 403);
+    let (st, r) = s.post(&format!("/guilds/{gid}/bulk-ban"), &a, json!({"user_ids": [b_id, a_id, "1"]})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!((r["banned_users"].clone(), r["failed_users"].clone()), (json!([b_id]), json!([a_id, "1"])), "{r}");
+    let (st, e) = s.post(&format!("/guilds/{gid}/bulk-ban/v2"), &a, json!({"user_ids": [a_id]})).await;
+    assert_eq!((st.as_u16(), e["code"].clone()), (500, json!(500000)), "{e}");
+    let (st, _) = s.post(&format!("/guilds/{gid}/bulk-ban/v2"), &a, json!({"user_ids": [c_id, b_id]})).await;
+    assert_eq!(st, 204);
+    let up = ga.wait("GUILD_BULK_BAN_UPDATE").await;
+    assert_eq!((up["bulk_ban"]["banned_users"].clone(), up["bulk_ban"]["failed_users"].clone()), (json!([c_id]), json!([b_id])), "{up}");
+    let (st, _) = s.get(&format!("/guilds/{gid}/bans/{c_id}"), &a).await;
+    assert_eq!(st, 200);
+
+    // Turning on the 2FA requirement needs 2FA on the owner's account.
+    let (st, e) = s.post(&format!("/guilds/{gid}/mfa"), &a, json!({"level": 1})).await;
+    assert_eq!((st, e["code"].clone()), (StatusCode::FORBIDDEN, json!(60003)), "{e}");
+    let (st, r) = s.post(&format!("/guilds/{gid}/mfa"), &a, json!({"level": 0})).await;
+    assert_eq!((st, r), (StatusCode::OK, json!({"level": 0})));
+
+    // Vanity codes become invites; taken or malformed codes are refused.
+    let path = format!("/guilds/{gid}/vanity-url");
+    let (st, _) = s.req(M::PATCH, &path, Some(&a), Some(json!({"code": "a b"}))).await;
+    assert_eq!(st, 400);
+    let (st, r) = s.req(M::PATCH, &path, Some(&a), Some(json!({"code": "bb-vanity"}))).await;
+    assert_eq!((st, r["code"].clone()), (StatusCode::OK, json!("bb-vanity")), "{r}");
+    let gu = ga.wait("GUILD_UPDATE").await;
+    assert_eq!(gu["vanity_url_code"], "bb-vanity", "{gu}");
+    let (st, r) = s.post("/invites/bb-vanity", &d, json!({})).await;
+    assert_eq!(st, 200, "{r}");
+    let (_, g2) = s.post("/guilds", &d, json!({"name": "Other"})).await;
+    let (st, e) = s.req(M::PATCH, &format!("/guilds/{}/vanity-url", g2["id"].as_str().unwrap()), Some(&d), Some(json!({"code": "bb-vanity"}))).await;
+    assert_eq!((st, e["code"].clone()), (StatusCode::BAD_REQUEST, json!(50020)), "{e}");
+    let (_, v) = s.get(&path, &a).await;
+    assert_eq!((v["code"].clone(), v["uses"].clone()), (json!("bb-vanity"), json!(1)), "{v}");
+    let (st, r) = s.req(M::PATCH, &path, Some(&a), Some(json!({"code": null}))).await;
+    assert_eq!((st, r["code"].clone()), (StatusCode::OK, Value::Null));
+    let (st, _) = s.get("/invites/bb-vanity", &c).await;
+    assert_eq!(st, 404);
 }

@@ -33,6 +33,9 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/members/{user_id}/roles/{role_id}", put(add_member_role).delete(remove_member_role))
         .route("/guilds/{guild_id}/bans", get(list_bans))
         .route("/guilds/{guild_id}/bans/{user_id}", get(get_ban).put(ban).delete(unban))
+        .route("/guilds/{guild_id}/bulk-ban", post(bulk_ban))
+        .route("/guilds/{guild_id}/bulk-ban/v2", post(bulk_ban_v2))
+        .route("/guilds/{guild_id}/mfa", post(set_mfa_level))
         .route("/guilds/{guild_id}/invites", get(list_invites))
         .route("/guilds/{guild_id}/leave", delete(leave_alias))
 }
@@ -1174,27 +1177,122 @@ async fn ban(
     body: Option<Json<BanBody>>,
 ) -> ApiResult<Response> {
     let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
+    require_mfa(&g, &me)?;
     let uid = parse_id("user_id", &user_id)?;
     check_can_moderate(&state, &g, &ctx, me.id, uid, perm::BAN_MEMBERS).await?;
-    let user = crate::db::user(&state.db, uid).await?.ok_or_else(ApiError::unknown_user)?;
     let body = body.map(|b| b.0).unwrap_or_default();
     let delete_secs = body.delete_message_seconds.or(body.delete_message_days.map(|d| d * 86400)).unwrap_or(0).clamp(0, 604800);
+    ban_user(&state, g.id, me.id, uid, delete_secs, reason.as_deref()).await?;
+    Ok(no_content())
+}
+
+/// Guilds that require 2FA for moderation refuse moderators without it.
+fn require_mfa(g: &GuildRow, me: &UserRow) -> ApiResult<()> {
+    if g.mfa_level >= 1 && !me.mfa_enabled && !me.bot {
+        return Err(ApiError::coded(StatusCode::FORBIDDEN, 60003, "Two factor is required for this operation"));
+    }
+    Ok(())
+}
+
+/// Records a ban, removes the member and optionally their recent messages.
+async fn ban_user(state: &State, gid: i64, me: i64, uid: i64, delete_secs: i64, reason: Option<&str>) -> ApiResult<()> {
+    let user = crate::db::user(&state.db, uid).await?.ok_or_else(ApiError::unknown_user)?;
     sqlx::query("INSERT INTO bans (guild_id, user_id, reason) VALUES ($1,$2,$3) ON CONFLICT (guild_id, user_id) DO UPDATE SET reason = EXCLUDED.reason")
-        .bind(g.id)
+        .bind(gid)
         .bind(uid)
-        .bind(&reason)
+        .bind(reason)
         .execute(&state.db)
         .await?;
     if delete_secs > 0 {
         let since = crate::snowflake::from_timestamp_ms((chrono::Utc::now().timestamp_millis() - delete_secs * 1000).max(0) as u64);
-        sqlx::query("DELETE FROM messages WHERE guild_id = $1 AND author_id = $2 AND id >= $3").bind(g.id).bind(uid).bind(since).execute(&state.db).await?;
+        sqlx::query("DELETE FROM messages WHERE guild_id = $1 AND author_id = $2 AND id >= $3").bind(gid).bind(uid).bind(since).execute(&state.db).await?;
     }
-    if crate::db::member(&state.db, g.id, uid).await?.is_some() {
-        remove_member(&state, g.id, &user).await?;
+    if crate::db::member(&state.db, gid, uid).await?.is_some() {
+        remove_member(state, gid, &user).await?;
     }
-    state.dispatch_guild(g.id, "GUILD_BAN_ADD", json!({"guild_id": g.id.to_string(), "user": user.public_json()}));
-    super::audit::log(&state, g.id, me.id, 22, Some(uid), reason.as_deref(), json!([])).await;
+    state.dispatch_guild(gid, "GUILD_BAN_ADD", json!({"guild_id": gid.to_string(), "user": user.public_json()}));
+    super::audit::log(state, gid, me, 22, Some(uid), reason, json!([])).await;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct BulkBan {
+    user_ids: Vec<String>,
+    #[serde(default)]
+    delete_message_seconds: Option<i64>,
+}
+
+async fn run_bulk_ban(state: &State, me: &UserRow, guild_id: &str, reason: Option<&str>, b: BulkBan) -> ApiResult<(i64, Vec<String>, Vec<String>)> {
+    let (g, ctx) = guild_access(state, guild_id, me.id).await?;
+    require_mfa(&g, me)?;
+    require(&ctx, perm::BAN_MEMBERS | perm::MANAGE_GUILD)?;
+    if b.user_ids.is_empty() || b.user_ids.len() > 200 {
+        return Err(ApiError::field("user_ids", "BASE_TYPE_BAD_LENGTH", "Must be between 1 and 200 in length."));
+    }
+    let secs = b.delete_message_seconds.unwrap_or(0);
+    if !(0..=604800).contains(&secs) {
+        return Err(ApiError::field("delete_message_seconds", "NUMBER_TYPE_MAX", "int value should be between 0 and 604800."));
+    }
+    let (mut banned, mut failed) = (vec![], vec![]);
+    for raw in &b.user_ids {
+        let uid = parse_id("user_ids", raw)?;
+        let ok = check_can_moderate(state, &g, &ctx, me.id, uid, perm::BAN_MEMBERS).await.is_ok()
+            && !crate::db::is_banned(&state.db, g.id, uid).await?
+            && crate::db::user(&state.db, uid).await?.is_some();
+        if ok {
+            ban_user(state, g.id, me.id, uid, secs, reason).await?;
+            banned.push(uid.to_string());
+        } else {
+            failed.push(uid.to_string());
+        }
+    }
+    if banned.is_empty() {
+        return Err(ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, 500000, "Failed to ban users"));
+    }
+    Ok((g.id, banned, failed))
+}
+
+/// POST /guilds/{id}/bulk-ban: the older form that answers with the result.
+async fn bulk_ban(AxState(state): AxState<State>, Auth(me): Auth, AuditReason(reason): AuditReason, Path(guild_id): Path<String>, Json(b): Json<BulkBan>) -> ApiResult<Json<Value>> {
+    let (_, banned, failed) = run_bulk_ban(&state, &me, &guild_id, reason.as_deref(), b).await?;
+    Ok(Json(json!({"banned_users": banned, "failed_users": failed})))
+}
+
+/// POST /guilds/{id}/bulk-ban/v2: the result arrives as GUILD_BULK_BAN_UPDATE.
+async fn bulk_ban_v2(AxState(state): AxState<State>, Auth(me): Auth, AuditReason(reason): AuditReason, Path(guild_id): Path<String>, Json(b): Json<BulkBan>) -> ApiResult<Response> {
+    if b.user_ids.len() == 1 && b.user_ids[0] == me.id.to_string() {
+        return Err(ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, 500000, "Failed to ban users"));
+    }
+    let (gid, banned, failed) = run_bulk_ban(&state, &me, &guild_id, reason.as_deref(), b).await?;
+    state.dispatch_user(me.id, "GUILD_BULK_BAN_UPDATE", json!({"guild_id": gid.to_string(), "bulk_ban": {"banned_users": banned, "failed_users": failed}}));
     Ok(no_content())
+}
+
+#[derive(Deserialize)]
+struct MfaBody {
+    level: i16,
+}
+
+/// POST /guilds/{id}/mfa: the owner turns the moderation 2FA requirement on or off.
+async fn set_mfa_level(AxState(state): AxState<State>, Auth(me): Auth, AuditReason(reason): AuditReason, Path(guild_id): Path<String>, Json(b): Json<MfaBody>) -> ApiResult<Json<Value>> {
+    let (g, _) = guild_access(&state, &guild_id, me.id).await?;
+    if g.owner_id != me.id {
+        return Err(ApiError::missing_permissions());
+    }
+    if !(0..=1).contains(&b.level) {
+        return Err(ApiError::field("level", "BASE_TYPE_CHOICES", "Value must be one of (0, 1)."));
+    }
+    if b.level == 1 && !me.mfa_enabled {
+        return Err(ApiError::coded(StatusCode::FORBIDDEN, 60003, "Two factor is required for this operation"));
+    }
+    if g.mfa_level != b.level {
+        sqlx::query("UPDATE guilds SET mfa_level = $2 WHERE id = $1").bind(g.id).bind(b.level).execute(&state.db).await?;
+        crate::db::bump_guild_version(&state.db, g.id).await?;
+        let payload = guild_update_payload(&state, g.id).await?;
+        state.dispatch_guild(g.id, "GUILD_UPDATE", payload);
+        super::audit::log(&state, g.id, me.id, 1, Some(g.id), reason.as_deref(), json!([{"key": "mfa_level", "old_value": g.mfa_level, "new_value": b.level}])).await;
+    }
+    Ok(Json(json!({"level": b.level})))
 }
 
 async fn unban(

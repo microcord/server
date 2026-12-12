@@ -30,7 +30,7 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/member-verification", get(get_verification).patch(patch_verification))
         .route("/guilds/{guild_id}/widget", get(get_widget).patch(patch_widget))
         .route("/guilds/{guild_id}/widget.json", get(widget_json))
-        .route("/guilds/{guild_id}/vanity-url", get(vanity))
+        .route("/guilds/{guild_id}/vanity-url", get(vanity).patch(set_vanity))
         .route("/guilds/{guild_id}/prune", get(prune_count).post(prune))
         .route("/guilds/{guild_id}/preview", get(preview))
         .route("/guilds/{guild_id}/basic", get(basic))
@@ -335,6 +335,69 @@ async fn vanity(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): 
         None => 0,
     };
     Ok(Json(json!({"code": g.vanity_url_code, "uses": uses})))
+}
+
+#[derive(Deserialize)]
+struct VanityBody {
+    code: Option<String>,
+}
+
+/// PATCH /guilds/{id}/vanity-url: needs the VANITY_URL feature (from the guild or
+/// `features.guild_features`); without it the code can only be cleared.
+async fn set_vanity(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>, Json(b): Json<VanityBody>) -> ApiResult<Json<Value>> {
+    let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
+    if !ctx.has(perm::MANAGE_GUILD | perm::CREATE_INSTANT_INVITE) {
+        return Err(ApiError::missing_permissions());
+    }
+    let has = |f: &str| g.features.iter().chain(state.cfg.features.guild_features.iter()).any(|x| x == f);
+    let code = b.code.filter(|c| !c.is_empty());
+    if code.is_some() && !has("VANITY_URL") {
+        return Err(ApiError::missing_permissions());
+    }
+    if let Some(c) = &code {
+        let valid = (2..=25).contains(&c.chars().count()) && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-');
+        if !valid {
+            return Err(ApiError::field("code", "INVALID_VANITY_URL", "Invalid vanity URL code."));
+        }
+    }
+    if code == g.vanity_url_code {
+        return vanity(AxState(state), Auth(me), Path(guild_id)).await;
+    }
+    let mut tx = state.db.begin().await?;
+    if let Some(old) = &g.vanity_url_code {
+        sqlx::query("DELETE FROM invites WHERE code = $1 AND guild_id = $2").bind(old).bind(g.id).execute(&mut *tx).await?;
+    }
+    if let Some(c) = &code {
+        // The invite lands in the rules, system or first text channel.
+        let channel: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM channels WHERE guild_id = $1 AND type IN (0, 5)
+             ORDER BY (id = $2) DESC, (id = $3) DESC, position, id LIMIT 1",
+        )
+        .bind(g.id)
+        .bind(g.rules_channel_id.unwrap_or(0))
+        .bind(g.system_channel_id.unwrap_or(0))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let channel = channel.ok_or_else(ApiError::unknown_channel)?;
+        let taken = sqlx::query("INSERT INTO invites (code, guild_id, channel_id, inviter_id, max_age, max_uses) VALUES ($1,$2,$3,NULL,0,0) ON CONFLICT (code) DO NOTHING")
+            .bind(c)
+            .bind(g.id)
+            .bind(channel)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 0;
+        if taken {
+            return Err(ApiError::coded(axum::http::StatusCode::BAD_REQUEST, 50020, "Invite code is either invalid or taken."));
+        }
+    }
+    sqlx::query("UPDATE guilds SET vanity_url_code = $2 WHERE id = $1").bind(g.id).bind(&code).execute(&mut *tx).await?;
+    tx.commit().await?;
+    crate::db::bump_guild_version(&state.db, g.id).await?;
+    let payload = super::guilds::guild_update_payload(&state, g.id).await?;
+    state.dispatch_guild(g.id, "GUILD_UPDATE", payload);
+    super::audit::log(&state, g.id, me.id, 1, Some(g.id), None, json!([{"key": "vanity_url_code", "old_value": g.vanity_url_code, "new_value": code}])).await;
+    Ok(Json(json!({"code": code, "uses": 0})))
 }
 
 #[derive(Deserialize)]
