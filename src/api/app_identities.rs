@@ -33,15 +33,7 @@ fn identity(user_id: i64, external: &str) -> Value {
 
 /// Whether the user uses the app, as the docs require before a bot may see their identities.
 async fn uses_app(state: &State, app_id: i64, uid: i64) -> ApiResult<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM oauth2_grants WHERE application_id = $1 AND user_id = $2)
-             OR EXISTS (SELECT 1 FROM application_installs WHERE application_id = $1 AND kind = 1 AND target_id = $2)
-             OR EXISTS (SELECT 1 FROM provisional_accounts WHERE application_id = $1 AND user_id = $2)",
-    )
-    .bind(app_id)
-    .bind(uid)
-    .fetch_one(&state.db)
-    .await?)
+    super::applications::user_uses_app(state, app_id, uid).await
 }
 
 async fn player(state: &State, app_id: i64, user_id: &str) -> ApiResult<i64> {

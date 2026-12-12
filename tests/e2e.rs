@@ -7012,12 +7012,47 @@ async fn invites_for_chosen_users_and_with_roles() {
 }
 
 #[tokio::test]
+async fn role_invites_stop_giving_roles_the_creator_lost() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("rinv_a").await;
+    let (b, b_id) = s.user("rinv_b").await;
+    let (c, c_id) = s.user("rinv_c").await;
+    let (gid, cid) = s.guild(&a).await;
+    let (_, guests) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "guests"})).await;
+    let guests = guests["id"].as_str().unwrap().to_string();
+    let (_, mods) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "mods", "permissions": (1u64 << 28).to_string()})).await;
+    let mods = mods["id"].as_str().unwrap().to_string();
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/roles"), Some(&a), Some(json!([{"id": guests, "position": 1}, {"id": mods, "position": 2}]))).await;
+    assert_eq!(st, 200);
+    let (_, plain) = s.post(&format!("/channels/{cid}/invites"), &a, json!({})).await;
+    let (st, _) = s.post(&format!("/invites/{}", plain["code"].as_str().unwrap()), &b, json!({})).await;
+    assert_eq!(st, 200);
+    let (st, _) = s.req(M::PUT, &format!("/guilds/{gid}/members/{b_id}/roles/{mods}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+
+    let too_many: Vec<String> = (0..251).map(|_| guests.clone()).collect();
+    let (st, _) = s.post(&format!("/channels/{cid}/invites"), &b, json!({"role_ids": too_many})).await;
+    assert_eq!(st, 400);
+    let (st, inv) = s.post(&format!("/channels/{cid}/invites"), &b, json!({"role_ids": [guests]})).await;
+    assert_eq!(st, 200, "{inv}");
+
+    // b loses MANAGE_ROLES: the invite still lets people in, but gives no roles.
+    let (st, _) = s.req(M::DELETE, &format!("/guilds/{gid}/members/{b_id}/roles/{mods}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, v) = s.post(&format!("/invites/{}", inv["code"].as_str().unwrap()), &c, json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    let (_, m) = s.get(&format!("/guilds/{gid}/members/{c_id}"), &a).await;
+    assert_eq!(m["roles"], json!([]), "{m}");
+}
+
+#[tokio::test]
 async fn app_skus_and_test_entitlements() {
     use reqwest::Method as M;
     let Some(s) = server().await else { return };
     let (a, _) = s.user("ent_a").await;
     let (b, b_id) = s.user("ent_b").await;
-    let (c, _) = s.user("ent_c").await;
+    let (c, c_id) = s.user("ent_c").await;
     let (bot, app_id) = s.app_bot(&a, "Premium Bot").await;
     let mut gw = Gw::connect(&s, "v=9").await;
     gw.identify(&b, 0).await;
@@ -7034,6 +7069,12 @@ async fn app_skus_and_test_entitlements() {
     assert_eq!(st, 404);
 
     let base = format!("/applications/{app_id}/entitlements");
+    // Only someone who uses the app can be given one: the grant is announced to them.
+    let (st, _) = s.post(&base, &a, json!({"sku_id": sku_id, "owner_id": c_id, "owner_type": 2})).await;
+    assert_eq!(st, 404);
+    let (st, _) = s.post(&base, &a, json!({"sku_id": sku_id, "owner_id": b_id, "owner_type": 2})).await;
+    assert_eq!(st, 404);
+    oauth_token(&s, &a, &app_id, &b, "identify").await;
     let (st, v) = s.post(&base, &a, json!({"sku_id": "1", "owner_id": b_id, "owner_type": 2})).await;
     assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10032)));
     let (st, e) = s.post(&base, &a, json!({"sku_id": sku_id, "owner_id": b_id, "owner_type": 2})).await;

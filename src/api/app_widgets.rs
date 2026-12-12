@@ -529,15 +529,7 @@ async fn patch_profile(
     check_external_id(&external_user_id)?;
     crate::db::user(&state.db, uid).await?.filter(|u| !u.deleted).ok_or_else(ApiError::unknown_user)?;
     // Only for people who use the app: an identity shows on their public profile.
-    let uses_app: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM oauth2_grants WHERE application_id = $1 AND user_id = $2)
-             OR EXISTS (SELECT 1 FROM application_installs WHERE application_id = $1 AND kind = 1 AND target_id = $2)
-             OR EXISTS (SELECT 1 FROM provisional_accounts WHERE application_id = $1 AND user_id = $2)",
-    )
-    .bind(app_id)
-    .bind(uid)
-    .fetch_one(&state.db)
-    .await?;
+    let uses_app = super::applications::user_uses_app(&state, app_id, uid).await?;
     if !uses_app {
         return Err(ApiError::unknown_user());
     }

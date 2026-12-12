@@ -558,6 +558,9 @@ async fn invite_roles(state: &State, gid: i64, ctx: Option<&PermContext>, ids: &
     if ids.is_empty() {
         return Ok(vec![]);
     }
+    if ids.len() > 250 {
+        return Err(ApiError::field("role_ids", "BASE_TYPE_MAX_LENGTH", "Must be 250 or fewer in length."));
+    }
     let ctx = ctx.ok_or_else(ApiError::missing_permissions)?;
     if !ctx.has(perm::MANAGE_ROLES) {
         return Err(ApiError::missing_permissions());

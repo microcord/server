@@ -114,6 +114,10 @@ async fn put_role_connection(
                 Value::Bool(x) => (if *x { "1" } else { "0" }).into(),
                 other => other.to_string(),
             };
+            if s.chars().count() > 100 {
+                errs.add(&format!("metadata.{k}"), "BASE_TYPE_BAD_LENGTH", "Must be between 0 and 100 in length.");
+                continue;
+            }
             meta.insert(k.clone(), Value::String(s));
         }
     }

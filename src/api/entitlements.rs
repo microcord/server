@@ -272,6 +272,9 @@ struct TestBody {
     owner_type: i64,
 }
 
+/// Test grants an application may hold at once.
+const MAX_TEST_ENTITLEMENTS: i64 = 1000;
+
 async fn create_test(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>, Json(b): Json<TestBody>) -> ApiResult<Json<Value>> {
     let app = managed_app(&state, &me, &application_id).await?;
     let sku_id = parse_id("sku_id", &b.sku_id)?;
@@ -280,17 +283,34 @@ async fn create_test(AxState(state): AxState<State>, Auth(me): Auth, Path(applic
     if !known {
         return Err(unknown_sku());
     }
+    // Only for a guild the app is in, or a user who uses it: the grant is announced to
+    // them, so any id would let an app send events to strangers.
     let (user_id, guild_id) = match b.owner_type {
         1 => {
             crate::db::guild(&state.db, owner).await?.ok_or_else(ApiError::unknown_guild)?;
+            if !super::applications::app_in_guild(&state, &app, owner).await? {
+                return Err(ApiError::unknown_guild());
+            }
             (None, Some(owner))
         }
         2 => {
             crate::db::user(&state.db, owner).await?.filter(|u| !u.deleted).ok_or_else(ApiError::unknown_user)?;
+            if !super::applications::user_uses_app(&state, app.id, owner).await? {
+                return Err(ApiError::unknown_user());
+            }
             (Some(owner), None)
         }
         _ => return Err(ApiError::field("owner_type", "BASE_TYPE_CHOICES", "Value must be one of {1, 2}.")),
     };
+    state.ratelimit.enforce("test_entitlement", &app.id.to_string(), 60, std::time::Duration::from_secs(60)).await?;
+    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM entitlements WHERE application_id = $1 AND type = $2 AND NOT deleted")
+        .bind(app.id)
+        .bind(TEST_MODE_PURCHASE)
+        .fetch_one(&state.db)
+        .await?;
+    if live >= MAX_TEST_ENTITLEMENTS {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 30000, format!("Maximum number of test entitlements reached ({MAX_TEST_ENTITLEMENTS})")));
+    }
     let e = sqlx::query_as::<_, EntitlementRow>(&format!(
         "INSERT INTO entitlements (id, application_id, sku_id, user_id, guild_id, type) VALUES ($1,$2,$3,$4,$5,$6) RETURNING {ENT_COLUMNS}"
     ))

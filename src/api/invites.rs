@@ -138,8 +138,24 @@ pub async fn join_with_invite(state: &State, user_id: i64, inv: &InviteRow) -> A
             );
         }
         post_join_message(state, gid, user_id).await?;
-        // Roles the invite gives, if they still exist and still aren't managed.
-        let (_, role_ids, _) = super::invite_targets::extras(state, &inv.code).await?;
+        // Roles the invite gives, if they still exist, still aren't managed, and the
+        // invite's creator could still give them today (still a member with MANAGE_ROLES,
+        // the role still below their highest and granting nothing they lack).
+        let (_, mut role_ids, _) = super::invite_targets::extras(state, &inv.code).await?;
+        if !role_ids.is_empty() {
+            let creator = match inv.inviter_id {
+                Some(uid) => crate::db::perm_context(&state.db, gid, uid).await?,
+                None => None,
+            };
+            match creator {
+                Some(ctx) if ctx.has(crate::permissions::MANAGE_ROLES) => {
+                    let roles = crate::db::roles(&state.db, gid).await?;
+                    let (top, base) = (ctx.top_position(&roles), ctx.base());
+                    role_ids.retain(|id| roles.iter().any(|r| r.id == *id && r.position < top && (r.permissions as u64) & !base == 0));
+                }
+                _ => role_ids.clear(),
+            }
+        }
         if !role_ids.is_empty() {
             let r = sqlx::query(
                 "UPDATE members SET roles = ARRAY(SELECT DISTINCT x FROM unnest(roles || ARRAY(SELECT id FROM roles WHERE guild_id = $1 AND id = ANY($3) AND id <> $1 AND NOT managed)) x)

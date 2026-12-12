@@ -1711,3 +1711,29 @@ pub async fn ready_application(state: &State, bot_id: i64) -> Option<Value> {
     Some(json!({"id": a.id.to_string(), "flags": a.flags}))
 }
 
+/// Whether the user uses the app: authorized it, installed it to their account, or
+/// has a provisional account through it.
+pub(crate) async fn user_uses_app(state: &State, app_id: i64, uid: i64) -> ApiResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM oauth2_grants WHERE application_id = $1 AND user_id = $2)
+             OR EXISTS (SELECT 1 FROM application_installs WHERE application_id = $1 AND kind = 1 AND target_id = $2)
+             OR EXISTS (SELECT 1 FROM provisional_accounts WHERE application_id = $1 AND user_id = $2)",
+    )
+    .bind(app_id)
+    .bind(uid)
+    .fetch_one(&state.db)
+    .await?)
+}
+
+/// Whether the app is in the guild: installed there, or its bot is a member.
+pub(crate) async fn app_in_guild(state: &State, app: &AppRow, guild_id: i64) -> ApiResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM application_installs WHERE application_id = $1 AND kind = 0 AND target_id = $2)
+             OR EXISTS (SELECT 1 FROM members WHERE guild_id = $2 AND user_id = $3)",
+    )
+    .bind(app.id)
+    .bind(guild_id)
+    .bind(app.bot_user_id.unwrap_or(-1))
+    .fetch_one(&state.db)
+    .await?)
+}

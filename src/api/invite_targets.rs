@@ -120,6 +120,9 @@ async fn list(AxState(state): AxState<State>, Auth(me): Auth, Path(code): Path<S
     Ok(([(header::CONTENT_TYPE, "text/csv; charset=utf-8")], csv).into_response())
 }
 
+/// Bad lines reported at most, so a large bad file doesn't make a huge answer.
+const MAX_CSV_ERRORS: usize = 50;
+
 /// Reads a CSV of user ids: an optional `user_id` header, one id per line. Every bad
 /// line is reported the way Discord does.
 pub fn parse_csv(text: &str) -> Result<Vec<i64>, Vec<String>> {
@@ -128,6 +131,9 @@ pub fn parse_csv(text: &str) -> Result<Vec<i64>, Vec<String>> {
         let cell = line.split(',').next().unwrap_or("").trim().trim_matches('"');
         if cell.is_empty() || (i == 0 && cell.eq_ignore_ascii_case("user_id")) {
             continue;
+        }
+        if errs.len() >= MAX_CSV_ERRORS {
+            break;
         }
         if !cell.bytes().all(|b| b.is_ascii_digit()) {
             errs.push(format!("Line {}: invalid user ID format", i + 1));
