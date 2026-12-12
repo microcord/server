@@ -186,6 +186,26 @@ pub fn parse_id(field: &str, s: &str) -> Result<i64, ApiError> {
         .ok_or_else(|| ApiError::field(field, "NUMBER_TYPE_COERCE", format!("Value \"{s}\" is not snowflake.")))
 }
 
+/// Reads a snowflake from a JSON body field, given as a string or a number.
+/// Missing or null is `None`; anything else that isn't a snowflake is a form error.
+pub fn json_id(field: &str, v: &serde_json::Value) -> Result<Option<i64>, ApiError> {
+    use serde_json::Value;
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) => parse_id(field, s).map(Some),
+        Value::Number(n) => match n.as_i64().filter(|n| *n >= 0) {
+            Some(n) => Ok(Some(n)),
+            None => Err(ApiError::field(field, "NUMBER_TYPE_COERCE", format!("Value \"{n}\" is not snowflake."))),
+        },
+        other => Err(ApiError::field(field, "NUMBER_TYPE_COERCE", format!("Value \"{other}\" is not snowflake."))),
+    }
+}
+
+/// Like `json_id`, for a field that must be there.
+pub fn json_id_required(field: &str, v: &serde_json::Value) -> Result<i64, ApiError> {
+    json_id(field, v)?.ok_or_else(|| ApiError::field(field, "BASE_TYPE_REQUIRED", "This field is required"))
+}
+
 fn routes() -> Router<State> {
     Router::new()
         .merge(auth::routes())

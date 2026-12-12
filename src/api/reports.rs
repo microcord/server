@@ -57,13 +57,7 @@ async fn save(state: &State, reporter: Option<i64>, email: Option<&str>, kind: &
 }
 
 fn opt_id(v: &Value, field: &str) -> ApiResult<Option<i64>> {
-    match v.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(x) => {
-            let s = x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string());
-            parse_id(field, &s).map(Some)
-        }
-    }
+    super::json_id(field, &v[field])
 }
 
 fn need(v: Option<i64>, field: &str) -> ApiResult<i64> {

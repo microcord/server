@@ -288,13 +288,6 @@ fn int(field: &str, v: &Value, min: i64, max: i64) -> ApiResult<Option<i64>> {
     Ok(Some(n))
 }
 
-fn snowflake(field: &str, v: &Value) -> ApiResult<i64> {
-    match v {
-        Value::String(s) => parse_id(field, s),
-        Value::Number(n) => n.as_i64().filter(|n| *n >= 0).ok_or_else(|| ApiError::field(field, "NUMBER_TYPE_COERCE", format!("Value \"{n}\" is not snowflake."))),
-        _ => Err(ApiError::field(field, "BASE_TYPE_REQUIRED", "This field is required")),
-    }
-}
 
 struct MemberIn {
     id: i64,
@@ -317,7 +310,7 @@ fn member_list(field: &str, v: &Value, min: usize, max: usize) -> ApiResult<Vec<
         .map(|(i, m)| {
             let p = if field.is_empty() { i.to_string() } else { format!("{field}.{i}") };
             Ok(MemberIn {
-                id: snowflake(&format!("{p}.id"), &m["id"])?,
+                id: super::json_id_required(&format!("{p}.id"), &m["id"])?,
                 metadata: metadata(&format!("{p}.metadata"), &m["metadata"], 25, 1024)?,
                 flags: int(&format!("{p}.flags"), &m["flags"], 0, 1)?.unwrap_or(0) as i32,
                 remove: m["remove_member"].as_bool().unwrap_or(false),
@@ -561,7 +554,7 @@ async fn link_channel(AxState(state): AxState<State>, caller: Caller, Path(lobby
     if !c.owner && c.member.is_none_or(|f| f & CAN_LINK_LOBBY == 0) {
         return Err(ApiError::missing_permissions());
     }
-    let channel = if body["channel_id"].is_null() { None } else { Some(snowflake("channel_id", &body["channel_id"])?) };
+    let channel = if body["channel_id"].is_null() { None } else { Some(super::json_id_required("channel_id", &body["channel_id"])?) };
     if let Some(cid) = channel {
         let a = channel_access(&state, &cid.to_string(), caller.me.id).await?;
         a.require(perm::MANAGE_CHANNELS)?;

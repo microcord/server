@@ -287,11 +287,7 @@ fn str_list(v: &Value, key: &str) -> Vec<String> {
 }
 
 fn opt_id(v: &Value, key: &str) -> ApiResult<Option<i64>> {
-    match &v[key] {
-        Value::String(s) => parse_id(key, s).map(Some),
-        Value::Number(n) => Ok(n.as_i64()),
-        _ => Ok(None),
-    }
+    super::json_id(key, &v[key])
 }
 
 /// One tab's query, from the JSON form the tabs endpoints take.
