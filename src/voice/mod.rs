@@ -188,6 +188,21 @@ impl VoiceServer {
         }
     }
 
+    /// Disconnects this user's connection to one room, if there is one.
+    pub fn leave_room(self: &Arc<Self>, channel_id: i64, user_id: i64) {
+        let Some(p) = self.rooms.get(&channel_id).and_then(|r| r.get(&user_id).cloned()) else { return };
+        p.conn.store(0, Ordering::SeqCst);
+        if let Some(tx) = p.out.lock().unwrap().take() {
+            let _ = tx.send(Out::Close(close::DISCONNECTED, "Disconnected"));
+        }
+        if self.remove(&p) {
+            for o in self.others(&p) {
+                o.send(op::CLIENT_DISCONNECT, json!({"user_id": p.user_id.to_string()}));
+            }
+            self.dave_leave(&p);
+        }
+    }
+
     fn find_session(&self, session_id: &str) -> Option<Arc<Peer>> {
         self.rooms.iter().find_map(|r| r.values().find(|p| p.session_id == session_id).cloned())
     }
@@ -227,10 +242,19 @@ async fn watch_states(server: Arc<VoiceServer>) {
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(_) => return,
         };
+        let d = &ev.data;
+        if ev.name == crate::api::streams::LEFT_STREAM {
+            // People who stopped watching (or whose stream ended) leave its room.
+            let room = d.get("rtc_channel_id").and_then(id_of).unwrap_or(0);
+            let users: Vec<i64> = d.get("user_ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(id_of).collect()).unwrap_or_default();
+            for u in users {
+                server.leave_room(room, u);
+            }
+            continue;
+        }
         if ev.name != "VOICE_STATE_UPDATE" {
             continue;
         }
-        let d = &ev.data;
         let Some(user_id) = d.get("user_id").and_then(id_of) else { continue };
         server.kick_stale(d.get("guild_id").and_then(id_of), user_id, d.get("channel_id").and_then(id_of), d.get("session_id").and_then(|v| v.as_str()));
     }
@@ -291,6 +315,7 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
     let _ = tx.send(Out::Op(op::HELLO, json!({"v": version, "heartbeat_interval": interval})));
     let mut conn = Conn { id: server.next_conn.fetch_add(1, Ordering::SeqCst), server, tx, peer: None };
     let timeout = Duration::from_millis(interval * 2 + 5_000);
+    let mut leaving = false;
     loop {
         let msg = match tokio::time::timeout(timeout, stream.next()).await {
             Err(_) => {
@@ -319,7 +344,11 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
                 }
                 continue;
             }
-            Message::Close(_) => break,
+            // A normal close means the client left: no resume to wait for.
+            Message::Close(f) => {
+                leaving = f.is_some_and(|f| f.code == 1000 || f.code == 1001);
+                break;
+            }
             _ => continue,
         };
         if let Err((code, reason)) = conn.on_payload(v).await {
@@ -335,7 +364,9 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
             let server = conn.server.clone();
             let id = conn.id;
             tokio::spawn(async move {
-                tokio::time::sleep(RESUME_GRACE).await;
+                if !leaving {
+                    tokio::time::sleep(RESUME_GRACE).await;
+                }
                 if p.conn.load(Ordering::SeqCst) == id && server.remove(&p) {
                     for o in server.others(&p) {
                         o.send(op::CLIENT_DISCONNECT, json!({"user_id": p.user_id.to_string()}));

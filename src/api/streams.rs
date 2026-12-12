@@ -115,6 +115,20 @@ fn server_update(state: &State, s: &StreamRow, user_id: i64, session_id: &str) {
     );
 }
 
+/// Internal event: these users left a stream, so their connections to its
+/// voice room close (the voice server may be another process).
+pub const LEFT_STREAM: &str = "__LEFT_STREAM";
+
+fn left(state: &State, s: &StreamRow, users: &[i64]) {
+    if !users.is_empty() {
+        state.bus.publish(crate::bus::Event::new(
+            crate::bus::Target::nobody(),
+            LEFT_STREAM,
+            json!({"rtc_channel_id": s.rtc_channel_id.to_string(), "user_ids": users.iter().map(|u| u.to_string()).collect::<Vec<_>>()}),
+        ));
+    }
+}
+
 fn deleted(state: &State, users: Vec<i64>, key: &str, reason: &str) {
     state.dispatch(Target::Users(users), "STREAM_DELETE", json!({"stream_key": key, "reason": reason}));
 }
@@ -269,6 +283,9 @@ async fn end(state: &State, s: &StreamRow, reason: &str) -> ApiResult<()> {
     if gone.rows_affected() > 0 {
         deleted(state, vec![s.owner_id], &s.stream_key, reason);
         deleted(state, s.viewer_ids.clone(), &s.stream_key, "stream_ended");
+        let mut everyone = s.viewer_ids.clone();
+        everyone.push(s.owner_id);
+        left(state, s, &everyone);
     }
     Ok(())
 }
@@ -281,6 +298,7 @@ async fn stop_watching(state: &State, s: &StreamRow, user_id: i64) -> ApiResult<
         .fetch_optional(&state.db)
         .await?
         .unwrap_or_default();
+    left(state, &s, &[user_id]);
     state.dispatch(Target::Users(s.everyone()), "STREAM_UPDATE", s.json(false));
     Ok(())
 }

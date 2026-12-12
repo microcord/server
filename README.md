@@ -221,8 +221,13 @@ without DAVE joins, the room falls back to transport encryption; when the last o
 it goes back to DAVE. `scripts/compat/dpy_dave.py` checks all of this with discord.py and
 the davey library: groups growing, shrinking, falling back and starting over.
 
-Not yet: RTCP passthrough, and DAVE for Go Live viewers has not been tested.
-`scripts/compat/dpy_voice.py`
+Go Live rooms run the same exchange; the e2e test `dave_go_live_with_openmls` builds a
+stream's group with OpenMLS clients as viewers arrive and leave.
+
+RTCP is relayed too: keyframe and retransmission requests (PLI, FIR, NACK) go to whoever
+sends the stream they name, and every client gets receiver reports for what it sends
+(loss and jitter, every `voice.rtcp_report_interval_ms`). The 8-byte UDP keepalive
+ping is answered. `scripts/compat/dpy_voice.py`
 checks that two discord.py clients can join a channel and hear each other.
 
 ## Tests

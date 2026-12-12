@@ -671,6 +671,7 @@ impl VoiceServer {
     fn commit(&self, g: &mut Group, peers: &Peers, user: i64, body: &[u8], out: &mut Outbox) -> Res<()> {
         let c = parse_commit(body)?;
         if c.group_id != g.group_id || c.epoch != g.epoch {
+            tracing::debug!(commit_epoch = c.epoch, epoch = g.epoch, "stale commit");
             return Err("commit is for another group or epoch");
         }
         if c.inline || c.refs.is_empty() {

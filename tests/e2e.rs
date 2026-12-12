@@ -1572,11 +1572,16 @@ impl Vc {
     }
 
     async fn connect(s: &Server, server_update: &Value, gid: &str, uid: &str, session: &str, mode: dcb::voice::Mode) -> Vc {
+        Vc::connect_dave(s, server_update, gid, uid, session, mode, 0).await
+    }
+
+    /// Like `connect`, offering DAVE up to `dave` (the room's version must match).
+    async fn connect_dave(s: &Server, server_update: &Value, gid: &str, uid: &str, session: &str, mode: dcb::voice::Mode, dave: u64) -> Vc {
         assert_eq!(server_update["endpoint"], s.voice);
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/?v=8", s.voice)).await.unwrap();
         let hello = Vc::recv(&mut ws, 8).await;
         assert!(hello["heartbeat_interval"].as_u64().unwrap() > 0);
-        let ident = json!({"op": 0, "d": {"server_id": gid, "user_id": uid, "session_id": session, "token": server_update["token"], "max_dave_protocol_version": 0}});
+        let ident = json!({"op": 0, "d": {"server_id": gid, "user_id": uid, "session_id": session, "token": server_update["token"], "max_dave_protocol_version": dave}});
         ws.send(Message::Text(ident.to_string().into())).await.unwrap();
         let ready = Vc::recv(&mut ws, 2).await;
         let ssrc = ready["ssrc"].as_u64().unwrap() as u32;
@@ -1603,7 +1608,7 @@ impl Vc {
         ws.send(Message::Text(select.to_string().into())).await.unwrap();
         let desc = Vc::recv(&mut ws, 4).await;
         assert_eq!(desc["mode"], mode.name());
-        assert_eq!(desc["dave_protocol_version"], 0);
+        assert_eq!(desc["dave_protocol_version"], dave);
         let key: Vec<u8> = desc["secret_key"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8).collect();
         Vc { ws, udp, ssrc, key: key.try_into().unwrap(), mode }
     }
@@ -3316,3 +3321,6 @@ async fn automod_spam_presets_raids_and_quarantine() {
     assert_eq!((st, err["code"].clone()), (StatusCode::BAD_REQUEST, json!(200000)), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[path = "support/dave.rs"]
+mod dave;
