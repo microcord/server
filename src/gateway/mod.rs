@@ -229,9 +229,11 @@ impl Session {
     }
 
     /// Assigns a sequence number, buffers the event for resume and sends it if attached.
-    async fn push(&self, t: &str, d: Value, buffer_cap: usize) {
+    /// Events fanned out to many sessions share one `Arc`, so a busy guild doesn't hold
+    /// a copy of every message per session in the resume buffers.
+    async fn push(&self, t: &str, d: impl Into<Arc<Value>>, buffer_cap: usize) {
         let t: Arc<str> = Arc::from(t);
-        let d = Arc::new(d);
+        let d: Arc<Value> = d.into();
         let mut i = self.inner.lock().await;
         i.seq += 1;
         let seq = i.seq;
@@ -1090,17 +1092,17 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
                         Ok((mut v, members, _)) => {
                             v["members"] = Value::Array(members);
                             v["presences"] = json!([]);
-                            v
+                            Arc::new(v)
                         }
-                        Err(_) => (*ev.data).clone(),
+                        Err(_) => ev.data.clone(),
                     }
                 }
-                _ => (*ev.data).clone(),
+                _ => ev.data.clone(),
             },
-            None => (*ev.data).clone(),
+            None => ev.data.clone(),
         }
     } else {
-        (*ev.data).clone()
+        ev.data.clone()
     };
     // A remote command is for one session only.
     if name == "REMOTE_COMMAND" && data.get("target_session_id").and_then(|v| v.as_str()) != Some(sess.id.as_str()) {
@@ -1108,7 +1110,7 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
     }
     // Others' reactions arrive together once they settle.
     if name == "MESSAGE_REACTION_ADD" && sess.caps.has(Caps::DEBOUNCE_MESSAGE_REACTIONS) && data["user_id"].as_str() != Some(uid.to_string().as_str()) {
-        debounce_reaction(state, sess, data);
+        debounce_reaction(state, sess, (*data).clone());
         return;
     }
     // Don't echo a user's own presence back as a guild presence update.
