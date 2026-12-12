@@ -240,8 +240,15 @@ fn uuid_like() -> String {
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
+/// Guesses at a user's second factor, across all tickets: a fresh ticket per
+/// request would otherwise give unlimited tries at a six-digit code.
+const FACTOR_TRIES_PER_HOUR: u32 = 20;
+
 /// Checks one factor for a user. `ticket` binds WebAuthn challenges.
 async fn check_factor(state: &State, user_id: i64, kind: &str, data: &str, ticket: &str) -> ApiResult<()> {
+    if let Err(retry_after) = state.ratelimit.check("mfa_factor", &user_id.to_string(), FACTOR_TRIES_PER_HOUR, std::time::Duration::from_secs(3600)).await {
+        return Err(ApiError::RateLimited { retry_after, global: false });
+    }
     match kind {
         "totp" => {
             if check_totp(state, user_id, data).await? {
@@ -255,6 +262,16 @@ async fn check_factor(state: &State, user_id: i64, kind: &str, data: &str, ticke
         }
         "backup" => check_backup(state, user_id, data).await?.then_some(()).ok_or_else(bad_code),
         "webauthn" => check_key(state, user_id, data, ticket).await,
+        // Accounts without two-factor confirm sensitive changes with their password.
+        "password" => {
+            let has_mfa: bool = sqlx::query_scalar("SELECT mfa_enabled FROM users WHERE id = $1").bind(user_id).fetch_one(&state.db).await?;
+            let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1").bind(user_id).fetch_one(&state.db).await?;
+            let ok = match hash {
+                Some(h) if !has_mfa => crate::auth::verify_password(data.to_string(), h).await,
+                _ => false,
+            };
+            ok.then_some(()).ok_or_else(wrong_password)
+        }
         "sms" => {
             let phone = sms_phone(state, user_id).await?.ok_or_else(sms_unavailable)?;
             crate::sms::check_code(state, &phone, "mfa", Some(user_id), data).await.map(|_| ()).map_err(|_| bad_code())
@@ -333,6 +350,17 @@ pub async fn require_mfa(state: &State, user: &UserRow, headers: &HeaderMap) -> 
     if !user.mfa_enabled {
         return Ok(());
     }
+    reprompt(state, user, headers).await
+}
+
+/// Like `require_mfa`, but an account without two-factor confirms with its
+/// password (Discord's "password" reprompt) instead of passing straight through.
+/// For changes that would lock the owner out if a stolen token made them.
+pub async fn require_mfa_or_password(state: &State, user: &UserRow, headers: &HeaderMap) -> ApiResult<()> {
+    reprompt(state, user, headers).await
+}
+
+async fn reprompt(state: &State, user: &UserRow, headers: &HeaderMap) -> ApiResult<()> {
     let header = headers.get("x-discord-mfa-authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
     let cookie = headers.get_all("cookie").iter().filter_map(|v| v.to_str().ok()).flat_map(|c| c.split(';')).find_map(|kv| {
         let (k, v) = kv.trim().split_once('=')?;
@@ -345,6 +373,9 @@ pub async fn require_mfa(state: &State, user: &UserRow, headers: &HeaderMap) -> 
     }
     let ticket = mfa::make_ticket(secret(state), user.id, "reprompt", LOGIN_TTL, now());
     let mut methods = Vec::new();
+    if !user.mfa_enabled {
+        return Err(ApiError::MfaRequired { ticket, methods: json!([{"type": "password"}]) });
+    }
     if let Some(challenge) = webauthn_request(state, user.id, &ticket).await? {
         methods.push(json!({"type": "webauthn", "challenge": challenge}));
     }
@@ -499,7 +530,8 @@ async fn create_key(AxState(state): AxState<State>, Auth(me): Auth, headers: Hea
     let rp_id = state.cfg.webauthn_rp_id();
     let (Some(name), Some(ticket), Some(credential)) = (body.name, body.ticket, body.credential) else {
         // Step one: a ticket and the options for navigator.credentials.create().
-        require_mfa(&state, &me, &headers).await?;
+        // A first key turns two-factor on, so it takes the password too.
+        require_mfa_or_password(&state, &me, &headers).await?;
         let ticket = mfa::make_ticket(secret(&state), me.id, "webauthn-register", 600, now());
         let display = me.global_name.clone().unwrap_or_else(|| me.username.clone());
         let options = mfa::creation_options(&rp_id, &state.cfg.instance.name, me.id, &me.username, &display, &mfa::challenge_for(secret(&state), &ticket), &key_ids(&state, me.id).await?);

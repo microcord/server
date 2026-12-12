@@ -570,10 +570,15 @@ async fn can_delete(AxState(state): AxState<State>, Auth(me): Auth, Path(applica
     Ok(Json(json!({"can_delete": true, "reasons": []})))
 }
 
-async fn create_bot(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>) -> ApiResult<Json<Value>> {
+async fn create_bot(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>, headers: axum::http::HeaderMap) -> ApiResult<Json<Value>> {
     let a = owned(&state, &me, &application_id).await?;
     let bot_id = match a.bot_user_id {
-        Some(b) => b,
+        // An existing bot gets a new token: that's a reset, with reset's check.
+        Some(b) => {
+            super::mfa::require_mfa(&state, &me, &headers).await?;
+            state.dispatch(Target::User(b), "__LOGOUT", json!({}));
+            b
+        }
         None => {
             let b = make_bot(&state, a.id, &a.name).await?;
             sqlx::query("UPDATE applications SET bot_user_id = $2 WHERE id = $1").bind(a.id).bind(b).execute(&state.db).await?;

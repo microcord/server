@@ -293,15 +293,30 @@ pub async fn lookup(state: &State, token: &str) -> ApiResult<Option<OAuthGrant>>
     Ok(Some(OAuthGrant { application_id, user, scopes, expires_at }))
 }
 
-/// Which scope a Bearer token needs for this route, or None when Bearer tokens may not use it.
-pub fn scope_for(method: &Method, path: &str) -> Option<&'static str> {
+/// A route's path segments after `/api/v{n}`.
+fn segments(path: &str) -> Vec<&str> {
     let p = path.trim_end_matches('/');
     let p = p.strip_prefix("/api").unwrap_or(p);
     let p = match p.strip_prefix("/v") {
         Some(rest) => rest.find('/').map(|i| &rest[i..]).unwrap_or(""),
         None => p,
     };
-    let seg: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+    p.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+/// Whether a Bearer token granted to `application_id` may use this path: one
+/// under `/applications/{id}` must name that same application, or a token
+/// given to one app could edit the commands of any other app its user owns.
+pub fn path_allows_app(path: &str, application_id: i64) -> bool {
+    match segments(path).as_slice() {
+        ["applications", id, ..] => *id == application_id.to_string(),
+        _ => true,
+    }
+}
+
+/// Which scope a Bearer token needs for this route, or None when Bearer tokens may not use it.
+pub fn scope_for(method: &Method, path: &str) -> Option<&'static str> {
+    let seg = segments(path);
     match (method.as_str(), seg.as_slice()) {
         ("GET", ["users", "@me"]) => Some("identify"),
         ("GET", ["oauth2", "@me"]) => Some(""),
@@ -555,4 +570,18 @@ async fn app_tokens(AxState(state): AxState<State>, super::Auth(me): super::Auth
             .fetch_all(&state.db)
             .await?;
     Ok(Json(Value::Array(rows.into_iter().map(|(id, scopes)| json!({"id": id.to_string(), "scopes": scopes, "application": a.partial_json(None), "integration_type": 1})).collect())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_tokens_stay_on_their_own_application() {
+        assert!(path_allows_app("/api/v9/applications/42/commands", 42));
+        assert!(!path_allows_app("/api/v9/applications/43/commands", 42));
+        assert!(!path_allows_app("/api/applications/43/guilds/1/commands", 42));
+        assert!(path_allows_app("/api/v9/users/@me", 42));
+        assert_eq!(scope_for(&Method::GET, "/api/v10/users/@me/"), Some("identify"));
+    }
 }

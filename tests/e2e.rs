@@ -2990,6 +2990,31 @@ async fn interactions_endpoint(verify_key: String) -> String {
 }
 
 #[tokio::test]
+async fn first_security_key_needs_the_password_and_guesses_are_limited() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("mfa_nopw").await;
+    // Without two-factor, adding a key (which turns it on) asks for the password.
+    let (st, v) = s.post("/users/@me/mfa/webauthn/credentials", &a, json!({})).await;
+    assert_eq!((st, v["code"].as_u64()), (StatusCode::UNAUTHORIZED, Some(60003)), "{v}");
+    assert_eq!(v["mfa"]["methods"], json!([{"type": "password"}]));
+    let (st, _) = s.post("/mfa/finish", &a, json!({"ticket": v["mfa"]["ticket"], "mfa_type": "password", "data": "wrong"})).await;
+    assert_eq!(st, 400);
+    let (st, f) = s.post("/mfa/finish", &a, json!({"ticket": v["mfa"]["ticket"], "mfa_type": "password", "data": "correct horse battery"})).await;
+    assert_eq!(st, 200, "{f}");
+    let r = s.http.post(format!("{}/api/v9/users/@me/mfa/webauthn/credentials", s.api)).header("authorization", &a)
+        .header("x-discord-mfa-authorization", f["token"].as_str().unwrap()).json(&json!({})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    // Fresh tickets don't buy more guesses.
+    let mut last = StatusCode::OK;
+    for _ in 0..21 {
+        let (_, v) = s.post("/users/@me/mfa/webauthn/credentials", &a, json!({})).await;
+        let (st, _) = s.post("/mfa/finish", &a, json!({"ticket": v["mfa"]["ticket"], "mfa_type": "password", "data": "wrong"})).await;
+        last = st;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
 async fn user_installed_apps_speak_with_the_members_permissions() {
     use reqwest::Method as M;
     let Some(s) = server_with(|c| c.applications.interaction_timeout_ms = 3000).await else { return };

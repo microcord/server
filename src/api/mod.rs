@@ -86,7 +86,7 @@ impl FromRequestParts<State> for Auth {
             // A third-party app's OAuth2 token: only the routes its scopes cover.
             let g = oauth2::lookup(state, tok).await?.ok_or(ApiError::Unauthorized)?;
             let need = oauth2::scope_for(&parts.method, parts.uri.path()).ok_or(ApiError::Unauthorized)?;
-            if !need.is_empty() && !g.scopes.iter().any(|s| s == need) {
+            if (!need.is_empty() && !g.scopes.iter().any(|s| s == need)) || !oauth2::path_allows_app(parts.uri.path(), g.application_id) {
                 return Err(ApiError::coded(axum::http::StatusCode::FORBIDDEN, 50001, "Missing Access"));
             }
             let user = g.user.clone().ok_or(ApiError::Unauthorized)?;
