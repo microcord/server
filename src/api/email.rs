@@ -175,6 +175,10 @@ async fn reset(AxState(state): AxState<State>, Json(b): Json<Reset>) -> ApiResul
         return super::recovery::reset_phone(&state, &b.token, b.password, b.method.as_deref(), b.ticket.as_deref(), b.code.as_deref()).await;
     };
     let user = crate::db::user(&state.db, user_id).await?.ok_or_else(|| bad_token("Invalid password reset token"))?;
+    if !same_address(&user.email, &email) {
+        // The address changed after the link went out.
+        return Err(bad_token("Invalid password reset token"));
+    }
     if user.mfa_enabled {
         match (&b.ticket, &b.code) {
             (Some(ticket), Some(code)) => {
@@ -208,13 +212,28 @@ struct OneTimeLogin {
     ticket: String,
 }
 
+/// Whether a mailed link still goes to the account's current address.
+fn same_address(current: &Option<String>, mailed: &Option<String>) -> bool {
+    match (current, mailed) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// Drops the mailed links that sign in or reset the password, when the address or
+/// password they were sent for changes.
+pub async fn drop_sign_in_links(tx: &mut sqlx::PgConnection, user_id: i64) -> ApiResult<()> {
+    sqlx::query("DELETE FROM email_tokens WHERE user_id = $1 AND kind IN ('reset', 'one_time_login', 'verify')").bind(user_id).execute(tx).await?;
+    Ok(())
+}
+
 /// POST /auth/one-time-login: signs in once with the link from a password reset mail.
 async fn one_time_login(AxState(state): AxState<State>, Json(b): Json<OneTimeLogin>) -> ApiResult<Json<Value>> {
     let invalid = || ApiError::field("ticket", "INVALID_TOKEN", "Invalid one-time login token");
-    let (user_id, _) = take(&state, &b.ticket, ONE_TIME_LOGIN).await?.ok_or_else(invalid)?;
+    let (user_id, email) = take(&state, &b.ticket, ONE_TIME_LOGIN).await?.ok_or_else(invalid)?;
     let user = crate::db::user(&state.db, user_id).await?.ok_or_else(invalid)?;
-    // Two-factor may have been turned on after the mail went out.
-    if user.mfa_enabled {
+    // Two-factor may have been turned on, or the address changed, after the mail went out.
+    if user.mfa_enabled || !same_address(&user.email, &email) {
         return Err(invalid());
     }
     super::auth::finish_login(&state, &user, false).await
@@ -308,17 +327,19 @@ struct EmailCode {
 /// POST /users/@me/email/verify-code: trades the mailed code for the `email_token` that PATCH /users/@me needs.
 async fn email_code(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<EmailCode>) -> ApiResult<Json<Value>> {
     let bad = || ApiError::field("code", "INVALID_CODE", "Invalid verification code");
-    let row: Option<(String, i32)> = sqlx::query_as("SELECT code_hash, attempts FROM email_change_codes WHERE user_id = $1 AND expires_at > now()")
-        .bind(me.id)
-        .fetch_optional(&state.db)
-        .await?;
-    let Some((stored, attempts)) = row else { return Err(bad()) };
-    if attempts >= state.cfg.mail.code_attempts {
+    // The try is counted as the code is read, so parallel guesses share the limit.
+    let row: Option<String> = sqlx::query_scalar(
+        "UPDATE email_change_codes SET attempts = attempts + 1 WHERE user_id = $1 AND expires_at > now() AND attempts < $2 RETURNING code_hash",
+    )
+    .bind(me.id)
+    .bind(state.cfg.mail.code_attempts)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some(stored) = row else {
         sqlx::query("DELETE FROM email_change_codes WHERE user_id = $1").bind(me.id).execute(&state.db).await?;
         return Err(bad());
-    }
-    if code_hash(me.id, b.code.trim()) != stored {
-        sqlx::query("UPDATE email_change_codes SET attempts = attempts + 1 WHERE user_id = $1").bind(me.id).execute(&state.db).await?;
+    };
+    if !crate::auth::ct_eq(code_hash(me.id, b.code.trim()).as_bytes(), stored.as_bytes()) {
         return Err(bad());
     }
     let deleted = sqlx::query("DELETE FROM email_change_codes WHERE user_id = $1 AND code_hash = $2").bind(me.id).bind(&stored).execute(&state.db).await?.rows_affected();

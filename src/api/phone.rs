@@ -90,16 +90,16 @@ struct AddBody {
 
 /// POST /users/@me/phone: with `phone`, texts a code; with `phone_token` and
 /// `password`, puts the verified number on the account.
-async fn add(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<AddBody>) -> ApiResult<Response> {
-    set_phone(&state, &me, b, false).await
+async fn add(AxState(state): AxState<State>, Auth(me): Auth, headers: HeaderMap, Json(b): Json<AddBody>) -> ApiResult<Response> {
+    set_phone(&state, &me, b, false, &headers).await
 }
 
 /// POST /users/@me/phone/reverify: the same, for the number already on the account.
-async fn reverify(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<AddBody>) -> ApiResult<Response> {
-    set_phone(&state, &me, b, true).await
+async fn reverify(AxState(state): AxState<State>, Auth(me): Auth, headers: HeaderMap, Json(b): Json<AddBody>) -> ApiResult<Response> {
+    set_phone(&state, &me, b, true, &headers).await
 }
 
-async fn set_phone(state: &State, me: &crate::models::UserRow, b: AddBody, reverify: bool) -> ApiResult<Response> {
+async fn set_phone(state: &State, me: &crate::models::UserRow, b: AddBody, reverify: bool, headers: &HeaderMap) -> ApiResult<Response> {
     if !sms::enabled(&state.cfg.sms) {
         return Err(sms::unavailable());
     }
@@ -119,11 +119,18 @@ async fn set_phone(state: &State, me: &crate::models::UserRow, b: AddBody, rever
     if !password_ok(state, me.id, b.password).await? {
         return Err(wrong_password());
     }
+    // A new number can receive two-factor codes, so it takes the second factor, as
+    // removing one does. Checked before the token is spent.
+    if !reverify {
+        require_mfa(state, me, headers).await?;
+    }
     let (phone, purpose, _) = sms::take_token(state, &token).await?.ok_or_else(|| ApiError::field("phone_token", "TOKEN_INVALID", "Invalid phone verification token."))?;
     if purpose != "verify" {
         return Err(ApiError::field("phone_token", "TOKEN_INVALID", "Invalid phone verification token."));
     }
     same_number(&phone)?;
+    // SMS two-factor starts off for a new number.
+    let changed = me.phone.as_deref() != Some(phone.as_str());
     // A number belongs to one account; it moves to whoever verified it last.
     let others: Vec<i64> = sqlx::query_scalar("UPDATE users SET phone = NULL, sms_mfa = FALSE WHERE phone = $1 AND id <> $2 RETURNING id")
         .bind(&phone)
@@ -133,7 +140,7 @@ async fn set_phone(state: &State, me: &crate::models::UserRow, b: AddBody, rever
     for uid in others {
         refresh_types(state, uid).await?;
     }
-    sqlx::query("UPDATE users SET phone = $2 WHERE id = $1").bind(me.id).bind(&phone).execute(&state.db).await?;
+    sqlx::query("UPDATE users SET phone = $2, sms_mfa = sms_mfa AND NOT $3 WHERE id = $1").bind(me.id).bind(&phone).bind(changed).execute(&state.db).await?;
     refresh_types(state, me.id).await?;
     Ok(no_content())
 }

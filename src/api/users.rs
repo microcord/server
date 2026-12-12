@@ -192,6 +192,7 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
             }
         }
         sqlx::query("UPDATE users SET email = $2, verified = false WHERE id = $1").bind(me.id).bind(e).execute(&mut *tx).await?;
+        super::email::drop_sign_in_links(&mut tx, me.id).await?;
     }
     let mut new_token = None;
     if let Some(p) = body.new_password.clone() {
@@ -205,6 +206,7 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
             .bind(cutoff)
             .execute(&mut *tx)
             .await?;
+        super::email::drop_sign_in_links(&mut tx, me.id).await?;
         new_token = Some(crate::auth::create_token(&cfg.security.token_secret, me.id, now.timestamp()));
     }
     tx.commit().await?;

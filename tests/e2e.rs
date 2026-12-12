@@ -6265,6 +6265,22 @@ async fn sms_catcher() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>)
     (url, seen)
 }
 
+/// Waits for one more text to `to` than it had when `before` was counted (texts for a
+/// password reset go out in the background), then returns its code.
+async fn next_code(seen: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, to: &str, before: usize) -> String {
+    for _ in 0..100 {
+        if texts_to(seen, to) > before {
+            return last_code(seen, to);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no new text to {to}");
+}
+
+fn texts_to(seen: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, to: &str) -> usize {
+    seen.lock().unwrap().iter().filter(|t| t["to"] == to).count()
+}
+
 fn last_code(seen: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, to: &str) -> String {
     let texts = seen.lock().unwrap();
     let body = texts.iter().rev().find(|t| t["to"] == to).expect("a text to that number")["body"].as_str().unwrap().to_string();
@@ -6324,6 +6340,7 @@ async fn phone_numbers_and_sms_two_factor() {
     let (st, v) = s.post("/users/@me/mfa/totp/enable", &b, json!({"password": pw, "secret": secret, "code": totp_now(secret, 0)})).await;
     assert_eq!(st, 200, "{v}");
     let b = v["token"].as_str().unwrap().to_string();
+    let backup = v["backup_codes"][0]["code"].as_str().unwrap().to_string();
     let (st, v) = s.post("/users/@me/mfa/sms/enable", &b, json!({"password": pw})).await;
     assert_eq!(st, 204, "{v}");
     let (_, me) = s.get("/users/@me", &b).await;
@@ -6338,6 +6355,21 @@ async fn phone_numbers_and_sms_two_factor() {
     assert_eq!(st, 200, "{v}");
     assert!(v["token"].is_string());
 
+    // Swapping in another number needs a two-factor check too (or it could take over
+    // SMS two-factor), and SMS two-factor starts off for the new number.
+    let phone2 = format!("+1555{:07}", rand::random::<u32>() % 10_000_000);
+    s.post("/users/@me/phone", &b, json!({"phone": phone2})).await;
+    let (_, v) = verify(json!({"phone": phone2, "code": last_code(&seen, &phone2)})).await;
+    let token2 = v["token"].as_str().unwrap().to_string();
+    let (st, v) = s.post("/users/@me/phone", &b, json!({"phone_token": token2, "password": pw})).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (401, json!(60003)), "{v}");
+    let (st, f) = s.post("/mfa/finish", &b, json!({"ticket": v["mfa"]["ticket"], "mfa_type": "backup", "data": backup})).await;
+    assert_eq!(st, 200, "{f}");
+    let r = s.http.post(format!("{}/api/v9/users/@me/phone", s.api)).header("authorization", &b).header("x-discord-mfa-authorization", f["token"].as_str().unwrap()).json(&json!({"phone_token": token2, "password": pw})).send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    let (_, me) = s.get("/users/@me", &b).await;
+    assert_eq!((me["phone"].clone(), me["authenticator_types"].clone()), (json!(phone2), json!([2])));
+
     // Removing the number needs a two-factor check and turns SMS two-factor off.
     let (st, v) = s.req(M::DELETE, "/users/@me/phone", Some(&b), Some(json!({"password": pw}))).await;
     assert_eq!(st, 401, "{v}");
@@ -6347,6 +6379,17 @@ async fn phone_numbers_and_sms_two_factor() {
     assert_eq!(r.status(), 204);
     let (_, me) = s.get("/users/@me", &b).await;
     assert_eq!((me["phone"].clone(), me["authenticator_types"].clone()), (Value::Null, json!([2])));
+
+    // Guesses sent all at once still share one code's five tries.
+    let (c, _) = s.user("phone_c").await;
+    let phone3 = format!("+1555{:07}", rand::random::<u32>() % 10_000_000);
+    s.post("/users/@me/phone", &c, json!({"phone": phone3})).await;
+    let code3 = last_code(&seen, &phone3);
+    let wrong = if code3 == "000000" { "111111" } else { "000000" };
+    let guesses = (0..12).map(|_| verify(json!({"phone": phone3, "code": wrong})));
+    futures::future::join_all(guesses).await;
+    let (_, v) = verify(json!({"phone": phone3, "code": code3})).await;
+    assert!(v["token"].is_null(), "the right code after the tries ran out: {v}");
 }
 
 /// The newest logged mail to `to`, and the secret after `marker` in it.
@@ -6419,6 +6462,11 @@ async fn mail_verify_reset_one_time_login_and_email_change() {
     let (st, _) = s.req(M::POST, "/auth/one-time-login", None, Some(json!({"ticket": otl}))).await;
     assert_eq!(st, 400);
 
+    // A reset link pending when the address changes stops working.
+    sqlx::query("UPDATE email_tokens SET created_at = now() - interval '2 minutes' WHERE user_id = $1").bind(aid.parse::<i64>().unwrap()).execute(&s.state.db).await.unwrap();
+    s.req(M::POST, "/auth/forgot", None, Some(json!({"login": email}))).await;
+    let stale_reset = mailed(&s, &email, "/reset#token=");
+
     // Changing a verified address needs the code mailed to it.
     let new_email = format!("moved-{aid}@example.com");
     let (st, v) = s.req(M::PATCH, "/users/@me", Some(&a3), Some(json!({"email": new_email, "password": "a brand new password"}))).await;
@@ -6435,6 +6483,8 @@ async fn mail_verify_reset_one_time_login_and_email_change() {
     let (st, v) = s.req(M::PATCH, "/users/@me", Some(&a3), Some(json!({"email": new_email, "email_token": etok, "password": "a brand new password"}))).await;
     assert_eq!(st, 200, "{v}");
     assert_eq!((v["email"].as_str(), v["verified"].as_bool()), (Some(new_email.as_str()), Some(false)));
+    let (st, _) = s.req(M::POST, "/auth/reset", None, Some(json!({"token": stale_reset, "password": "taken over account"}))).await;
+    assert_eq!(st, 400, "a reset link mailed to the old address dies with it");
     let vtok = mailed(&s, &new_email, "/verify#token=");
     let (st, _) = s.req(M::POST, "/auth/verify", None, Some(json!({"token": vtok}))).await;
     assert_eq!(st, 200);
@@ -6613,9 +6663,10 @@ async fn phone_password_reset_and_phone_sign_up() {
     // Forgot password by phone: 70007 whether or not the number is known, a text only if it is.
     let (st, v) = call("/auth/forgot", json!({"login": "+15550000000"})).await;
     assert_eq!((st.as_u16(), v["code"].clone()), (400, json!(70007)));
+    let before = texts_to(&seen, &phone);
     let (_, v) = call("/auth/forgot", json!({"login": phone})).await;
     assert_eq!(v["code"], 70007);
-    let (_, v) = call("/phone-verifications/verify", json!({"phone": phone, "code": last_code(&seen, &phone)})).await;
+    let (_, v) = call("/phone-verifications/verify", json!({"phone": phone, "code": next_code(&seen, &phone, before).await})).await;
     let rtoken = v["token"].as_str().unwrap().to_string();
     // Token cutoffs are whole seconds.
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -6637,8 +6688,9 @@ async fn phone_password_reset_and_phone_sign_up() {
     let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
     let (st, v) = s.post("/users/@me/mfa/totp/enable", &fresh, json!({"password": "a brand new password", "secret": secret, "code": totp_now(secret, 0)})).await;
     assert_eq!(st, 200, "{v}");
+    let before = texts_to(&seen, &phone);
     call("/auth/forgot", json!({"login": phone})).await;
-    let (_, v) = call("/phone-verifications/verify", json!({"phone": phone, "code": last_code(&seen, &phone)})).await;
+    let (_, v) = call("/phone-verifications/verify", json!({"phone": phone, "code": next_code(&seen, &phone, before).await})).await;
     let ptok = v["token"].clone();
     let (st, c) = call("/auth/reset", json!({"token": ptok, "password": "third password here"})).await;
     assert_eq!((st.as_u16(), c["mfa"].clone(), c["sms"].clone()), (200, json!(true), json!(false)), "{c}");

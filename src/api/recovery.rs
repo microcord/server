@@ -35,7 +35,15 @@ pub(crate) async fn forgot_phone(state: &State, login: &str) -> ApiResult<Json<V
     }
     let owner: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE phone = $1 AND NOT deleted").bind(&phone).fetch_optional(&state.db).await?;
     if let Some(uid) = owner {
-        sms::send_code(state, &phone, "reset", Some(uid)).await?;
+        // Sent in the background, and its errors (limits, unsupported numbers, the
+        // provider failing) logged, not answered: either would tell a stranger the
+        // number has an account.
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = sms::send_code(&state, &phone, "reset", Some(uid)).await {
+                tracing::debug!(target: "dcb::sms", "reset text not sent: {e:?}");
+            }
+        });
     }
     Err(ApiError::coded(StatusCode::BAD_REQUEST, 70007, "Phone verification is required"))
 }

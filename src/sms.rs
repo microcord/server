@@ -147,26 +147,31 @@ pub async fn send_code(state: &State, phone: &str, purpose: &str, user_id: Optio
 /// user, when given). Each code allows a few tries. Returns the code's row id.
 pub async fn check_code(state: &State, phone: &str, purpose: &str, user_id: Option<i64>, code: &str) -> ApiResult<i64> {
     let bad = || ApiError::field("code", "INVALID_CODE", "Invalid verification code.");
-    let row: Option<(i64, String, i32)> = sqlx::query_as(
-        "SELECT id, code_hash, attempts FROM sms_codes
-          WHERE phone = $1 AND purpose = $2 AND ($3::bigint IS NULL OR user_id = $3) AND NOT used AND expires_at > now()
-          ORDER BY id DESC LIMIT 1",
+    // Counting the try in the same statement that picks the code means parallel
+    // guesses can't all slip in under the limit.
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "UPDATE sms_codes SET attempts = attempts + 1
+          WHERE id = (SELECT id FROM sms_codes
+                       WHERE phone = $1 AND purpose = $2 AND ($3::bigint IS NULL OR user_id = $3) AND NOT used AND expires_at > now()
+                       ORDER BY id DESC LIMIT 1)
+            AND attempts < $4
+          RETURNING id, code_hash",
     )
     .bind(phone)
     .bind(purpose)
     .bind(user_id)
+    .bind(MAX_ATTEMPTS)
     .fetch_optional(&state.db)
     .await?;
-    let Some((id, hash, attempts)) = row else { return Err(bad()) };
-    if attempts >= MAX_ATTEMPTS {
-        return Err(bad());
-    }
+    let Some((id, hash)) = row else { return Err(bad()) };
     let code: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
     if !crate::auth::ct_eq(digest(state, purpose, phone, &code).as_bytes(), hash.as_bytes()) {
-        sqlx::query("UPDATE sms_codes SET attempts = attempts + 1 WHERE id = $1").bind(id).execute(&state.db).await?;
         return Err(bad());
     }
-    sqlx::query("UPDATE sms_codes SET used = TRUE WHERE id = $1").bind(id).execute(&state.db).await?;
+    let won = sqlx::query("UPDATE sms_codes SET used = TRUE WHERE id = $1 AND NOT used").bind(id).execute(&state.db).await?;
+    if won.rows_affected() == 0 {
+        return Err(bad());
+    }
     Ok(id)
 }
 
