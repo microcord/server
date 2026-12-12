@@ -44,6 +44,7 @@ pub mod op {
     pub const HEARTBEAT_ACK: u64 = 11;
     pub const REQUEST_CALL_CONNECT: u64 = 13;
     pub const GUILD_SUBSCRIPTIONS: u64 = 14;
+    pub const LOBBY_VOICE_STATES: u64 = 17;
     pub const CREATE_STREAM: u64 = 18;
     pub const DELETE_STREAM: u64 = 19;
     pub const WATCH_STREAM: u64 = 20;
@@ -59,6 +60,7 @@ pub mod op {
     pub const GUILD_CHANNELS_RESYNC: u64 = 38;
     pub const REQUEST_CHANNEL_MEMBER_COUNT: u64 = 39;
     pub const QOS_HEARTBEAT: u64 = 40;
+    pub const PING_LOBBY_VOICE_SERVER: u64 = 42;
     pub const REQUEST_CHANNEL_INFO: u64 = 43;
 }
 
@@ -512,6 +514,17 @@ impl Conn {
                 let s = self.session()?.clone();
                 if let Err(e) = crate::api::voice::gateway_update(&self.state, s.user_id, &s.id, &d).await {
                     tracing::debug!("voice state update refused: {e:?}");
+                }
+            }
+            op::LOBBY_VOICE_STATES | op::PING_LOBBY_VOICE_SERVER => {
+                let s = self.session()?.clone();
+                let r = if opcode == op::LOBBY_VOICE_STATES {
+                    crate::api::lobbies::gateway_voice_states(&self.state, s.user_id, &s.id, &d).await
+                } else {
+                    crate::api::lobbies::gateway_ping_voice(&self.state, s.user_id, &s.id, &d).await
+                };
+                if let Err(e) = r {
+                    tracing::debug!("lobby voice opcode {opcode} refused: {e:?}");
                 }
             }
             op::REQUEST_CALL_CONNECT => {

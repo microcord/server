@@ -119,6 +119,8 @@ pub struct Peer {
     pub rx: Mutex<rtcp::RxTable>,
     /// Set for a browser that selected the WebRTC protocol.
     pub rtc: Mutex<Option<Arc<webrtc::Rtc>>>,
+    /// In a lobby's call (whose id, like a DM call's channel, stands in for the guild).
+    pub lobby: bool,
 }
 
 impl Peer {
@@ -222,7 +224,7 @@ impl VoiceServer {
     pub fn kick_stale(self: &Arc<Self>, guild_id: Option<i64>, user_id: i64, channel_id: Option<i64>, session_id: Option<&str>) {
         let scope = |p: &Peer| match guild_id {
             Some(g) => p.guild_id == g,
-            None => p.guild_id == p.channel_id,
+            None => p.guild_id == p.channel_id && !p.lobby,
         };
         let peers: Vec<Arc<Peer>> = self
             .rooms
@@ -241,6 +243,15 @@ impl VoiceServer {
                 self.dave_leave(&p);
                 self.room_changed(p.channel_id);
             }
+        }
+    }
+
+    /// Drops the user's connection to a lobby's call unless it is the session that
+    /// holds their lobby voice state (`None`: they left the call).
+    pub fn kick_lobby(self: &Arc<Self>, lobby_id: i64, user_id: i64, session_id: Option<&str>) {
+        let stale = self.rooms.get(&lobby_id).and_then(|r| r.get(&user_id).map(|p| p.lobby && Some(p.session_id.as_str()) != session_id)).unwrap_or(false);
+        if stale {
+            self.leave_room(lobby_id, user_id);
         }
     }
 
@@ -344,6 +355,14 @@ async fn watch_states(server: Arc<VoiceServer>) {
             let users: Vec<i64> = d.get("user_ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(id_of).collect()).unwrap_or_default();
             for u in users {
                 server.leave_room(room, u);
+            }
+            continue;
+        }
+        if ev.name == "LOBBY_VOICE_STATE_UPDATE" {
+            // A null channel_id means the user left the lobby's call.
+            if let (Some(lobby_id), Some(user_id)) = (d.get("lobby_id").and_then(id_of), d.get("user_id").and_then(id_of)) {
+                let session = d.get("channel_id").and_then(id_of).and(d.get("session_id").and_then(|v| v.as_str()));
+                server.kick_lobby(lobby_id, user_id, session);
             }
             continue;
         }
@@ -534,6 +553,7 @@ async fn still_joined(state: &State, g: &crate::api::voice::VoiceGrant) -> bool 
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM voice_states WHERE guild_id = $1 AND user_id = $2 AND channel_id = $3 AND session_id = $4)
              OR EXISTS (SELECT 1 FROM private_voice_states WHERE user_id = $2 AND channel_id = $3 AND session_id = $4)
+             OR EXISTS (SELECT 1 FROM lobby_voice_states WHERE lobby_id = $1 AND lobby_id = $3 AND user_id = $2 AND session_id = $4)
              OR EXISTS (SELECT 1 FROM streams WHERE rtc_server_id = $1 AND rtc_channel_id = $3 AND (owner_id = $2 OR $2 = ANY(viewer_ids)))",
     )
     .bind(g.guild_id)
@@ -543,6 +563,17 @@ async fn still_joined(state: &State, g: &crate::api::voice::VoiceGrant) -> bool 
     .fetch_one(&state.db)
     .await
     .unwrap_or(false)
+}
+
+/// Whether a voice token is for a lobby's call (rather than a DM call).
+async fn in_lobby_call(state: &State, g: &crate::api::voice::VoiceGrant) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM lobby_voice_states WHERE lobby_id = $1 AND user_id = $2 AND session_id = $3)")
+        .bind(g.channel_id)
+        .bind(g.user_id)
+        .bind(&g.session_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(false)
 }
 
 fn id_of(v: &Value) -> Option<i64> {
@@ -660,6 +691,7 @@ impl Conn {
         if !still_joined(&self.server.state, &grant).await {
             return Err((close::AUTHENTICATION_FAILED, "Authentication failed"));
         }
+        let lobby = grant.guild_id == grant.channel_id && in_lobby_call(&self.server.state, &grant).await;
         let ssrc = self.server.next_ssrc.fetch_add(media::SSRC_BLOCK, Ordering::SeqCst);
         let assigned = media::assign_streams(ssrc, d);
         let peer = Arc::new(Peer {
@@ -687,6 +719,7 @@ impl Conn {
             dave: d.get("max_dave_protocol_version").and_then(|v| v.as_u64()).unwrap_or(0) >= dave::VERSION as u64,
             rx: Mutex::new(Default::default()),
             rtc: Mutex::new(None),
+            lobby,
         });
         if let Some(old) = self.server.add(peer.clone()) {
             // The same user connecting again replaces the old connection.

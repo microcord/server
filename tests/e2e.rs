@@ -5928,3 +5928,96 @@ async fn discovery_categories_and_terms_from_config() {
     let (_, req) = s.get(&format!("/guilds/{gid}/discovery-requirements"), &a).await;
     assert_eq!(req["nsfw_properties"]["name_banned_keywords"], json!(["gizmo"]), "{req}");
 }
+
+#[tokio::test]
+async fn lobby_voice_calls() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("lbv_owner").await;
+    let (b, b_id) = s.user("lbv_bob").await;
+    let (c, c_id) = s.user("lbv_carol").await;
+    let (d, _) = s.user("lbv_dave").await;
+    let (_, l) = s.post("/lobbies", &a, json!({"members": [{"id": b_id}, {"id": c_id}]})).await;
+    let lid = l["id"].as_str().unwrap().to_string();
+    let mut gb = Gw::connect(&s, "v=9").await;
+    let sb = gb.identify(&b, 0).await["session_id"].as_str().unwrap().to_string();
+    let mut gc = Gw::connect(&s, "v=9").await;
+    gc.identify(&c, 0).await;
+
+    // Opcode 17 joins the lobby's call: a voice state, a connect, a voice server.
+    gb.send(json!({"op": 17, "d": [{"lobby_id": lid, "self_mute": true, "self_deaf": false}]})).await;
+    let st = gb.wait("LOBBY_VOICE_STATE_UPDATE").await;
+    assert_eq!((st["lobby_id"].clone(), st["channel_id"].clone(), st["user_id"].clone()), (json!(lid), json!(lid), json!(b_id)));
+    assert_eq!((st["session_id"].clone(), st["self_mute"].clone()), (json!(sb), json!(true)));
+    let conn = gb.wait("LOBBY_MEMBER_CONNECT").await;
+    assert_eq!((conn["member"]["id"].clone(), conn["member"]["connected"].clone(), conn["lobby_id"].clone()), (json!(b_id), json!(true), json!(lid)));
+    let server = gb.wait("LOBBY_VOICE_SERVER_UPDATE").await;
+    assert_eq!(server["lobby_id"], json!(lid));
+    assert_eq!(gc.wait("LOBBY_VOICE_STATE_UPDATE").await["user_id"], json!(b_id));
+    assert_eq!(gc.wait("LOBBY_MEMBER_CONNECT").await["member"]["id"], json!(b_id));
+
+    // The gateway lobby object shows who is in the call.
+    let mut gc2 = Gw::connect(&s, "v=9").await;
+    let ready = gc2.identify(&c, 1 << 16).await;
+    let got = &ready["lobbies"][0];
+    assert_eq!(got["voice_states"][0]["user_id"], json!(b_id), "{got}");
+    let mine = got["members"].as_array().unwrap().iter().find(|m| m["id"] == json!(b_id)).unwrap();
+    assert_eq!(mine["connected"], true);
+
+    // The voice server takes the token with the lobby as the server id.
+    let mut vb = Vc::connect(&s, &server, &lid, &b_id, &sb, dcb::voice::Mode::Aes256Gcm).await;
+
+    // Muting changes the state without a new voice server; a ping hands it out again.
+    gb.send(json!({"op": 17, "d": [{"lobby_id": lid, "self_mute": false, "self_deaf": true}]})).await;
+    assert_eq!(gb.wait("LOBBY_VOICE_STATE_UPDATE").await["self_deaf"], true);
+    assert!(gb.none_within(300, "LOBBY_VOICE_SERVER_UPDATE").await);
+    gb.send(json!({"op": 42, "d": {"lobby_id": lid}})).await;
+    assert_eq!(gb.wait("LOBBY_VOICE_SERVER_UPDATE").await["lobby_id"], json!(lid));
+
+    // Not a member: nothing happens.
+    let mut gd = Gw::connect(&s, "v=9").await;
+    gd.identify(&d, 0).await;
+    gd.send(json!({"op": 17, "d": [{"lobby_id": lid, "self_mute": false, "self_deaf": false}]})).await;
+    assert!(gd.none_within(300, "LOBBY_VOICE_SERVER_UPDATE").await);
+
+    // Leaving (not listing the lobby) ends the call and the voice connection.
+    gb.send(json!({"op": 17, "d": []})).await;
+    let left = gc.wait("LOBBY_VOICE_STATE_UPDATE").await;
+    let left = if left["channel_id"].is_null() { left } else { gc.wait("LOBBY_VOICE_STATE_UPDATE").await };
+    assert_eq!((left["user_id"].clone(), left["channel_id"].clone()), (json!(b_id), Value::Null));
+    let dc = gc.wait("LOBBY_MEMBER_DISCONNECT").await;
+    assert_eq!((dc["member"]["id"].clone(), dc["member"]["connected"].clone()), (json!(b_id), json!(false)));
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), vb.ws.next()).await.expect("voice not closed") {
+            Some(Ok(Message::Close(Some(f)))) => {
+                assert_eq!(u16::from(f.code), 4014);
+                break;
+            }
+            Some(Ok(_)) => continue,
+            other => panic!("expected close, got {other:?}"),
+        }
+    }
+    // Its token no longer gets in.
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/?v=8", s.voice)).await.unwrap();
+    Vc::recv(&mut ws, 8).await;
+    ws.send(Message::Text(json!({"op": 0, "d": {"server_id": lid, "user_id": b_id, "session_id": sb, "token": server["token"]}}).to_string().into())).await.unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+            Some(Ok(Message::Close(Some(f)))) => {
+                assert_eq!(u16::from(f.code), 4004);
+                break;
+            }
+            Some(Ok(_)) => continue,
+            other => panic!("expected close, got {other:?}"),
+        }
+    }
+
+    // Removed from the lobby while in its call: out of the call too.
+    gb.send(json!({"op": 17, "d": [{"lobby_id": lid, "self_mute": false, "self_deaf": false}]})).await;
+    gb.wait("LOBBY_VOICE_SERVER_UPDATE").await;
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{lid}/members/{b_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let left = gb.wait("LOBBY_VOICE_STATE_UPDATE").await;
+    assert_eq!(left["channel_id"], Value::Null);
+    gb.wait("LOBBY_DELETE").await;
+}

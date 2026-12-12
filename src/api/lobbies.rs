@@ -142,10 +142,11 @@ async fn member_ids(state: &State, lobby_id: i64) -> ApiResult<Vec<i64>> {
     Ok(sqlx::query_scalar("SELECT user_id FROM lobby_members WHERE lobby_id = $1").bind(lobby_id).fetch_all(&state.db).await?)
 }
 
-fn member_json(id: i64, metadata: &Option<Value>, flags: i32, gateway: bool) -> Value {
+/// A lobby member; `connected` (in the lobby's call) is only sent over the gateway.
+fn member_json(id: i64, metadata: &Option<Value>, flags: i32, connected: Option<bool>) -> Value {
     let mut v = json!({"id": id_str(id), "metadata": metadata, "flags": flags});
-    if gateway {
-        v["connected"] = json!(false);
+    if let Some(c) = connected {
+        v["connected"] = json!(c);
     }
     v
 }
@@ -154,7 +155,11 @@ fn member_json(id: i64, metadata: &Option<Value>, flags: i32, gateway: bool) -> 
 async fn lobby_json(state: &State, l: &Lobby, gateway: bool) -> ApiResult<Value> {
     let rows: Vec<(i64, Option<Value>, i32)> =
         sqlx::query_as("SELECT user_id, metadata, flags FROM lobby_members WHERE lobby_id = $1 ORDER BY user_id").bind(l.id).fetch_all(&state.db).await?;
-    let members: Vec<Value> = rows.iter().map(|(id, m, f)| member_json(*id, m, *f, gateway)).collect();
+    let voice = if gateway { voice_states(state, l.id).await? } else { vec![] };
+    let members: Vec<Value> = rows
+        .iter()
+        .map(|(id, m, f)| member_json(*id, m, *f, gateway.then(|| voice.iter().any(|v| v.user_id == *id))))
+        .collect();
     let mut v = json!({
         "id": id_str(l.id),
         "application_id": id_str(l.application_id),
@@ -168,7 +173,7 @@ async fn lobby_json(state: &State, l: &Lobby, gateway: bool) -> ApiResult<Value>
         }
     }
     if gateway {
-        v["voice_states"] = json!([]);
+        v["voice_states"] = json!(voice.iter().map(|v| v.json(true)).collect::<Vec<_>>());
         v["region"] = json!(state.cfg.voice.lobby_region);
     }
     Ok(v)
@@ -342,7 +347,7 @@ async fn put_member(state: &State, l: &Lobby, uid: i64, metadata: Option<Value>,
     if current.is_none() {
         refresh_empty(state, l.id).await?;
     }
-    let ev = member_event(l, member_json(uid, &metadata, flags, true));
+    let ev = member_event(l, member_json(uid, &metadata, flags, Some(in_call(state, l.id, uid).await?)));
     let mut ids = member_ids(state, l.id).await?;
     if current.is_some() {
         state.dispatch(Target::Users(ids), "LOBBY_MEMBER_UPDATE", ev);
@@ -351,11 +356,14 @@ async fn put_member(state: &State, l: &Lobby, uid: i64, metadata: Option<Value>,
         state.dispatch(Target::Users(ids), "LOBBY_MEMBER_ADD", ev);
         state.dispatch_user(uid, "LOBBY_CREATE", lobby_json(state, l, true).await?);
     }
-    Ok(member_json(uid, &metadata, flags, false))
+    Ok(member_json(uid, &metadata, flags, None))
 }
 
 /// Removes a member, telling everyone in the lobby and the removed user.
 async fn drop_member(state: &State, l: &Lobby, uid: i64) -> ApiResult<()> {
+    if let Some(v) = voice_state(state, l.id, uid).await? {
+        leave_voice(state, &v).await?;
+    }
     let gone: Option<(Option<Value>, i32)> = sqlx::query_as("DELETE FROM lobby_members WHERE lobby_id = $1 AND user_id = $2 RETURNING metadata, flags")
         .bind(l.id)
         .bind(uid)
@@ -365,7 +373,7 @@ async fn drop_member(state: &State, l: &Lobby, uid: i64) -> ApiResult<()> {
         refresh_empty(state, l.id).await?;
         let mut ids = member_ids(state, l.id).await?;
         ids.push(uid);
-        state.dispatch(Target::Users(ids), "LOBBY_MEMBER_REMOVE", member_event(l, member_json(uid, &metadata, flags, true)));
+        state.dispatch(Target::Users(ids), "LOBBY_MEMBER_REMOVE", member_event(l, member_json(uid, &metadata, flags, Some(false))));
         state.dispatch_user(uid, "LOBBY_DELETE", json!({"id": id_str(l.id), "reason": "removed"}));
     }
     Ok(())
@@ -475,6 +483,9 @@ async fn modify(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): 
 async fn delete_lobby(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): Path<String>) -> ApiResult<Response> {
     let c = load(&state, &lobby_id, &caller).await?;
     c.require_owner()?;
+    for v in voice_states(&state, c.lobby.id).await? {
+        leave_voice(&state, &v).await?;
+    }
     let ids = member_ids(&state, c.lobby.id).await?;
     sqlx::query("DELETE FROM lobbies WHERE id = $1").bind(c.lobby.id).execute(&state.db).await?;
     state.dispatch(Target::Users(ids), "LOBBY_DELETE", json!({"id": id_str(c.lobby.id), "reason": "deleted"}));
@@ -780,4 +791,192 @@ async fn delete_message(AxState(state): AxState<State>, caller: Caller, Path((lo
         dispatch_members(&state, &c.lobby, "LOBBY_MESSAGE_DELETE", json!({"id": id_str(mid), "lobby_id": id_str(c.lobby.id)})).await?;
     }
     Ok(no_content())
+}
+
+// ---- voice calls ----------------------------------------------------------------
+//
+// Gateway opcode 17 lists the lobbies whose call this session wants to be in; it
+// joins those (or updates self mute/deafen/video) and leaves this session's other
+// lobby calls. Media goes through the same voice servers as DM calls, with the
+// lobby id standing in for the guild and the channel.
+
+/// Lobbies one opcode 17 may name.
+const MAX_VOICE_LOBBIES: usize = 25;
+
+#[derive(sqlx::FromRow)]
+struct LobbyVoice {
+    lobby_id: i64,
+    user_id: i64,
+    session_id: String,
+    self_mute: bool,
+    self_deaf: bool,
+    self_video: bool,
+    joined_at: DateTime<Utc>,
+}
+
+const LV_COLS: &str = "lobby_id, user_id, session_id, self_mute, self_deaf, self_video, joined_at";
+
+impl LobbyVoice {
+    /// A lobby voice state; `channel_id` is null once the user has left the call.
+    fn json(&self, connected: bool) -> Value {
+        json!({
+            "lobby_id": id_str(self.lobby_id),
+            "channel_id": if connected { id_str(self.lobby_id) } else { Value::Null },
+            "user_id": id_str(self.user_id),
+            "session_id": self.session_id,
+            "connected_at": self.joined_at.timestamp(),
+            "deaf": false,
+            "mute": false,
+            "self_deaf": self.self_deaf,
+            "self_mute": self.self_mute,
+            "self_video": self.self_video,
+            "self_stream": false,
+            "suppress": false,
+            "request_to_speak_timestamp": null,
+        })
+    }
+}
+
+async fn voice_states(state: &State, lobby_id: i64) -> ApiResult<Vec<LobbyVoice>> {
+    Ok(sqlx::query_as(&format!("SELECT {LV_COLS} FROM lobby_voice_states WHERE lobby_id = $1 ORDER BY joined_at")).bind(lobby_id).fetch_all(&state.db).await?)
+}
+
+async fn voice_state(state: &State, lobby_id: i64, user_id: i64) -> ApiResult<Option<LobbyVoice>> {
+    Ok(sqlx::query_as(&format!("SELECT {LV_COLS} FROM lobby_voice_states WHERE lobby_id = $1 AND user_id = $2"))
+        .bind(lobby_id)
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?)
+}
+
+async fn in_call(state: &State, lobby_id: i64, user_id: i64) -> ApiResult<bool> {
+    Ok(voice_state(state, lobby_id, user_id).await?.is_some())
+}
+
+fn flag(d: &Value, k: &str) -> bool {
+    d.get(k).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn id_of(v: &Value) -> Option<i64> {
+    match v {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_i64(),
+        _ => None,
+    }
+}
+
+/// Hands the user a voice server for the lobby's call.
+fn voice_server_update(state: &State, lobby_id: i64, user_id: i64, session_id: &str) {
+    let token = super::voice::sign_token(&state.cfg.security.token_secret, lobby_id, lobby_id, user_id, session_id, state.cfg.voice.token_ttl_secs);
+    state.dispatch_user(
+        user_id,
+        "LOBBY_VOICE_SERVER_UPDATE",
+        json!({"token": token, "lobby_id": id_str(lobby_id), "endpoint": super::voice::endpoint_for(state, lobby_id)}),
+    );
+}
+
+/// Gateway opcode 17 (Update Lobby Voice States). Refusals are silent, as with opcode 4.
+pub async fn gateway_voice_states(state: &State, user_id: i64, session_id: &str, d: &Value) -> ApiResult<()> {
+    let Some(list) = d.as_array() else { return Ok(()) };
+    let wanted: Vec<(i64, &Value)> = list.iter().take(MAX_VOICE_LOBBIES).filter_map(|e| Some((e.get("lobby_id").and_then(id_of)?, e))).collect();
+    let mine: Vec<LobbyVoice> = sqlx::query_as(&format!("SELECT {LV_COLS} FROM lobby_voice_states WHERE user_id = $1 AND session_id = $2"))
+        .bind(user_id)
+        .bind(session_id)
+        .fetch_all(&state.db)
+        .await?;
+    for v in mine.iter().filter(|v| !wanted.iter().any(|(id, _)| *id == v.lobby_id)) {
+        leave_voice(state, v).await?;
+    }
+    for (lobby_id, e) in wanted {
+        join_voice(state, user_id, session_id, lobby_id, e).await?;
+    }
+    Ok(())
+}
+
+/// Joins a lobby's call, or updates the user's voice state in it.
+async fn join_voice(state: &State, user_id: i64, session_id: &str, lobby_id: i64, d: &Value) -> ApiResult<()> {
+    let member: Option<(Option<Value>, i32)> = sqlx::query_as("SELECT metadata, flags FROM lobby_members WHERE lobby_id = $1 AND user_id = $2")
+        .bind(lobby_id)
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some((metadata, flags)) = member else { return Ok(()) };
+    let old = voice_state(state, lobby_id, user_id).await?;
+    let v: LobbyVoice = sqlx::query_as(&format!(
+        "INSERT INTO lobby_voice_states (lobby_id, user_id, session_id, self_mute, self_deaf, self_video) VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (lobby_id, user_id) DO UPDATE SET session_id = $3, self_mute = $4, self_deaf = $5, self_video = $6,
+             joined_at = CASE WHEN lobby_voice_states.session_id = $3 THEN lobby_voice_states.joined_at ELSE now() END
+         RETURNING {LV_COLS}"
+    ))
+    .bind(lobby_id)
+    .bind(user_id)
+    .bind(session_id)
+    .bind(flag(d, "self_mute"))
+    .bind(flag(d, "self_deaf"))
+    .bind(flag(d, "self_video"))
+    .fetch_one(&state.db)
+    .await?;
+    let ids = member_ids(state, lobby_id).await?;
+    state.dispatch(Target::Users(ids.clone()), "LOBBY_VOICE_STATE_UPDATE", v.json(true));
+    if old.is_none() {
+        state.dispatch(
+            Target::Users(ids),
+            "LOBBY_MEMBER_CONNECT",
+            json!({"member": member_json(user_id, &metadata, flags, Some(true)), "lobby_id": id_str(lobby_id)}),
+        );
+    }
+    if old.as_ref().map(|o| o.session_id.as_str()) != Some(session_id) {
+        voice_server_update(state, lobby_id, user_id, session_id);
+    }
+    Ok(())
+}
+
+/// Leaves a lobby's call: everyone in the lobby (and the user) hears of it, and
+/// the voice server drops the connection.
+async fn leave_voice(state: &State, v: &LobbyVoice) -> ApiResult<()> {
+    let gone = sqlx::query("DELETE FROM lobby_voice_states WHERE lobby_id = $1 AND user_id = $2 AND session_id = $3")
+        .bind(v.lobby_id)
+        .bind(v.user_id)
+        .bind(&v.session_id)
+        .execute(&state.db)
+        .await?;
+    if gone.rows_affected() == 0 {
+        return Ok(());
+    }
+    let mut ids = member_ids(state, v.lobby_id).await?;
+    if !ids.contains(&v.user_id) {
+        ids.push(v.user_id);
+    }
+    state.dispatch(Target::Users(ids.clone()), "LOBBY_VOICE_STATE_UPDATE", v.json(false));
+    let member: Option<(Option<Value>, i32)> = sqlx::query_as("SELECT metadata, flags FROM lobby_members WHERE lobby_id = $1 AND user_id = $2")
+        .bind(v.lobby_id)
+        .bind(v.user_id)
+        .fetch_optional(&state.db)
+        .await?;
+    if let Some((metadata, flags)) = member {
+        state.dispatch(
+            Target::Users(ids),
+            "LOBBY_MEMBER_DISCONNECT",
+            json!({"member": member_json(v.user_id, &metadata, flags, Some(false)), "lobby_id": id_str(v.lobby_id)}),
+        );
+    }
+    Ok(())
+}
+
+/// Gateway opcode 42 (Lobby Voice Server Ping): hands out the voice server again.
+pub async fn gateway_ping_voice(state: &State, user_id: i64, session_id: &str, d: &Value) -> ApiResult<()> {
+    let Some(lobby_id) = d.get("lobby_id").and_then(id_of) else { return Ok(()) };
+    if voice_state(state, lobby_id, user_id).await?.is_some_and(|v| v.session_id == session_id) {
+        voice_server_update(state, lobby_id, user_id, session_id);
+    }
+    Ok(())
+}
+
+/// A gateway session ended for good: it leaves its lobby calls.
+pub async fn drop_voice_session(state: &State, session_id: &str) -> ApiResult<()> {
+    let rows: Vec<LobbyVoice> = sqlx::query_as(&format!("SELECT {LV_COLS} FROM lobby_voice_states WHERE session_id = $1")).bind(session_id).fetch_all(&state.db).await?;
+    for v in &rows {
+        leave_voice(state, v).await?;
+    }
+    Ok(())
 }
