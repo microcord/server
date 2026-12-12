@@ -28,6 +28,7 @@ pub struct Config {
     pub limits: LimitsConfig,
     pub rate_limits: RateLimitConfig,
     pub features: FeaturesConfig,
+    pub embeds: EmbedsConfig,
 }
 
 impl Default for Config {
@@ -46,6 +47,7 @@ impl Default for Config {
             limits: LimitsConfig::default(),
             rate_limits: RateLimitConfig::default(),
             features: FeaturesConfig::default(),
+            embeds: EmbedsConfig::default(),
         }
     }
 }
@@ -322,6 +324,46 @@ pub struct FeaturesConfig {
 impl Default for FeaturesConfig {
     fn default() -> Self {
         Self { premium_type: 0, guild_features: vec![] }
+    }
+}
+
+/// Link previews.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbedsConfig {
+    /// Fetch URLs in messages and attach previews.
+    pub enabled: bool,
+    pub max_per_message: usize,
+    pub timeout_ms: u64,
+    /// Most bytes of a page read when looking for metadata.
+    pub max_bytes: usize,
+    pub max_redirects: usize,
+    pub user_agent: String,
+    /// Allow fetching loopback and private-network addresses. Keep off in production.
+    pub allow_private_networks: bool,
+    /// Hosts (and their subdomains) never fetched.
+    pub blocked_hosts: Vec<String>,
+    /// Optional outbound proxy URL. The proxy resolves names, so only IP literals are checked then.
+    pub proxy: Option<String>,
+    pub cache_secs: u64,
+    pub cache_entries: usize,
+}
+
+impl Default for EmbedsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_per_message: 5,
+            timeout_ms: 5000,
+            max_bytes: 1024 * 1024,
+            max_redirects: 5,
+            user_agent: "Mozilla/5.0 (compatible; dcb-link-preview/0.1)".into(),
+            allow_private_networks: false,
+            blocked_hosts: vec![],
+            proxy: None,
+            cache_secs: 3600,
+            cache_entries: 10_000,
+        }
     }
 }
 

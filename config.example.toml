@@ -96,3 +96,17 @@ message_window_ms = 5000               # ...in this window
 [features]
 premium_type = 0                       # Nitro level shown to clients: 0 none, 1 classic, 2 nitro, 3 basic
 guild_features = []                    # feature flags added to every guild, e.g. ["COMMUNITY"]
+
+[embeds]
+# Link previews: URLs in messages are fetched and turned into embeds.
+enabled = true
+max_per_message = 5
+timeout_ms = 5000
+max_bytes = 1048576               # most of a page read when looking for metadata
+max_redirects = 5
+user_agent = "Mozilla/5.0 (compatible; dcb-link-preview/0.1)"
+allow_private_networks = false    # keep off: stops previews from reaching internal services
+blocked_hosts = []                # e.g. ["internal.example.com"]; subdomains included
+# proxy = "http://egress-proxy:3128"   # the proxy resolves names, so only IP literals are checked then
+cache_secs = 3600
+cache_entries = 10000

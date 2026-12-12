@@ -9,8 +9,8 @@ permissions, members, bans, invites, messages, replies, mentions, pins, typing, 
 states, DMs and group DMs, friends and blocks, presence, the lazy member list, RESUME, and
 JSON/ETF with zlib-stream or zstd-stream compression. From stage 2: avatars, banners,
 guild and group DM icons, attachments (both the upload-slot flow and multipart), custom
-emojis, stickers, reactions and per-guild member avatars. Link embeds are next; voice
-is stage 5.
+emojis, stickers, reactions, per-guild member avatars and link previews (with a guard
+against fetching private addresses). Voice is stage 5.
 
 ## Run it
 
@@ -79,7 +79,7 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 ## Roadmap
 
 1. Text MVP (this)
-2. Avatars, icons, attachments, reactions, custom emojis, stickers and per-guild member avatars (done); link embeds
+2. Avatars, icons, attachments, reactions, custom emojis, stickers, member avatars, link previews (done)
 3. Threads, forums, webhooks, audit log, search, scheduled events
 4. Shared event bus and horizontal scaling, Redis-backed rate limits
 5. Voice and video

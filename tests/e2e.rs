@@ -42,6 +42,7 @@ async fn server() -> Option<Server> {
     cfg.gateway.public_url = gw.clone();
     cfg.gateway.heartbeat_interval_ms = 5000;
     cfg.rate_limits.enabled = false;
+    cfg.embeds.allow_private_networks = true;
     cfg.cdn.public_url = cdn.clone();
     cfg.cdn.local_path = std::env::temp_dir().join(format!("dcb-e2e-{}", rand_suffix())).to_string_lossy().into_owned();
     // Each in-process server is a separate "node", so give each its own snowflake worker id,
@@ -758,4 +759,57 @@ async fn stickers_flow() {
     assert_eq!(code, 204);
     let (_, list) = s.get(&format!("/guilds/{gid}/stickers"), &b).await;
     assert_eq!(list, json!([]));
+}
+
+#[tokio::test]
+async fn link_previews() {
+    use base64::Engine;
+    let Some(s) = server().await else { return };
+    // A tiny site to preview.
+    let site_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = format!("http://{}", site_l.local_addr().unwrap());
+    let png = base64::engine::general_purpose::STANDARD.decode(PNG_1X1).unwrap();
+    let app = axum::Router::new()
+        .route(
+            "/page",
+            axum::routing::get(|| async {
+                axum::response::Html(r#"<html><head><meta property="og:title" content="A page"><meta property="og:description" content="About things"><meta property="og:site_name" content="Site"><meta property="og:image" content="/pic.png"></head></html>"#)
+            }),
+        )
+        .route("/pic.png", axum::routing::get(move || { let png = png.clone(); async move { ([("content-type", "image/png")], png) } }))
+        .route("/moved", axum::routing::get(|| async { axum::response::Redirect::temporary("/page") }));
+    tokio::spawn(async move { axum::serve(site_l, app).await.unwrap() });
+
+    let (a, _) = s.user("unfurl_a").await;
+    let (gid, ch) = s.guild(&a).await;
+    let _ = gid;
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, 0).await;
+
+    let (_, m) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": format!("look {site}/moved and {site}/pic.png and <{site}/page>")})).await;
+    let mid = m["id"].as_str().unwrap().to_string();
+    ga.wait("MESSAGE_CREATE").await;
+    let up = ga.wait("MESSAGE_UPDATE").await;
+    assert_eq!(up["id"], mid);
+    let embeds = up["embeds"].as_array().unwrap();
+    assert_eq!(embeds.len(), 2, "{up}");
+    assert_eq!(embeds[0]["title"], "A page");
+    assert_eq!(embeds[0]["provider"]["name"], "Site");
+    assert_eq!(embeds[0]["thumbnail"]["url"], format!("{site}/pic.png"));
+    assert_eq!(embeds[1]["type"], "image");
+    assert_eq!(embeds[1]["thumbnail"]["width"], 1);
+    let (_, got) = s.get(&format!("/channels/{ch}/messages/{mid}"), &a).await;
+    assert_eq!(got["embeds"].as_array().unwrap().len(), 2);
+
+    // Editing the links away drops the previews; suppressing them does too.
+    let (st, _) = s.req(reqwest::Method::PATCH, &format!("/channels/{ch}/messages/{mid}"), Some(&a), Some(json!({"content": format!("only {site}/page now")}))).await;
+    assert_eq!(st, 200);
+    ga.wait("MESSAGE_UPDATE").await;
+    let up = ga.wait("MESSAGE_UPDATE").await;
+    assert_eq!(up["embeds"].as_array().unwrap().len(), 1, "{up}");
+    let (st, _) = s.req(reqwest::Method::PATCH, &format!("/channels/{ch}/messages/{mid}"), Some(&a), Some(json!({"flags": 4}))).await;
+    assert_eq!(st, 200);
+    ga.wait("MESSAGE_UPDATE").await;
+    let up = ga.wait("MESSAGE_UPDATE").await;
+    assert_eq!(up["embeds"], json!([]));
 }

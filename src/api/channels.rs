@@ -681,6 +681,9 @@ async fn create_message(
         }
     }
     state.dispatch(a.target(), "MESSAGE_CREATE", event);
+    if a.ch.guild_id.is_none() || a.has(perm::EMBED_LINKS) {
+        crate::unfurl::spawn(&state, a.target(), a.ch.guild_id, a.ch.id, row.id, row.content.clone(), row.flags as i64);
+    }
     Ok(Json(v))
 }
 
@@ -763,6 +766,9 @@ async fn edit_message(
         event["guild_id"] = json!(gid.to_string());
     }
     state.dispatch(a.target(), "MESSAGE_UPDATE", event);
+    if (b.content.is_some() || b.flags.is_some()) && (a.ch.guild_id.is_none() || a.has(perm::EMBED_LINKS)) {
+        crate::unfurl::spawn(&state, a.target(), a.ch.guild_id, a.ch.id, row.id, row.content.clone(), row.flags as i64);
+    }
     Ok(Json(v))
 }
 
