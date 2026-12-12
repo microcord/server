@@ -5351,3 +5351,119 @@ async fn lobby_members_messages_and_links() {
     let (st, _) = s.get(&format!("/lobbies/{lid}"), &a).await;
     assert_eq!(st, 404);
 }
+
+#[tokio::test]
+async fn app_widget_configs_identities_and_profile_widgets() {
+    let Some(s) = server().await else { return };
+    use reqwest::Method as M;
+    let (a, a_id) = s.user("aw_owner").await;
+    let (b, b_id) = s.user("aw_other").await;
+    let (_, app) = s.post("/applications", &a, json!({"name": "Widget Game"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let cfgs = format!("/applications/{app_id}/widget-configs");
+
+    // Widget configs: owner only, validated, draft until published.
+    let surfaces = json!({"widget_top": {"layout": "widget_top_hero", "components": {"header": {"fields": {"title": {"value_type": "custom_string", "presentation_type": "text", "value": "Rank"}}}}}});
+    let (st, _) = s.post(&cfgs, &b, json!({"display_name": "Stats", "surfaces": surfaces})).await;
+    assert_eq!(st, 404);
+    let (st, v) = s.post(&cfgs, &a, json!({"display_name": "Stats", "surfaces": {"nowhere": {}}})).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(50035)), "{v}");
+    let (st, cfg) = s.post(&cfgs, &a, json!({"display_name": "Stats", "surfaces": surfaces})).await;
+    assert_eq!(st, 200, "{cfg}");
+    assert_eq!((cfg["status"].clone(), cfg["published_at"].clone(), cfg["application_id"].clone()), (json!("draft"), Value::Null, json!(app_id)));
+    let cid = cfg["config_id"].as_str().unwrap().to_string();
+    let (st, v) = s.req(M::PATCH, &format!("{cfgs}/{cid}"), Some(&a), Some(json!({"display_name": "Ranked"}))).await;
+    assert_eq!((st, v["display_name"].clone(), v["surfaces"].clone()), (StatusCode::OK, json!("Ranked"), surfaces.clone()));
+    let (_, v) = s.get("/widget-configs/featured", &b).await;
+    assert!(!v["application_ids"].as_array().unwrap().contains(&json!(app_id)));
+    let (st, v) = s.post(&format!("{cfgs}/{cid}/publish"), &a, json!({})).await;
+    assert_eq!((st, v["status"].clone()), (StatusCode::OK, json!("published")));
+    assert!(v["published_at"].is_string());
+    let (_, v) = s.get("/widget-configs/featured", &b).await;
+    assert_eq!(v["configs"][app_id.as_str()][0]["config_id"], json!(cid), "{v}");
+    let (_, v) = s.get("/widget-configs/developer", &a).await;
+    assert_eq!(v["configs"][app_id.as_str()].as_array().unwrap().len(), 1);
+    let (_, v) = s.post(&format!("{cfgs}/{cid}/unpublish"), &a, json!({})).await;
+    assert_eq!(v["status"], "draft");
+    let (_, v) = s.get(&cfgs, &a).await;
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    let (_, v) = s.get("/widget-configs/layout-definitions", &a).await;
+    assert_eq!(v["widget_top_hero"]["surface"], "widget_top");
+    let (st, _) = s.req(M::DELETE, &format!("{cfgs}/{cid}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.req(M::DELETE, &format!("{cfgs}/{cid}"), Some(&a), None).await;
+    assert_eq!(st, 404);
+
+    // Identities: only the app's bot sets profile data; the user controls visibility.
+    let (_, t) = s.post(&format!("/applications/{app_id}/bot/reset"), &a, json!({})).await;
+    let bot = format!("Bot {}", t["token"].as_str().unwrap());
+    let prof = format!("/applications/{app_id}/users/{b_id}/identities/ext-42/profile");
+    let (st, v) = s.req(M::PATCH, &prof, Some(&a), Some(json!({"username": "x"}))).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::FORBIDDEN, json!(20002)));
+    let (st, _) = s.req(M::GET, &prof, Some(&bot), None).await;
+    assert_eq!(st, 404);
+    let body = json!({"username": "Gamer42", "metadata": {"level": "7"}, "data": {"primary": {"rank_name": "Gold", "total_wins": 12}, "dynamic": [{"name": "Kills", "value": 3, "type": 2}]}});
+    let (st, v) = s.req(M::PATCH, &prof, Some(&bot), Some(body)).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["username"].clone(), v["data_trusted"].clone()), (json!("Gamer42"), json!(true)));
+    assert_eq!(v["external_id"]["provider_issued_user_id"], "ext-42");
+    let (_, v) = s.req(M::GET, &prof, Some(&bot), None).await;
+    assert_eq!(v["data"]["primary"]["rank_name"], "Gold");
+    let (_, v) = s.get(&format!("/users/{b_id}/application-identities?with_profiles=true"), &a).await;
+    assert_eq!(v["identities"][0]["provider_issued_user_id"], "ext-42", "{v}");
+    assert_eq!(v["identities"][0]["profile"]["connection_visible"], true);
+    let (st, _) = s.req(M::PATCH, &format!("/users/@me/application-identities/{app_id}/ext-42/config"), Some(&b), Some(json!({"connection_visible": false}))).await;
+    assert_eq!(st, 204);
+    let (_, v) = s.get(&format!("/users/{b_id}/application-identities"), &a).await;
+    assert!(v["identities"].as_array().unwrap().is_empty(), "{v}");
+    let (_, v) = s.get(&format!("/users/{b_id}/application-identities"), &b).await;
+    assert_eq!(v["identities"].as_array().unwrap().len(), 1);
+
+    // Bulk lookup takes the application's OAuth2 token.
+    let (st, _) = s.post("/application-identities", &a, json!({"user_ids": [b_id]})).await;
+    assert_eq!(st, 401);
+    let tok = format!("oa.{}", unique("awtok"));
+    sqlx::query("INSERT INTO oauth2_grants (id, application_id, user_id, scopes, access_token, expires_at) VALUES ($1, $2, $3, $4, $5, now() + interval '1 hour')")
+        .bind(s.state.next_id())
+        .bind(app_id.parse::<i64>().unwrap())
+        .bind(a_id.parse::<i64>().unwrap())
+        .bind(vec!["identify".to_string()])
+        .bind(&tok)
+        .execute(&s.state.db)
+        .await
+        .unwrap();
+    let (st, v) = s.post("/application-identities", &format!("Bearer {tok}"), json!({"user_ids": [b_id, "junk"]})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v, json!([{"user_id": b_id, "external_user_id": "ext-42"}]));
+
+    // Profile widgets: one per type, ids kept across saves.
+    let w = json!({"widgets": [{"data": {"type": "favorite_games", "games": [{"game_id": app_id, "comment": "Best", "tags": ["expert", "open_to_teach"]}]}}]});
+    let (st, v) = s.req(M::PUT, "/users/@me/widgets", Some(&b), Some(w)).await;
+    assert_eq!(st, 200, "{v}");
+    let wid = v[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(v[0]["data"]["games"][0]["tags"], json!(["expert", "open_to_teach"]));
+    let again = json!({"widgets": [{"id": wid, "data": v[0]["data"]}, {"data": {"type": "played_games", "games": []}}]});
+    let (_, v2) = s.req(M::PUT, "/users/@me/widgets", Some(&b), Some(again)).await;
+    assert_eq!((v2[0]["id"].clone(), v2[0]["updated_at"].clone()), (v[0]["id"].clone(), v[0]["updated_at"].clone()));
+    let dup = json!({"widgets": [{"data": {"type": "played_games"}}, {"data": {"type": "played_games"}}]});
+    let (st, _) = s.req(M::PUT, "/users/@me/widgets", Some(&b), Some(dup)).await;
+    assert_eq!(st, 400);
+    let (_, v) = s.get("/users/@me/widgets/suggested-games", &b).await;
+    assert!(v["suggested_games"].as_array().unwrap().is_empty() && v["suggested_wishlist_games"].is_array(), "{v}");
+}
+
+#[tokio::test]
+async fn app_widget_guild_png() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("aw_png").await;
+    let (gid, _) = s.guild(&a).await;
+    let url = format!("{}/api/v9/guilds/{gid}/widget.png?style=banner2", s.api);
+    let res = s.http.get(&url).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/widget"), Some(&a), Some(json!({"enabled": true}))).await;
+    let res = s.http.get(&url).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "image/png");
+    let body = res.bytes().await.unwrap();
+    assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
+}

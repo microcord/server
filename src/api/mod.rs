@@ -50,6 +50,7 @@ pub mod account;
 pub mod reports;
 pub mod discovery;
 pub mod lobbies;
+pub mod app_widgets;
 
 use std::time::Duration;
 
@@ -218,6 +219,7 @@ fn routes() -> Router<State> {
         .merge(reports::routes())
         .merge(discovery::routes())
         .merge(lobbies::routes())
+        .merge(app_widgets::routes())
 }
 
 pub fn router(state: State) -> Router {
