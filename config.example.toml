@@ -69,6 +69,7 @@ heartbeat_interval_ms = 13750
 max_stream_viewers = 50                # people who can watch one Go Live stream at once; 0 = no limit
 dave = true                            # end-to-end encryption for clients that support it (DAVE)
 rtcp_report_interval_ms = 5000         # RTCP receiver reports to each client; 0 = off
+lobby_region = "us-east"               # voice region id that lobbies report (gateway lobby objects)
 
 [database]
 url = "postgres://dcb@localhost/dcb"

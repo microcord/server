@@ -88,6 +88,7 @@ impl FromRequestParts<State> for Auth {
             }
             let user = g.user.clone().ok_or(ApiError::Unauthorized)?;
             parts.extensions.insert(OAuthScopes(g.scopes));
+            parts.extensions.insert(OAuthApp(g.application_id));
             return Ok(Auth(user));
         }
         let client = parts.headers.get("x-super-properties").and_then(|v| v.to_str().ok()).map(client_from_super_properties);
@@ -114,6 +115,10 @@ pub fn client_from_super_properties(raw: &str) -> ClientInfo {
 /// Set on requests made with an OAuth2 Bearer token.
 #[derive(Clone)]
 pub struct OAuthScopes(pub Vec<String>);
+
+/// The application an OAuth2 Bearer token was granted to.
+#[derive(Clone, Copy)]
+pub struct OAuthApp(pub i64);
 
 /// Resolves a token to an active user.
 pub async fn authenticate(state: &State, token: &str) -> Result<Option<UserRow>, ApiError> {

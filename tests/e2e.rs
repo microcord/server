@@ -5512,3 +5512,78 @@ async fn app_widget_guild_png() {
     let body = res.bytes().await.unwrap();
     assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
 }
+
+/// An OAuth2 access token for `user`, granted to `app_id` with these scopes ("a+b").
+async fn oauth_token(s: &Server, owner: &str, app_id: &str, user: &str, scope: &str) -> String {
+    let redirect = "https://example.com/lobby-cb";
+    s.req(reqwest::Method::PATCH, &format!("/applications/{app_id}"), Some(owner), Some(json!({"redirect_uris": [redirect]}))).await;
+    let (_, sec) = s.post(&format!("/applications/{app_id}/reset"), owner, json!({})).await;
+    let secret = sec["secret"].as_str().unwrap().to_string();
+    let (_, r) = s.post(&format!("/oauth2/authorize?client_id={app_id}&scope={scope}&response_type=code&redirect_uri={redirect}"), user, json!({"authorize": true})).await;
+    let loc = url::Url::parse(r["location"].as_str().expect(&r.to_string())).unwrap();
+    let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    let v: Value = s.http.post(format!("{}/api/v9/oauth2/token", s.api)).basic_auth(app_id, Some(&secret))
+        .form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect)])
+        .send().await.unwrap().json().await.unwrap();
+    format!("Bearer {}", v["access_token"].as_str().expect(&v.to_string()))
+}
+
+#[tokio::test]
+async fn lobby_message_delete_oauth2_scope_and_region() {
+    use reqwest::Method as M;
+    let Some(s) = server_with(|c| c.voice.lobby_region = "eu-west".into()).await else { return };
+    let (a, _) = s.user("lbd_owner").await;
+    let (b, b_id) = s.user("lbd_bob").await;
+    let (c, c_id) = s.user("lbd_carol").await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+    let (_, l) = s.post("/lobbies", &a, json!({"members": [{"id": b_id}, {"id": c_id}]})).await;
+    let lid = l["id"].as_str().unwrap().to_string();
+    assert_eq!(gb.wait("LOBBY_CREATE").await["region"], "eu-west");
+
+    // Authors delete their own messages, the owning app any; others can't.
+    let (_, m1) = s.post(&format!("/lobbies/{lid}/messages"), &b, json!({"content": "oops"})).await;
+    let (_, m2) = s.post(&format!("/lobbies/{lid}/messages"), &c, json!({"content": "spam"})).await;
+    let (m1, m2) = (m1["id"].as_str().unwrap().to_string(), m2["id"].as_str().unwrap().to_string());
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{lid}/messages/{m1}"), Some(&c), None).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{lid}/messages/{m1}"), Some(&b), None).await;
+    assert_eq!(st, 204);
+    let ev = gb.wait("LOBBY_MESSAGE_DELETE").await;
+    assert_eq!((ev["id"].clone(), ev["lobby_id"].clone()), (json!(m1), json!(lid)));
+    let (st, err) = s.req(M::DELETE, &format!("/lobbies/{lid}/messages/{m1}"), Some(&b), None).await;
+    assert_eq!((st.as_u16(), err["code"].clone()), (404, json!(10008)));
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{lid}/messages/{m2}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    assert_eq!(gb.wait("LOBBY_MESSAGE_DELETE").await["id"], json!(m2));
+    let (_, list) = s.get(&format!("/lobbies/{lid}/messages"), &b).await;
+    assert_eq!(list, json!([]));
+
+    // OAuth2: lobby routes need lobbies.write, and act for the token's application.
+    let (_, app) = s.post("/applications", &a, json!({"name": "Lobby Game"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let ident = oauth_token(&s, &a, &app_id, &b, "identify").await;
+    let lw = oauth_token(&s, &a, &app_id, &b, "identify+lobbies.write").await;
+    let (st, err) = s.req(M::PUT, "/lobbies", Some(&ident), Some(json!({"secret": "oauth"}))).await;
+    assert_eq!((st.as_u16(), err["code"].clone()), (403, json!(50001)));
+    let (st, ol) = s.req(M::PUT, "/lobbies", Some(&lw), Some(json!({"secret": "oauth"}))).await;
+    assert_eq!(st, 200, "{ol}");
+    assert_eq!((ol["application_id"].clone(), ol["members"][0]["id"].clone()), (json!(app_id), json!(b_id)));
+    let olid = ol["id"].as_str().unwrap().to_string();
+    // The app's own secret space: the same secret from a plain user is another lobby.
+    let (_, other) = s.req(M::PUT, "/lobbies", Some(&b), Some(json!({"secret": "oauth"}))).await;
+    assert_ne!(other["id"], json!(olid));
+    let (st, msg) = s.post(&format!("/lobbies/{olid}/messages"), &lw, json!({"content": "hi"})).await;
+    assert_eq!(st, 200, "{msg}");
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{olid}/messages/{}", msg["id"].as_str().unwrap()), Some(&lw), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.post(&format!("/lobbies/{olid}/messages"), &ident, json!({"content": "hi"})).await;
+    assert_eq!(st, 403);
+    // Bot-only routes don't take Bearer tokens at all.
+    let (st, _) = s.get(&format!("/lobbies/{olid}"), &lw).await;
+    assert_eq!(st, 401);
+    let (st, _) = s.post("/lobbies", &lw, json!({})).await;
+    assert_eq!(st, 401);
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{olid}/members/@me"), Some(&lw), None).await;
+    assert_eq!(st, 204);
+}

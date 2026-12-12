@@ -2,7 +2,8 @@
 //! guild channel. The "application" that owns a lobby is the bot's application, or the
 //! user's own id for a plain account.
 
-use axum::extract::{Path, Query, State as AxState};
+use axum::extract::{FromRequestParts, Path, Query, State as AxState};
+use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{delete, patch, post, put};
@@ -34,6 +35,7 @@ pub fn routes() -> Router<State> {
         .route("/lobbies/{lobby_id}/members/{user_id}", put(add_member).delete(remove_member))
         .route("/lobbies/{lobby_id}/members/{user_id}/invites", post(invite_user))
         .route("/lobbies/{lobby_id}/messages", axum::routing::get(list_messages).post(create_message))
+        .route("/lobbies/{lobby_id}/messages/{message_id}", delete(delete_message))
         .route("/lobbies/{lobby_id}/messages/{message_id}/moderation-metadata", put(moderation_metadata))
         .route("/channels/{channel_id}/linked-lobby", delete(unlink_channel))
 }
@@ -80,6 +82,26 @@ async fn app_id(state: &State, me: &UserRow) -> ApiResult<i64> {
     Ok(app.unwrap_or(me.id))
 }
 
+/// The caller and the application it acts for. With an OAuth2 Bearer token (which the
+/// router lets through only with `lobbies.write`) that is the token's application.
+struct Caller {
+    me: UserRow,
+    app: i64,
+}
+
+impl FromRequestParts<State> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &State) -> Result<Self, Self::Rejection> {
+        let Auth(me) = Auth::from_request_parts(parts, state).await?;
+        let app = match parts.extensions.get::<super::OAuthApp>() {
+            Some(a) => a.0,
+            None => app_id(state, &me).await?,
+        };
+        Ok(Caller { me, app })
+    }
+}
+
 struct Ctx {
     lobby: Lobby,
     owner: bool,
@@ -101,9 +123,10 @@ async fn fetch(state: &State, id: i64) -> ApiResult<Option<Lobby>> {
 }
 
 /// Loads a lobby the caller owns or is in.
-async fn load(state: &State, lobby_id: &str, me: &UserRow) -> ApiResult<Ctx> {
+async fn load(state: &State, lobby_id: &str, c: &Caller) -> ApiResult<Ctx> {
+    let me = &c.me;
     let lobby = fetch(state, parse_id("lobby_id", lobby_id)?).await?.ok_or_else(unknown_lobby)?;
-    let owner = lobby.application_id == app_id(state, me).await?;
+    let owner = lobby.application_id == c.app;
     let member: Option<i32> = sqlx::query_scalar("SELECT flags FROM lobby_members WHERE lobby_id = $1 AND user_id = $2")
         .bind(lobby.id)
         .bind(me.id)
@@ -146,7 +169,7 @@ async fn lobby_json(state: &State, l: &Lobby, gateway: bool) -> ApiResult<Value>
     }
     if gateway {
         v["voice_states"] = json!([]);
-        v["region"] = json!("us-east");
+        v["region"] = json!(state.cfg.voice.lobby_region);
     }
     Ok(v)
 }
@@ -312,14 +335,14 @@ async fn insert_lobby(state: &State, app: i64, secret: Option<&str>, body: &Valu
     .await?)
 }
 
-async fn create(AxState(state): AxState<State>, Auth(me): Auth, body: Option<Json<Value>>) -> ApiResult<Json<Value>> {
+async fn create(AxState(state): AxState<State>, caller: Caller, body: Option<Json<Value>>) -> ApiResult<Json<Value>> {
     let body = body.map(|b| b.0).unwrap_or(Value::Null);
     let members = if body["members"].is_null() { vec![] } else { member_list("members", &body["members"], 0, 25)? };
     let users = crate::db::users(&state.db, &members.iter().map(|m| m.id).collect::<Vec<_>>()).await?;
     if let Some((i, _)) = members.iter().enumerate().find(|(_, m)| !users.contains_key(&m.id)) {
         return Err(ApiError::field(&format!("members.{i}.id"), "USER_NOT_FOUND", "Unknown user"));
     }
-    let l = insert_lobby(&state, app_id(&state, &me).await?, None, &body, "metadata").await?;
+    let l = insert_lobby(&state, caller.app, None, &body, "metadata").await?;
     for m in &members {
         sqlx::query("INSERT INTO lobby_members (lobby_id, user_id, metadata, flags) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
             .bind(l.id)
@@ -333,13 +356,13 @@ async fn create(AxState(state): AxState<State>, Auth(me): Auth, body: Option<Jso
     Ok(Json(lobby_json(&state, &l, false).await?))
 }
 
-async fn join_or_create(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+async fn join_or_create(AxState(state): AxState<State>, caller: Caller, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
     let secret = body["secret"].as_str().ok_or_else(|| ApiError::field("secret", "BASE_TYPE_REQUIRED", "This field is required"))?;
     if secret.chars().count() > 250 {
         return Err(too_long("secret", 250));
     }
     let member_meta = meta(&body, "member_metadata")?;
-    let app = app_id(&state, &me).await?;
+    let app = caller.app;
     // Secrets stop letting new people in after 30 days.
     let existing = sqlx::query_as::<_, Lobby>(&format!(
         "SELECT {COLS} FROM lobbies WHERE application_id = $1 AND secret = $2 AND created_at > now() - interval '30 days' ORDER BY id DESC LIMIT 1"
@@ -352,17 +375,17 @@ async fn join_or_create(AxState(state): AxState<State>, Auth(me): Auth, Json(bod
         Some(l) => l,
         None => insert_lobby(&state, app, Some(secret), &body, "lobby_metadata").await?,
     };
-    put_member(&state, &l, me.id, member_meta, None).await?;
+    put_member(&state, &l, caller.me.id, member_meta, None).await?;
     Ok(Json(lobby_json(&state, &l, false).await?))
 }
 
-async fn get_lobby(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby_id): Path<String>) -> ApiResult<Json<Value>> {
-    let c = load(&state, &lobby_id, &me).await?;
+async fn get_lobby(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): Path<String>) -> ApiResult<Json<Value>> {
+    let c = load(&state, &lobby_id, &caller).await?;
     Ok(Json(lobby_json(&state, &c.lobby, false).await?))
 }
 
-async fn modify(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby_id): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    let c = load(&state, &lobby_id, &me).await?;
+async fn modify(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let c = load(&state, &lobby_id, &caller).await?;
     c.require_owner()?;
     let mut l = c.lobby;
     if body.get("metadata").is_some() {
@@ -394,8 +417,8 @@ async fn modify(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby_id): 
     Ok(Json(lobby_json(&state, &l, false).await?))
 }
 
-async fn delete_lobby(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby_id): Path<String>) -> ApiResult<Response> {
-    let c = load(&state, &lobby_id, &me).await?;
+async fn delete_lobby(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): Path<String>) -> ApiResult<Response> {
+    let c = load(&state, &lobby_id, &caller).await?;
     c.require_owner()?;
     let ids = member_ids(&state, c.lobby.id).await?;
     sqlx::query("DELETE FROM lobbies WHERE id = $1").bind(c.lobby.id).execute(&state.db).await?;
@@ -445,14 +468,14 @@ async fn set_link(state: &State, l: &mut Lobby, channel: Option<i64>, by: i64) -
     dispatch_members(state, l, "LOBBY_UPDATE", lobby_json(state, l, true).await?).await
 }
 
-async fn link_channel(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby_id): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    let mut c = load(&state, &lobby_id, &me).await?;
+async fn link_channel(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let mut c = load(&state, &lobby_id, &caller).await?;
     if !c.owner && c.member.is_none_or(|f| f & CAN_LINK_LOBBY == 0) {
         return Err(ApiError::missing_permissions());
     }
     let channel = if body["channel_id"].is_null() { None } else { Some(snowflake("channel_id", &body["channel_id"])?) };
     if let Some(cid) = channel {
-        let a = channel_access(&state, &cid.to_string(), me.id).await?;
+        let a = channel_access(&state, &cid.to_string(), caller.me.id).await?;
         a.require(perm::MANAGE_CHANNELS)?;
         if a.ch.guild_id.is_none() {
             return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50024, "Cannot execute action on this channel type"));
@@ -466,34 +489,34 @@ async fn link_channel(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby
             return Err(ApiError::field("channel_id", "CHANNEL_ALREADY_LINKED", "This channel is already linked to a lobby."));
         }
     }
-    set_link(&state, &mut c.lobby, channel, me.id).await?;
+    set_link(&state, &mut c.lobby, channel, caller.me.id).await?;
     Ok(Json(lobby_json(&state, &c.lobby, false).await?))
 }
 
-async fn unlink_channel(AxState(state): AxState<State>, Auth(me): Auth, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {
-    let a = channel_access(&state, &channel_id, me.id).await?;
+async fn unlink_channel(AxState(state): AxState<State>, caller: Caller, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {
+    let a = channel_access(&state, &channel_id, caller.me.id).await?;
     a.require(perm::MANAGE_CHANNELS)?;
     let linked = sqlx::query_as::<_, Lobby>(&format!("SELECT {COLS} FROM lobbies WHERE linked_channel_id = $1")).bind(a.ch.id).fetch_optional(&state.db).await?;
     let mut l = linked.ok_or_else(unknown_lobby)?;
-    set_link(&state, &mut l, None, me.id).await?;
+    set_link(&state, &mut l, None, caller.me.id).await?;
     let mut v = a.ch.json(true);
     v["linked_lobby"] = Value::Null;
     Ok(Json(v))
 }
 
-async fn leave(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby_id): Path<String>) -> ApiResult<Response> {
-    let c = load(&state, &lobby_id, &me).await?;
+async fn leave(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): Path<String>) -> ApiResult<Response> {
+    let c = load(&state, &lobby_id, &caller).await?;
     c.require_member()?;
-    drop_member(&state, &c.lobby, me.id).await?;
+    drop_member(&state, &c.lobby, caller.me.id).await?;
     Ok(no_content())
 }
 
-async fn lobby_invite(state: &State, me: &UserRow, lobby_id: &str, target: Option<&str>) -> ApiResult<Json<Value>> {
-    let c = load(state, lobby_id, me).await?;
+async fn lobby_invite(state: &State, caller: &Caller, lobby_id: &str, target: Option<&str>) -> ApiResult<Json<Value>> {
+    let c = load(state, lobby_id, caller).await?;
     let uid = match target {
         None => {
             c.require_member()?;
-            me.id
+            caller.me.id
         }
         Some(u) => parse_id("user_id", u)?,
     };
@@ -522,7 +545,7 @@ async fn lobby_invite(state: &State, me: &UserRow, lobby_id: &str, target: Optio
         .bind(code)
         .bind(ch.guild_id)
         .bind(cid)
-        .bind(me.id)
+        .bind(caller.me.id)
         .fetch_optional(&state.db)
         .await?;
         if let Some(r) = r {
@@ -538,16 +561,16 @@ async fn lobby_invite(state: &State, me: &UserRow, lobby_id: &str, target: Optio
     Ok(Json(json!({"code": inv.code})))
 }
 
-async fn invite_me(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby_id): Path<String>) -> ApiResult<Json<Value>> {
-    lobby_invite(&state, &me, &lobby_id, None).await
+async fn invite_me(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): Path<String>) -> ApiResult<Json<Value>> {
+    lobby_invite(&state, &caller, &lobby_id, None).await
 }
 
-async fn invite_user(AxState(state): AxState<State>, Auth(me): Auth, Path((lobby_id, user_id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
-    lobby_invite(&state, &me, &lobby_id, Some(&user_id)).await
+async fn invite_user(AxState(state): AxState<State>, caller: Caller, Path((lobby_id, user_id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+    lobby_invite(&state, &caller, &lobby_id, Some(&user_id)).await
 }
 
-async fn bulk_members(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby_id): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    let c = load(&state, &lobby_id, &me).await?;
+async fn bulk_members(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let c = load(&state, &lobby_id, &caller).await?;
     c.require_owner()?;
     let mut out = vec![];
     for m in member_list("", &body, 1, 25)? {
@@ -562,11 +585,11 @@ async fn bulk_members(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby
 
 async fn add_member(
     AxState(state): AxState<State>,
-    Auth(me): Auth,
+    caller: Caller,
     Path((lobby_id, user_id)): Path<(String, String)>,
     body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
-    let c = load(&state, &lobby_id, &me).await?;
+    let c = load(&state, &lobby_id, &caller).await?;
     c.require_owner()?;
     let uid = parse_id("user_id", &user_id)?;
     let body = body.map(|b| b.0).unwrap_or(Value::Null);
@@ -574,8 +597,8 @@ async fn add_member(
     Ok(Json(put_member(&state, &c.lobby, uid, meta(&body, "metadata")?, Some(flags)).await?))
 }
 
-async fn remove_member(AxState(state): AxState<State>, Auth(me): Auth, Path((lobby_id, user_id)): Path<(String, String)>) -> ApiResult<Response> {
-    let c = load(&state, &lobby_id, &me).await?;
+async fn remove_member(AxState(state): AxState<State>, caller: Caller, Path((lobby_id, user_id)): Path<(String, String)>) -> ApiResult<Response> {
+    let c = load(&state, &lobby_id, &caller).await?;
     c.require_owner()?;
     drop_member(&state, &c.lobby, parse_id("user_id", &user_id)?).await?;
     Ok(no_content())
@@ -620,8 +643,8 @@ struct ListQuery {
     limit: Option<i64>,
 }
 
-async fn list_messages(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby_id): Path<String>, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
-    let c = load(&state, &lobby_id, &me).await?;
+async fn list_messages(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): Path<String>, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+    let c = load(&state, &lobby_id, &caller).await?;
     let limit = int("limit", &json!(q.limit), 1, 200)?.unwrap_or(50);
     let rows = sqlx::query_as::<_, Msg>(&format!("SELECT {MSG_COLS} FROM lobby_messages WHERE lobby_id = $1 ORDER BY id DESC LIMIT $2"))
         .bind(c.lobby.id)
@@ -636,8 +659,8 @@ async fn list_messages(AxState(state): AxState<State>, Auth(me): Auth, Path(lobb
     Ok(Json(json!(out)))
 }
 
-async fn create_message(AxState(state): AxState<State>, Auth(me): Auth, Path(lobby_id): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
-    let c = load(&state, &lobby_id, &me).await?;
+async fn create_message(AxState(state): AxState<State>, caller: Caller, Path(lobby_id): Path<String>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
+    let c = load(&state, &lobby_id, &caller).await?;
     let content = body["content"].as_str().unwrap_or("");
     if content.trim().is_empty() {
         return Err(ApiError::cannot_send_empty());
@@ -651,23 +674,23 @@ async fn create_message(AxState(state): AxState<State>, Auth(me): Auth, Path(lob
     ))
     .bind(state.next_id())
     .bind(c.lobby.id)
-    .bind(me.id)
+    .bind(caller.me.id)
     .bind(content)
     .bind(metadata)
     .fetch_one(&state.db)
     .await?;
-    let v = message_json(&c.lobby, &m, me.public_json());
+    let v = message_json(&c.lobby, &m, caller.me.public_json());
     dispatch_members(&state, &c.lobby, "LOBBY_MESSAGE_CREATE", v.clone()).await?;
     Ok(Json(v))
 }
 
 async fn moderation_metadata(
     AxState(state): AxState<State>,
-    Auth(me): Auth,
+    caller: Caller,
     Path((lobby_id, message_id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    let c = load(&state, &lobby_id, &me).await?;
+    let c = load(&state, &lobby_id, &caller).await?;
     c.require_owner()?;
     let md = metadata("metadata", &body, 5, 2000)?;
     let m = sqlx::query_as::<_, Msg>(&format!(
@@ -681,5 +704,25 @@ async fn moderation_metadata(
     .ok_or_else(ApiError::unknown_message)?;
     let v = message_json(&c.lobby, &m, author_json(&state, m.author_id).await?);
     dispatch_members(&state, &c.lobby, "LOBBY_MESSAGE_UPDATE", v).await?;
+    Ok(no_content())
+}
+
+/// Deletes a lobby message: its author, or the application that owns the lobby.
+async fn delete_message(AxState(state): AxState<State>, caller: Caller, Path((lobby_id, message_id)): Path<(String, String)>) -> ApiResult<Response> {
+    let c = load(&state, &lobby_id, &caller).await?;
+    let mid = parse_id("message_id", &message_id)?;
+    let author: i64 = sqlx::query_scalar("SELECT author_id FROM lobby_messages WHERE id = $1 AND lobby_id = $2")
+        .bind(mid)
+        .bind(c.lobby.id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(ApiError::unknown_message)?;
+    if author != caller.me.id && !c.owner {
+        return Err(ApiError::missing_permissions());
+    }
+    let gone = sqlx::query("DELETE FROM lobby_messages WHERE id = $1 AND lobby_id = $2").bind(mid).bind(c.lobby.id).execute(&state.db).await?;
+    if gone.rows_affected() > 0 {
+        dispatch_members(&state, &c.lobby, "LOBBY_MESSAGE_DELETE", json!({"id": id_str(mid), "lobby_id": id_str(c.lobby.id)})).await?;
+    }
     Ok(no_content())
 }

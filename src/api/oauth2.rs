@@ -316,6 +316,13 @@ pub fn scope_for(method: &Method, path: &str) -> Option<&'static str> {
         ("GET" | "POST" | "PUT" | "PATCH" | "DELETE", ["applications", _, "guilds", _, "commands"]) => Some("applications.commands.update"),
         ("GET" | "POST" | "PATCH" | "DELETE", ["applications", _, "guilds", _, "commands", _]) => Some("applications.commands.update"),
         ("GET" | "PUT", ["applications", _, "guilds", _, "commands", _, "permissions"]) => Some("applications.commands.permissions.update"),
+        // The lobby routes documented for OAuth2; the rest are for bots only.
+        ("PUT", ["lobbies"])
+        | ("DELETE", ["lobbies", _, "members", "@me"])
+        | ("POST", ["lobbies", _, "members", _, "invites"])
+        | ("PATCH", ["lobbies", _, "channel-linking"])
+        | ("GET" | "POST", ["lobbies", _, "messages"])
+        | ("DELETE", ["lobbies", _, "messages", _]) => Some("lobbies.write"),
         _ => None,
     }
 }

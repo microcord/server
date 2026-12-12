@@ -666,6 +666,8 @@ pub struct VoiceConfig {
     pub dave: bool,
     /// How often the server sends each client RTCP receiver reports; 0 turns them off.
     pub rtcp_report_interval_ms: u64,
+    /// The voice region id lobbies say they are hosted from (`region` on gateway lobby objects).
+    pub lobby_region: String,
 }
 
 impl Default for VoiceConfig {
@@ -683,6 +685,7 @@ impl Default for VoiceConfig {
             max_stream_viewers: 50,
             dave: true,
             rtcp_report_interval_ms: 5000,
+            lobby_region: "us-east".into(),
         }
     }
 }
