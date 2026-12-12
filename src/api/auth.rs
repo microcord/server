@@ -157,7 +157,11 @@ async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>
     .await;
     if let Err(sqlx::Error::Database(e)) = &res {
         if e.is_unique_violation() {
-            return Err(ApiError::field("username", "USERNAME_ALREADY_TAKEN", "Username is unavailable."));
+            match e.constraint() {
+                Some("users_username_unique") => return Err(ApiError::field("username", "USERNAME_ALREADY_TAKEN", "Username is unavailable.")),
+                Some("users_email_unique") => return Err(ApiError::field("email", "EMAIL_ALREADY_REGISTERED", "Email is already registered.")),
+                _ => {}
+            }
         }
     }
     res?;

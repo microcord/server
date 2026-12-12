@@ -1,0 +1,497 @@
+//! End-to-end tests: real HTTP and WebSocket against an in-process server and Postgres.
+//!
+//! Needs a database: DCB_TEST_DATABASE_URL (default postgres://dcb@127.0.0.1/dcb_test).
+//! Tests are skipped, not failed, when it can't be reached.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use reqwest::{Client, StatusCode};
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message;
+
+struct Server {
+    api: String,
+    gw: String,
+    http: Client,
+}
+
+async fn server() -> Option<Server> {
+    let url = std::env::var("DCB_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://dcb@127.0.0.1/dcb_test".into());
+    let db = match sqlx::postgres::PgPoolOptions::new().max_connections(10).acquire_timeout(Duration::from_secs(3)).connect(&url).await {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("skipping: no test database ({e})");
+            return None;
+        }
+    };
+    sqlx::migrate!("./migrations").run(&db).await.expect("migrations");
+
+    let api_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", api_l.local_addr().unwrap());
+    let gw = format!("ws://{}", gw_l.local_addr().unwrap());
+
+    let mut cfg = dcb::config::Config::default();
+    cfg.security.token_secret = "test-secret".into();
+    cfg.api.public_url = api.clone();
+    cfg.gateway.public_url = gw.clone();
+    cfg.gateway.heartbeat_interval_ms = 5000;
+    cfg.rate_limits.enabled = false;
+    // Each in-process server is a separate "node", so give each its own snowflake worker id,
+    // exactly as a multi-node deployment must.
+    static WORKER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let n = WORKER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    cfg.snowflake.worker_id = n % 32;
+    cfg.snowflake.process_id = ((std::process::id() as u8) ^ (n / 32)) % 32;
+    let state = Arc::new(dcb::state::AppState::new(cfg, db).unwrap());
+
+    let api_app = dcb::api::router(state.clone());
+    tokio::spawn(async move { axum::serve(api_l, api_app).await.unwrap() });
+    let gw_app = dcb::gateway::router(state.clone());
+    tokio::spawn(async move { axum::serve(gw_l, gw_app).await.unwrap() });
+    Some(Server { api, gw, http: Client::new() })
+}
+
+fn unique(prefix: &str) -> String {
+    format!("{prefix}{}", rand_suffix())
+}
+
+fn rand_suffix() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() % 1_000_000_000;
+    format!("{t}{}", N.fetch_add(1, Ordering::SeqCst))
+}
+
+impl Server {
+    async fn req(&self, method: reqwest::Method, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+        let mut r = self.http.request(method, format!("{}/api/v9{}", self.api, path));
+        if let Some(t) = token {
+            r = r.header("authorization", t);
+        }
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let res = r.send().await.unwrap();
+        let status = res.status();
+        let text = res.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+    async fn get(&self, path: &str, t: &str) -> (StatusCode, Value) {
+        self.req(reqwest::Method::GET, path, Some(t), None).await
+    }
+    async fn post(&self, path: &str, t: &str, b: Value) -> (StatusCode, Value) {
+        self.req(reqwest::Method::POST, path, Some(t), Some(b)).await
+    }
+
+    /// Registers a user and returns (token, user id).
+    async fn user(&self, name: &str) -> (String, String) {
+        let username = unique(name);
+        let (s, v) = self
+            .req(
+                reqwest::Method::POST,
+                "/auth/register",
+                None,
+                Some(json!({"username": username, "password": "correct horse battery", "email": format!("{username}@example.com"), "date_of_birth": "1999-01-01", "consent": true})),
+            )
+            .await;
+        assert_eq!(s, 200, "register: {v}");
+        let token = v["token"].as_str().unwrap().to_string();
+        let (_, me) = self.get("/users/@me", &token).await;
+        (token, me["id"].as_str().unwrap().to_string())
+    }
+
+    /// Creates a guild and returns (guild id, general channel id).
+    async fn guild(&self, token: &str) -> (String, String) {
+        let (s, g) = self.post("/guilds", token, json!({"name": "Test Guild"})).await;
+        assert_eq!(s, 200, "{g}");
+        (g["id"].as_str().unwrap().into(), g["system_channel_id"].as_str().unwrap().into())
+    }
+
+    async fn join(&self, owner: &str, channel: &str, joiner: &str) {
+        let (s, inv) = self.post(&format!("/channels/{channel}/invites"), owner, json!({})).await;
+        assert_eq!(s, 200, "{inv}");
+        let (s, v) = self.post(&format!("/invites/{}", inv["code"].as_str().unwrap()), joiner, json!({})).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["new_member"], true);
+    }
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct Gw {
+    ws: Ws,
+    zlib: Option<flate2::Decompress>,
+    zstd: Option<zstd::stream::raw::Decoder<'static>>,
+    etf: bool,
+    seq: u64,
+}
+
+impl Gw {
+    async fn connect(server: &Server, query: &str) -> Gw {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("{}/?{query}", server.gw)).await.unwrap();
+        let zlib = query.contains("zlib-stream").then(|| flate2::Decompress::new(true));
+        let zstd = query.contains("zstd-stream").then(|| zstd::stream::raw::Decoder::new().unwrap());
+        let mut g = Gw { ws, zlib, zstd, etf: query.contains("etf"), seq: 0 };
+        let hello = g.recv().await;
+        assert_eq!(hello["op"], 10);
+        assert!(hello["d"]["heartbeat_interval"].as_u64().unwrap() > 0);
+        g
+    }
+
+    async fn send(&mut self, v: Value) {
+        let msg = if self.etf { Message::Binary(dcb::gateway::etf::encode(&v).into()) } else { Message::Text(v.to_string().into()) };
+        self.ws.send(msg).await.unwrap();
+    }
+
+    async fn recv(&mut self) -> Value {
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(10), self.ws.next()).await.expect("gateway timed out").expect("closed").unwrap();
+            let bytes = match m {
+                Message::Text(t) => t.as_bytes().to_vec(),
+                Message::Binary(b) => b.to_vec(),
+                Message::Close(f) => panic!("gateway closed: {f:?}"),
+                _ => continue,
+            };
+            let plain = match &mut self.zlib {
+                Some(z) => {
+                    let mut out = Vec::new();
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut pos = 0usize;
+                    loop {
+                        let (i0, o0) = (z.total_in(), z.total_out());
+                        z.decompress(&bytes[pos..], &mut buf, flate2::FlushDecompress::Sync).unwrap();
+                        let (read, wrote) = ((z.total_in() - i0) as usize, (z.total_out() - o0) as usize);
+                        pos += read;
+                        out.extend_from_slice(&buf[..wrote]);
+                        if pos >= bytes.len() && wrote < buf.len() {
+                            break;
+                        }
+                    }
+                    out
+                }
+                None => match &mut self.zstd {
+                    Some(d) => {
+                        use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+                        let mut out = Vec::new();
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut input = InBuffer::around(&bytes);
+                        loop {
+                            let mut o = OutBuffer::around(&mut buf[..]);
+                            d.run(&mut input, &mut o).unwrap();
+                            let wrote = o.pos();
+                            out.extend_from_slice(&buf[..wrote]);
+                            if input.pos() >= bytes.len() && wrote < buf.len() {
+                                break;
+                            }
+                        }
+                        out
+                    }
+                    None => bytes,
+                },
+            };
+            let v: Value = if self.etf { dcb::gateway::etf::decode(&plain).unwrap() } else { serde_json::from_slice(&plain).unwrap() };
+            if let Some(s) = v["s"].as_u64() {
+                self.seq = s;
+            }
+            return v;
+        }
+    }
+
+    /// Waits for a dispatch with this name, skipping others.
+    async fn wait(&mut self, t: &str) -> Value {
+        loop {
+            let v = self.recv().await;
+            if v["t"] == t {
+                return v["d"].clone();
+            }
+        }
+    }
+
+    /// Returns the next dispatch matching `pred` or None if none arrives in `ms`.
+    async fn none_within(&mut self, ms: u64, t: &str) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            match tokio::time::timeout(left, self.recv()).await {
+                Err(_) => return true,
+                Ok(v) if v["t"] == t => return false,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    async fn identify(&mut self, token: &str, caps: u64) -> Value {
+        self.send(json!({"op": 2, "d": {"token": token, "capabilities": caps, "properties": {"os": "Linux", "browser": "Chrome"}, "presence": {"status": "online", "activities": []}}})).await;
+        self.wait("READY").await
+    }
+}
+
+const MODERN_CAPS: u64 = 1734653;
+
+#[tokio::test]
+async fn auth_errors_look_like_discord() {
+    let Some(s) = server().await else { return };
+    let (t, _) = s.user("errs").await;
+    let (st, v) = s.req(reqwest::Method::POST, "/auth/login", None, Some(json!({"login": "nobody@example.com", "password": "nope"}))).await;
+    assert_eq!(st, 400);
+    assert_eq!(v["code"], 50035);
+    assert_eq!(v["errors"]["login"]["_errors"][0]["code"], "INVALID_LOGIN");
+    let (st, v) = s.req(reqwest::Method::GET, "/users/@me", Some("garbage"), None).await;
+    assert_eq!(st, 401);
+    assert_eq!(v["code"], 0);
+    let (_, ch) = s.guild(&t).await;
+    let (st, v) = s.post(&format!("/channels/{ch}/messages"), &t, json!({"content": "   "})).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(50006)));
+    let (st, v) = s.post(&format!("/channels/{ch}/messages"), &t, json!({"content": "x".repeat(2001)})).await;
+    assert_eq!(st, 400);
+    assert_eq!(v["errors"]["content"]["_errors"][0]["code"], "BASE_TYPE_MAX_LENGTH");
+    let (st, v) = s.req(reqwest::Method::GET, "/channels/notanid", Some(&t), None).await;
+    assert_eq!(st, 400, "{v}");
+}
+
+#[tokio::test]
+async fn ready_and_message_fanout() {
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("alice").await;
+    let (b, b_id) = s.user("bob").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+
+    // Modern client: compressed, deduped, client state v2.
+    let mut ga = Gw::connect(&s, "v=9&encoding=json&compress=zlib-stream").await;
+    let ready = ga.identify(&a, MODERN_CAPS).await;
+    assert_eq!(ready["user"]["id"], a_id);
+    let g = ready["guilds"].as_array().unwrap().iter().find(|g| g["id"] == gid).expect("guild in READY").clone();
+    assert_eq!(g["properties"]["name"], "Test Guild");
+    assert!(g.get("members").is_none());
+    assert!(ready["merged_members"].is_array());
+    assert!(ready["user_settings_proto"].is_string());
+    assert!(ready["read_state"]["entries"].is_array());
+    let supp = ga.wait("READY_SUPPLEMENTAL").await;
+    assert!(supp["merged_presences"]["guilds"].is_array());
+
+    // Older client: plain JSON, no capabilities.
+    let mut gb = Gw::connect(&s, "v=9").await;
+    let ready_b = gb.identify(&b, 0).await;
+    let g = ready_b["guilds"].as_array().unwrap().iter().find(|g| g["id"] == gid).unwrap().clone();
+    assert_eq!(g["name"], "Test Guild");
+    assert_eq!(g["members"][0]["user"]["id"], b_id);
+    assert!(ready_b["user_settings"].is_object());
+
+    // A message from Alice reaches Bob with guild_id and member.
+    let (st, sent) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": format!("hi <@{b_id}>"), "nonce": "42"})).await;
+    assert_eq!(st, 200, "{sent}");
+    assert_eq!(sent["mentions"][0]["id"], b_id);
+    let ev = gb.wait("MESSAGE_CREATE").await;
+    assert_eq!(ev["id"], sent["id"]);
+    assert_eq!(ev["guild_id"], gid);
+    assert_eq!(ev["nonce"], "42");
+    assert!(ev["member"]["roles"].is_array());
+    let ev = ga.wait("MESSAGE_CREATE").await;
+    assert_eq!(ev["id"], sent["id"]);
+
+    // Edit and delete are fanned out too.
+    let (st, _) = s.req(reqwest::Method::PATCH, &format!("/channels/{ch}/messages/{}", sent["id"].as_str().unwrap()), Some(&a), Some(json!({"content": "edited"}))).await;
+    assert_eq!(st, 200);
+    assert_eq!(gb.wait("MESSAGE_UPDATE").await["content"], "edited");
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{ch}/messages/{}", sent["id"].as_str().unwrap()), Some(&b), None).await;
+    assert_eq!(st, 403, "bob cannot delete alice's message");
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{ch}/messages/{}", sent["id"].as_str().unwrap()), Some(&a), None).await;
+    assert_eq!(st, 204);
+    assert_eq!(gb.wait("MESSAGE_DELETE").await["id"], sent["id"]);
+
+    // Lazy member list for the channel.
+    gb.send(json!({"op": 37, "d": {"subscriptions": {gid.clone(): {"typing": true, "channels": {ch.clone(): [[0, 99]]}}}}})).await;
+    let list = gb.wait("GUILD_MEMBER_LIST_UPDATE").await;
+    assert_eq!(list["id"], "everyone");
+    assert_eq!(list["member_count"], 2);
+    assert_eq!(list["ops"][0]["op"], "SYNC");
+
+    // Member requests.
+    gb.send(json!({"op": 8, "d": {"guild_id": [gid.clone()], "user_ids": [a_id.clone()], "presences": true, "nonce": "n1"}})).await;
+    let chunk = gb.wait("GUILD_MEMBERS_CHUNK").await;
+    assert_eq!(chunk["nonce"], "n1");
+    assert_eq!(chunk["members"][0]["user"]["id"], a_id);
+    assert_eq!(chunk["presences"][0]["status"], "online");
+}
+
+#[tokio::test]
+async fn hidden_channels_stay_hidden() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("owner").await;
+    let (b, _) = s.user("member").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let (st, secret) = s
+        .post(
+            &format!("/guilds/{gid}/channels"),
+            &a,
+            json!({"name": "Staff Only", "type": 0, "permission_overwrites": [{"id": gid, "type": 0, "allow": "0", "deny": "1024"}]}),
+        )
+        .await;
+    assert_eq!(st, 200, "{secret}");
+    assert_eq!(secret["name"], "staff-only");
+    let sid = secret["id"].as_str().unwrap();
+
+    let mut gb = Gw::connect(&s, "v=9&encoding=etf").await;
+    gb.identify(&b, MODERN_CAPS).await;
+
+    let (st, v) = s.get(&format!("/channels/{sid}/messages"), &b).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::FORBIDDEN, json!(50001)));
+    let (st, _) = s.post(&format!("/channels/{sid}/messages"), &b, json!({"content": "let me in"})).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.post(&format!("/channels/{sid}/messages"), &a, json!({"content": "secret plans"})).await;
+    assert_eq!(st, 200);
+    assert!(gb.none_within(800, "MESSAGE_CREATE").await, "bob must not see the hidden channel's message");
+
+    // Bob cannot manage the guild.
+    let (st, v) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}"), Some(&b), Some(json!({"name": "pwned"}))).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::FORBIDDEN, json!(50013)));
+
+    // Give Bob a role that can see it.
+    let (st, role) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "Staff", "permissions": "1024"})).await;
+    assert_eq!(st, 200, "{role}");
+    let rid = role["id"].as_str().unwrap();
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/channels/{sid}/permissions/{rid}"), Some(&a), Some(json!({"type": 0, "allow": "1024", "deny": "0"}))).await;
+    assert_eq!(st, 204);
+    let (_, me_b) = s.get("/users/@me", &b).await;
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/guilds/{gid}/members/{}/roles/{rid}", me_b["id"].as_str().unwrap()), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.get(&format!("/channels/{sid}/messages"), &b).await;
+    assert_eq!(st, 200);
+    let (st, _) = s.post(&format!("/channels/{sid}/messages"), &a, json!({"content": "welcome, staff"})).await;
+    assert_eq!(st, 200);
+    assert_eq!(gb.wait("MESSAGE_CREATE").await["content"], "welcome, staff");
+}
+
+#[tokio::test]
+async fn resume_replays_missed_events() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("resumer").await;
+    let (_, ch) = s.guild(&a).await;
+    let mut g = Gw::connect(&s, "v=9&encoding=json&compress=zstd-stream").await;
+    let ready = g.identify(&a, MODERN_CAPS).await;
+    let session_id = ready["session_id"].as_str().unwrap().to_string();
+    let _ = g.wait("READY_SUPPLEMENTAL").await;
+    let seq = g.seq;
+    // Drop the connection without a clean close so the session stays resumable.
+    drop(g);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (st, sent) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "while you were away"})).await;
+    assert_eq!(st, 200);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut g2 = Gw::connect(&s, "v=9&encoding=etf&compress=zlib-stream").await;
+    g2.send(json!({"op": 6, "d": {"token": a, "session_id": session_id, "seq": seq}})).await;
+    let ev = g2.wait("MESSAGE_CREATE").await;
+    assert_eq!(ev["id"], sent["id"]);
+    g2.wait("RESUMED").await;
+
+    // A bad session id is refused with op 9.
+    let mut g3 = Gw::connect(&s, "v=9").await;
+    g3.send(json!({"op": 6, "d": {"token": a, "session_id": "nope", "seq": 1}})).await;
+    let v = g3.recv().await;
+    assert_eq!(v["op"], 9);
+    assert_eq!(v["d"], false);
+}
+
+#[tokio::test]
+async fn bad_token_closes_with_4004() {
+    let Some(s) = server().await else { return };
+    let (ws, _) = tokio_tungstenite::connect_async(format!("{}/?v=9&encoding=json", s.gw)).await.unwrap();
+    let mut ws = ws;
+    let _hello = ws.next().await.unwrap().unwrap();
+    ws.send(Message::Text(json!({"op": 2, "d": {"token": "bad", "properties": {}}}).to_string().into())).await.unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+            Some(Ok(Message::Close(Some(f)))) => {
+                assert_eq!(u16::from(f.code), 4004);
+                break;
+            }
+            Some(Ok(_)) => continue,
+            other => panic!("expected close, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn dms_and_friends() {
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("dm_a").await;
+    let (b, b_id) = s.user("dm_b").await;
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, MODERN_CAPS).await;
+
+    // Friend request by username, then accept.
+    let (_, me_a) = s.get("/users/@me", &a).await;
+    let (st, v) = s.post("/users/@me/relationships", &b, json!({"username": me_a["username"], "discriminator": null})).await;
+    assert_eq!(st, 204, "{v}");
+    let rel = ga.wait("RELATIONSHIP_ADD").await;
+    assert_eq!((rel["id"].clone(), rel["type"].clone()), (json!(b_id), json!(3)));
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/users/@me/relationships/{b_id}"), Some(&a), Some(json!({}))).await;
+    assert_eq!(st, 204);
+    assert_eq!(ga.wait("RELATIONSHIP_ADD").await["type"], 1);
+    let (_, rels) = s.get("/users/@me/relationships", &b).await;
+    assert_eq!(rels[0]["type"], 1);
+
+    // DM from B to A.
+    let (st, dm) = s.post("/users/@me/channels", &b, json!({"recipient_id": a_id})).await;
+    assert_eq!(st, 200, "{dm}");
+    assert_eq!(dm["type"], 1);
+    let (st, again) = s.post("/users/@me/channels", &b, json!({"recipients": [a_id]})).await;
+    assert_eq!(st, 200);
+    assert_eq!(again["id"], dm["id"], "the same DM is reused");
+    let dm_id = dm["id"].as_str().unwrap();
+    let (st, _) = s.post(&format!("/channels/{dm_id}/messages"), &b, json!({"content": "psst"})).await;
+    assert_eq!(st, 200);
+    let ev = ga.wait("MESSAGE_CREATE").await;
+    assert_eq!(ev["content"], "psst");
+    assert!(ev.get("guild_id").is_none() || ev["guild_id"].is_null());
+
+    // Ack updates read state.
+    let (st, _) = s.post(&format!("/channels/{dm_id}/messages/{}/ack", ev["id"].as_str().unwrap()), &a, json!({"token": null})).await;
+    assert_eq!(st, 200);
+    assert_eq!(ga.wait("MESSAGE_ACK").await["channel_id"], dm_id);
+
+    // A third user cannot read it.
+    let (c, _) = s.user("dm_c").await;
+    let (st, _) = s.get(&format!("/channels/{dm_id}/messages"), &c).await;
+    assert_eq!(st, 404);
+}
+
+#[tokio::test]
+async fn moderation() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("mod_owner").await;
+    let (b, b_id) = s.user("mod_target").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/guilds/{gid}/bans/{b_id}"), Some(&a), Some(json!({"delete_message_seconds": 0}))).await;
+    assert_eq!(st, 204);
+    assert_eq!(gb.wait("GUILD_DELETE").await["id"], gid);
+    let (st, _) = s.get(&format!("/guilds/{gid}"), &b).await;
+    assert_eq!(st, 404);
+    // Banned users can't rejoin.
+    let (_, inv) = s.post(&format!("/channels/{ch}/invites"), &a, json!({"unique": true})).await;
+    let (st, v) = s.post(&format!("/invites/{}", inv["code"].as_str().unwrap()), &b, json!({})).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::FORBIDDEN, json!(40007)));
+    let (st, bans) = s.get(&format!("/guilds/{gid}/bans"), &a).await;
+    assert_eq!(st, 200);
+    assert_eq!(bans[0]["user"]["id"], b_id);
+    // After unbanning they can.
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/guilds/{gid}/bans/{b_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.post(&format!("/invites/{}", inv["code"].as_str().unwrap()), &b, json!({})).await;
+    assert_eq!(st, 200);
+    assert_eq!(gb.wait("GUILD_CREATE").await["id"], gid);
+}
