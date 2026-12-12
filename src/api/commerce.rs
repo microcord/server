@@ -99,6 +99,9 @@ pub fn routes() -> Router<State> {
         .route("/store/published-listings/skus/{sku_id}", get(|Auth(_me): Auth| async move { not_found(10033, "Unknown Store Listing") }))
         .route("/store/published-listings/skus/{sku_id}/subscription-plans", get(|Auth(_me): Auth| async move { Json(json!([])) }))
         .route("/store/skus", post(|Auth(_me): Auth| async move { unavailable().await }))
+        // Discord's API docs: a SKU's subscriptions. No SKU exists here.
+        .route("/skus/{sku_id}/subscriptions", get(|Auth(_me): Auth| async move { not_found(10032, "Unknown SKU") }))
+        .route("/skus/{sku_id}/subscriptions/{subscription_id}", get(|Auth(_me): Auth| async move { not_found(10032, "Unknown SKU") }))
         .route("/store/skus/{sku_id}", get(|Auth(_me): Auth| async move { not_found(10032, "Unknown SKU") }).patch(|Auth(_me): Auth| async move { unavailable().await }))
         .route("/store/skus/{sku_id}/listings", get(|Auth(_me): Auth| async move { Json(json!([])) }))
         .route("/store/skus/{sku_id}/plans", get(|Auth(_me): Auth| async move { Json(json!([])) }))

@@ -309,7 +309,7 @@ fn segments(path: &str) -> Vec<&str> {
 /// given to one app could edit the commands of any other app its user owns.
 pub fn path_allows_app(path: &str, application_id: i64) -> bool {
     match segments(path).as_slice() {
-        ["applications", id, ..] => *id == application_id.to_string(),
+        ["applications", id, ..] | ["users", "@me", "applications", id, ..] => *id == application_id.to_string(),
         _ => true,
     }
 }
@@ -323,6 +323,8 @@ pub fn scope_for(method: &Method, path: &str) -> Option<&'static str> {
         ("GET", ["users", "@me", "guilds"]) => Some("guilds"),
         ("GET", ["users", "@me", "guilds", _, "member"]) => Some("guilds.members.read"),
         ("GET", ["users", "@me", "connections"]) => Some("connections"),
+        // An app keeps its user's linked-roles connection with this scope.
+        ("GET" | "PUT" | "DELETE", ["users", "@me", "applications", _, "role-connection"]) => Some("role_connections.write"),
         ("GET", ["users", "@me", "channels"]) => Some("dm_channels.read"),
         ("GET", ["users", _, "messages"]) => Some("dm_channels.messages.read"),
         ("POST", ["users", _, "messages"]) | ("PATCH" | "DELETE", ["users", _, "messages", _]) => Some("dm_channels.messages.write"),

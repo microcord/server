@@ -6915,3 +6915,30 @@ async fn application_identity_lookups_and_delete() {
     let (_, v) = s.get(&format!("/users/{b_id}/application-identities/{app_id}"), &bot).await;
     assert_eq!(v, json!({"identities": []}));
 }
+
+#[tokio::test]
+async fn role_connection_delete_and_sku_subscriptions() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("rcd_a").await;
+    let (b, _) = s.user("rcd_b").await;
+    let (_, app) = s.post("/applications", &a, json!({"name": "Linked Roles"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let tok = oauth_token(&s, &a, &app_id, &b, "role_connections.write").await;
+    let path = format!("/users/@me/applications/{app_id}/role-connection");
+    let (st, v) = s.req(M::PUT, &path, Some(&tok), Some(json!({"platform_name": "Game", "platform_username": "bee"}))).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, _) = s.req(M::DELETE, &path, Some(&b), None).await;
+    assert_eq!(st, 401, "only the app removes it");
+    let (st, _) = s.req(M::GET, &format!("/users/@me/applications/1/role-connection"), Some(&tok), None).await;
+    assert_eq!(st, 403, "a token only reaches its own app's connection");
+    let (st, _) = s.req(M::DELETE, &path, Some(&tok), None).await;
+    assert_eq!(st, 204);
+    let (_, v) = s.get(&path, &b).await;
+    assert_eq!(v["platform_name"], Value::Null, "{v}");
+
+    let (st, v) = s.get("/skus/1/subscriptions?user_id=1", &a).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10032)));
+    let (st, v) = s.get("/skus/1/subscriptions/2", &a).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10032)));
+}

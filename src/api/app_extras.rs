@@ -63,7 +63,7 @@ pub fn routes() -> Router<State> {
         .route("/activities/{a}/instances/{b}", get(channel_instances))
         .route("/activities/{a}/{b}", post(launch))
         .route("/users/@me/applications/role-connections", get(my_role_connections))
-        .route("/users/@me/applications/{application_id}/role-connection", get(get_role_connection).put(put_role_connection))
+        .route("/users/@me/applications/{application_id}/role-connection", get(get_role_connection).put(put_role_connection).delete(delete_role_connection))
         .route("/unverified-applications", post(report_unverified))
         .route("/unverified-applications/icons", post(unverified_icon))
         .route("/social-sdk/releases", get(sdk_releases))
@@ -795,6 +795,24 @@ async fn put_role_connection(
     let full = role_connection_json(&state, &a, me.id, true).await?;
     state.dispatch_user(me.id, "USER_CONNECTIONS_UPDATE", json!({}));
     Ok(Json(json!({"platform_name": full["platform_name"], "platform_username": full["platform_username"], "metadata": full["metadata"]})))
+}
+
+/// DELETE: the app drops the user's connection, through its OAuth2 token like PUT.
+async fn delete_role_connection(
+    AxState(state): AxState<State>,
+    Auth(me): Auth,
+    scopes: Option<axum::Extension<super::OAuthScopes>>,
+    Path(application_id): Path<String>,
+) -> ApiResult<Response> {
+    let a = rc_app(&state, &application_id).await?;
+    if scopes.is_none() {
+        return Err(ApiError::coded(StatusCode::UNAUTHORIZED, 0, "401: Unauthorized"));
+    }
+    let gone = sqlx::query("DELETE FROM application_role_connections WHERE application_id = $1 AND user_id = $2").bind(a.id).bind(me.id).execute(&state.db).await?.rows_affected();
+    if gone > 0 {
+        state.dispatch_user(me.id, "USER_CONNECTIONS_UPDATE", json!({}));
+    }
+    Ok(super::no_content())
 }
 
 async fn my_role_connections(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Json<Value>> {
