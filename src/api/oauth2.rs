@@ -248,6 +248,8 @@ pub fn scope_for(method: &Method, path: &str) -> Option<&'static str> {
         ("GET", ["users", "@me", "guilds", _, "member"]) => Some("guilds.members.read"),
         ("GET", ["users", "@me", "connections"]) => Some("connections"),
         ("GET", ["users", "@me", "channels"]) => Some("dm_channels.read"),
+        ("GET", ["users", _, "messages"]) => Some("dm_channels.messages.read"),
+        ("POST", ["users", _, "messages"]) | ("PATCH" | "DELETE", ["users", _, "messages", _]) => Some("dm_channels.messages.write"),
         ("GET" | "POST" | "PUT" | "PATCH" | "DELETE", ["applications", _, "commands", ..]) => Some("applications.commands.update"),
         ("GET", ["applications", _, "guilds", _, "commands", "permissions"]) => Some("applications.commands.permissions.update"),
         ("GET" | "POST" | "PUT" | "PATCH" | "DELETE", ["applications", _, "guilds", _, "commands"]) => Some("applications.commands.update"),

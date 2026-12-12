@@ -3756,3 +3756,59 @@ async fn bots_add_members_and_users_join_discoverable_guilds() {
     let (st, _) = s.req(M::PUT, &me_path, Some(&c), None).await;
     assert_eq!(st, 204);
 }
+
+#[tokio::test]
+async fn dm_messages_by_user_and_group_dm_routes() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("dmu_a").await;
+    let (b, b_id) = s.user("dmu_b").await;
+    let (c, c_id) = s.user("dmu_c").await;
+
+    // No DM yet: listing fails, posting opens one.
+    let (st, _) = s.get(&format!("/users/{b_id}/messages"), &a).await;
+    assert_eq!(st, 404);
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+    let (st, m) = s.post(&format!("/users/{b_id}/messages"), &a, json!({"content": "hi by user"})).await;
+    assert_eq!(st, 200, "{m}");
+    let mid = m["id"].as_str().unwrap().to_string();
+    let got = gb.wait("MESSAGE_CREATE").await;
+    assert_eq!(got["content"], "hi by user");
+    let (_, list) = s.get(&format!("/users/{a_id}/messages"), &b).await;
+    assert_eq!(list[0]["id"], json!(mid), "{list}");
+    let (st, e) = s.req(M::PATCH, &format!("/users/{b_id}/messages/{mid}"), Some(&a), Some(json!({"content": "edited"}))).await;
+    assert_eq!((st, e["content"].clone()), (StatusCode::OK, json!("edited")), "{e}");
+    let (st, _) = s.req(M::DELETE, &format!("/users/{a_id}/messages/{mid}"), Some(&b), None).await;
+    assert_eq!(st, 403, "not the author");
+    let (st, _) = s.req(M::DELETE, &format!("/users/{b_id}/messages/{mid}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+
+    // A group DM with one other person, two ways.
+    let (st, shell) = s.post("/users/@me/channels/group-dm-shell", &a, json!({"recipient_id": c_id})).await;
+    assert_eq!((st, shell["type"].clone()), (StatusCode::OK, json!(3)), "{shell}");
+    let (_, g2) = s.post("/users/@me/channels", &a, json!({"recipients": [a_id, c_id]})).await;
+    assert_eq!(g2["type"], 3, "{g2}");
+    let (_, dm) = s.post("/users/@me/channels", &a, json!({"recipients": [c_id]})).await;
+    assert_eq!(dm["type"], 1, "{dm}");
+
+    // Leave both groups in one call.
+    let mut gc = Gw::connect(&s, "v=9").await;
+    gc.identify(&c, 0).await;
+    let ids = json!({"channel_ids": [shell["id"], g2["id"], dm["id"]]});
+    let (st, _) = s.post("/users/@me/channels/bulk-leave", &a, ids).await;
+    assert_eq!(st, 204);
+    gc.wait("CHANNEL_RECIPIENT_REMOVE").await;
+    let (_, mine) = s.get("/users/@me/channels", &a).await;
+    let mine: Vec<Value> = mine.as_array().unwrap().iter().map(|c| c["id"].clone()).collect();
+    assert!(!mine.contains(&shell["id"]) && !mine.contains(&g2["id"]) && mine.contains(&dm["id"]), "{mine:?}");
+
+    // Batch reject closes DMs; group DMs are refused.
+    let (_, g3) = s.post("/users/@me/channels/group-dm-shell", &c, json!({"recipient_id": b_id})).await;
+    let (st, _) = s.req(M::PUT, "/channels/recipients/@me/batch-reject", Some(&c), Some(json!({"channel_ids": [g3["id"]]}))).await;
+    assert_eq!(st, 400);
+    let (st, r) = s.req(M::PUT, "/channels/recipients/@me/batch-reject", Some(&c), Some(json!({"channel_ids": [dm["id"]]}))).await;
+    assert_eq!((st, r[0]["id"].clone()), (StatusCode::OK, dm["id"].clone()), "{r}");
+    let (st, sup) = s.get("/users/@me/message-requests/supplemental-data?channel_ids=1", &c).await;
+    assert_eq!((st, sup), (StatusCode::OK, json!([])));
+}

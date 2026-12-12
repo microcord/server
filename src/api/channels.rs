@@ -3,7 +3,7 @@
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,6 +26,14 @@ pub fn routes() -> Router<State> {
             "/channels/{channel_id}/messages",
             get(list_messages).post(create_message).layer(axum::extract::DefaultBodyLimit::disable()),
         )
+        .route(
+            "/users/{user_id}/messages",
+            get(list_dm_messages).post(create_dm_message).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route("/users/{user_id}/messages/{message_id}", patch(edit_dm_message).delete(delete_dm_message))
+        .route("/users/@me/channels/bulk-leave", post(bulk_leave))
+        .route("/channels/recipients/@me/batch-reject", put(batch_reject))
+        .route("/users/@me/message-requests/supplemental-data", get(supplemental_data))
         .route("/channels/{channel_id}/attachments", post(super::uploads::request_slots))
         .route("/attachments/{*name}", axum::routing::delete(super::uploads::cancel))
         .route("/channels/{channel_id}/messages/bulk-delete", post(bulk_delete))
@@ -923,6 +931,107 @@ async fn bulk_delete(
 }
 
 // ----- pins -----
+
+// ----- DMs addressed by user -----
+
+/// The DM channel between two users, if there is one.
+async fn dm_with(state: &State, me: i64, other: &str) -> ApiResult<Option<i64>> {
+    let other = parse_id("user_id", other)?;
+    Ok(sqlx::query_scalar(
+        "SELECT c.id FROM channels c
+         JOIN channel_recipients a ON a.channel_id = c.id AND a.user_id = $1
+         JOIN channel_recipients b ON b.channel_id = c.id AND b.user_id = $2
+         WHERE c.type = 1 LIMIT 1",
+    )
+    .bind(me)
+    .bind(other)
+    .fetch_optional(&state.db)
+    .await?)
+}
+
+async fn list_dm_messages(state: AxState<State>, auth: Auth, Path(user_id): Path<String>, q: Query<ListQuery>) -> ApiResult<Json<Value>> {
+    let cid = dm_with(&state.0, auth.0.id, &user_id).await?.ok_or_else(ApiError::unknown_channel)?;
+    list_messages(state, auth, Path(cid.to_string()), q).await
+}
+
+async fn create_dm_message(
+    state: AxState<State>,
+    auth: Auth,
+    Path(user_id): Path<String>,
+    body: super::uploads::MessageBody<CreateMessage>,
+) -> ApiResult<Json<Value>> {
+    let cid = match dm_with(&state.0, auth.0.id, &user_id).await? {
+        Some(c) => c,
+        None => {
+            let other = parse_id("user_id", &user_id)?;
+            let ch = super::users::create_private(&state.0, &auth.0, vec![other], false).await?;
+            parse_id("channel_id", ch["id"].as_str().unwrap_or_default())?
+        }
+    };
+    create_message(state, auth, Path(cid.to_string()), body).await
+}
+
+async fn edit_dm_message(
+    state: AxState<State>,
+    auth: Auth,
+    Path((user_id, message_id)): Path<(String, String)>,
+    body: Json<EditMessage>,
+) -> ApiResult<Json<Value>> {
+    let cid = dm_with(&state.0, auth.0.id, &user_id).await?.ok_or_else(ApiError::unknown_channel)?;
+    edit_message(state, auth, Path((cid.to_string(), message_id)), body).await
+}
+
+async fn delete_dm_message(
+    state: AxState<State>,
+    auth: Auth,
+    reason: AuditReason,
+    Path((user_id, message_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let cid = dm_with(&state.0, auth.0.id, &user_id).await?.ok_or_else(ApiError::unknown_channel)?;
+    delete_message(state, auth, reason, Path((cid.to_string(), message_id))).await
+}
+
+#[derive(Deserialize)]
+struct ChannelIds {
+    channel_ids: Vec<String>,
+}
+
+/// POST /users/@me/channels/bulk-leave: leave many group DMs at once.
+async fn bulk_leave(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<ChannelIds>) -> ApiResult<Response> {
+    if b.channel_ids.is_empty() || b.channel_ids.len() > 1000 {
+        return Err(ApiError::field("channel_ids", "BASE_TYPE_BAD_LENGTH", "Must be between 1 and 1000 in length."));
+    }
+    for id in &b.channel_ids {
+        let Ok(a) = channel_access(&state, id, me.id).await else { continue };
+        if a.ch.kind == channel_type::GROUP_DM {
+            leave_group(&state, &a, me.id).await?;
+        }
+    }
+    Ok(no_content())
+}
+
+/// PUT /channels/recipients/@me/batch-reject: there are no message requests here, so this
+/// just closes the listed DMs for the caller, like rejecting would.
+async fn batch_reject(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<ChannelIds>) -> ApiResult<Json<Value>> {
+    if b.channel_ids.len() > 50 {
+        return Err(ApiError::field("channel_ids", "BASE_TYPE_MAX_LENGTH", "Must be 50 or fewer in length."));
+    }
+    let mut out = Vec::new();
+    for id in &b.channel_ids {
+        let a = channel_access(&state, id, me.id).await?;
+        if a.ch.kind != channel_type::DM {
+            return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50024, "Cannot execute action on this channel type"));
+        }
+        let v = channel_json(&state, &a, me.id).await?;
+        state.dispatch_user(me.id, "CHANNEL_DELETE", v.clone());
+        out.push(v);
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+async fn supplemental_data(Auth(_me): Auth) -> Json<Value> {
+    Json(json!([]))
+}
 
 async fn list_pins(AxState(state): AxState<State>, Auth(me): Auth, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {
     let a = channel_access(&state, &channel_id, me.id).await?;

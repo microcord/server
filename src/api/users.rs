@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
@@ -22,6 +22,7 @@ pub fn routes() -> Router<State> {
         .route("/users/@me/guilds", get(my_guilds))
         .route("/users/@me/guilds/{guild_id}", delete(leave_guild))
         .route("/users/@me/channels", get(my_channels).post(create_dm))
+        .route("/users/@me/channels/group-dm-shell", post(group_dm_shell))
         .route("/users/@me/settings", get(get_settings).patch(patch_settings))
         .route("/users/@me/settings-proto/{kind}", get(get_settings_proto).patch(patch_settings_proto))
         .route("/users/{user_id}", get(get_user))
@@ -343,11 +344,28 @@ struct CreateDm {
 }
 
 async fn create_dm(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Json<CreateDm>) -> ApiResult<Json<Value>> {
-    let mut targets: Vec<i64> = match (body.recipient_id, &body.recipients) {
+    let targets: Vec<i64> = match (body.recipient_id, &body.recipients) {
         (Some(r), _) => vec![r],
         (None, Some(list)) => list.iter().map(|s| parse_id("recipients", s)).collect::<Result<_, _>>()?,
         (None, None) => vec![],
     };
+    // Listing yourself among the recipients makes a group even with one other person.
+    let force_group = body.recipients.is_some() && targets.contains(&me.id);
+    Ok(Json(create_private(&state, &me, targets, force_group).await?))
+}
+
+#[derive(Deserialize)]
+struct GroupShell {
+    #[serde(with = "crate::models::id")]
+    recipient_id: i64,
+}
+
+/// POST /users/@me/channels/group-dm-shell: a group DM with one other person.
+async fn group_dm_shell(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<GroupShell>) -> ApiResult<Json<Value>> {
+    Ok(Json(create_private(&state, &me, vec![b.recipient_id], true).await?))
+}
+
+pub async fn create_private(state: &State, me: &UserRow, mut targets: Vec<i64>, force_group: bool) -> ApiResult<Value> {
     targets.retain(|t| *t != me.id);
     targets.sort_unstable();
     targets.dedup();
@@ -359,7 +377,7 @@ async fn create_dm(AxState(state): AxState<State>, Auth(me): Auth, Json(body): J
         return Err(ApiError::unknown_user());
     }
 
-    let is_group = targets.len() != 1;
+    let is_group = force_group || targets.len() != 1;
     if !is_group {
         // Reuse an existing DM between the two users.
         let existing: Option<i64> = sqlx::query_scalar(
@@ -375,7 +393,7 @@ async fn create_dm(AxState(state): AxState<State>, Auth(me): Auth, Json(body): J
         if let Some(cid) = existing {
             let ch = crate::db::channel(&state.db, cid).await?.ok_or_else(ApiError::unknown_channel)?;
             let rec = vec![me.id, targets[0]];
-            return Ok(Json(private_channel_json(&ch, &rec, &users, me.id)));
+            return Ok(private_channel_json(&ch, &rec, &users, me.id));
         }
     }
 
@@ -406,7 +424,7 @@ async fn create_dm(AxState(state): AxState<State>, Auth(me): Auth, Json(body): J
     for u in &all {
         state.dispatch_user(*u, "CHANNEL_CREATE", private_channel_json(&ch, &all, &all_users, *u));
     }
-    Ok(Json(private_channel_json(&ch, &all, &all_users, me.id)))
+    Ok(private_channel_json(&ch, &all, &all_users, me.id))
 }
 
 fn default_settings(user: &UserRow) -> Value {
