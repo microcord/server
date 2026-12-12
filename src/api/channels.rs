@@ -614,6 +614,10 @@ async fn create_message(
     users.dedup();
 
     let flags = b.flags.unwrap_or(0) & (1 << 2 | 1 << 12); // SUPPRESS_EMBEDS, SUPPRESS_NOTIFICATIONS
+    let sticker_items = match &b.sticker_ids {
+        Some(ids) if !ids.is_empty() => super::stickers::message_items(&state, me.id, a.ch.guild_id, ids, a.has(perm::USE_EXTERNAL_STICKERS)).await?,
+        _ => vec![],
+    };
     let attachments = super::uploads::build_attachments(&state, me.id, a.ch.id, b.attachments.clone(), files).await?;
     let row = state
         .messages
@@ -632,6 +636,7 @@ async fn create_message(
             nonce: nonce.clone(),
             embeds: Value::Array(embeds),
             attachments: Value::Array(attachments),
+            sticker_items: Value::Array(sticker_items),
             message_reference,
         })
         .await?;

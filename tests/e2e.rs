@@ -704,3 +704,58 @@ async fn custom_emojis() {
     let (_, list) = s.get(&format!("/guilds/{gid}/emojis"), &b).await;
     assert_eq!(list, json!([]));
 }
+
+#[tokio::test]
+async fn stickers_flow() {
+    use base64::Engine;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("stk_owner").await;
+    let (b, _) = s.user("stk_member").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+
+    let png = base64::engine::general_purpose::STANDARD.decode(PNG_1X1).unwrap();
+    let form = reqwest::multipart::Form::new()
+        .text("name", "wave")
+        .text("description", "hi")
+        .text("tags", "wave")
+        .part("file", reqwest::multipart::Part::bytes(png.clone()).file_name("wave.png").mime_str("image/png").unwrap());
+    let r = s.http.post(format!("{}/api/v9/guilds/{gid}/stickers", s.api)).header("Authorization", &a).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let st: Value = r.json().await.unwrap();
+    assert_eq!(st["format_type"], 1);
+    let sid = st["id"].as_str().unwrap().to_string();
+    let upd = gb.wait("GUILD_STICKERS_UPDATE").await;
+    assert_eq!(upd["stickers"][0]["id"], sid);
+    assert_eq!(s.http.get(format!("{}/stickers/{sid}.png", s.cdn)).send().await.unwrap().status(), 200);
+
+    // Not an image or Lottie: refused.
+    let form = reqwest::multipart::Form::new().text("name", "bad").text("tags", "x").part("file", reqwest::multipart::Part::bytes(b"hello".to_vec()));
+    let r = s.http.post(format!("{}/api/v9/guilds/{gid}/stickers", s.api)).header("Authorization", &a).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+
+    // Send it in a message.
+    let (code, m) = s.post(&format!("/channels/{ch}/messages"), &b, json!({"sticker_ids": [sid]})).await;
+    assert_eq!(code, 200, "{m}");
+    assert_eq!(m["sticker_items"], json!([{"id": sid, "name": "wave", "format_type": 1}]));
+    let ev = gb.wait("MESSAGE_CREATE").await;
+    assert_eq!(ev["sticker_items"][0]["id"], sid);
+    let (code, _) = s.post(&format!("/channels/{ch}/messages"), &b, json!({"sticker_ids": ["1", "2", "3", "4"]})).await;
+    assert_eq!(code, 400);
+
+    // Owner edits, member can't delete it, READY carries it.
+    let (code, e) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/stickers/{sid}"), Some(&a), Some(json!({"name": "waves"}))).await;
+    assert_eq!((code, e["name"].clone()), (StatusCode::OK, json!("waves")));
+    let (code, _) = s.req(reqwest::Method::DELETE, &format!("/guilds/{gid}/stickers/{sid}"), Some(&b), None).await;
+    assert_eq!(code, 403);
+    let mut gb2 = Gw::connect(&s, "v=9").await;
+    let ready = gb2.identify(&b, 0).await;
+    let g = ready["guilds"].as_array().unwrap().iter().find(|g| g["id"] == gid).unwrap().clone();
+    assert_eq!(g["stickers"][0]["name"], "waves");
+    let (code, _) = s.req(reqwest::Method::DELETE, &format!("/guilds/{gid}/stickers/{sid}"), Some(&a), None).await;
+    assert_eq!(code, 204);
+    let (_, list) = s.get(&format!("/guilds/{gid}/stickers"), &b).await;
+    assert_eq!(list, json!([]));
+}

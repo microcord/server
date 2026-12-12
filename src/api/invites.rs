@@ -129,6 +129,7 @@ pub async fn join_with_invite(state: &State, user_id: i64, inv: &InviteRow) -> A
                         nonce: None,
                         embeds: json!([]),
                         attachments: serde_json::json!([]),
+                        sticker_items: serde_json::json!([]),
                         message_reference: None,
                     })
                     .await;

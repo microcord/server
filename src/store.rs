@@ -29,6 +29,7 @@ pub struct NewMessage {
     pub nonce: Option<String>,
     pub embeds: serde_json::Value,
     pub attachments: serde_json::Value,
+    pub sticker_items: serde_json::Value,
     pub message_reference: Option<serde_json::Value>,
 }
 
@@ -66,8 +67,8 @@ impl PgMessageStore {
 impl MessageStore for PgMessageStore {
     async fn insert(&self, m: NewMessage) -> anyhow::Result<MessageRow> {
         let row = sqlx::query_as::<_, MessageRow>(&format!(
-            "INSERT INTO messages (id, channel_id, guild_id, author_id, content, tts, mention_everyone, mentions, mention_roles, type, flags, nonce, embeds, message_reference, attachments)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING {MESSAGE_COLUMNS}"
+            "INSERT INTO messages (id, channel_id, guild_id, author_id, content, tts, mention_everyone, mentions, mention_roles, type, flags, nonce, embeds, message_reference, attachments, sticker_items)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING {MESSAGE_COLUMNS}"
         ))
         .bind(m.id)
         .bind(m.channel_id)
@@ -84,6 +85,7 @@ impl MessageStore for PgMessageStore {
         .bind(sqlx::types::Json(&m.embeds))
         .bind(m.message_reference.as_ref().map(sqlx::types::Json))
         .bind(sqlx::types::Json(&m.attachments))
+        .bind(sqlx::types::Json(&m.sticker_items))
         .fetch_one(&self.db)
         .await?;
         sqlx::query("UPDATE channels SET last_message_id = $2 WHERE id = $1 AND (last_message_id IS NULL OR last_message_id < $2)")

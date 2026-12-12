@@ -502,9 +502,10 @@ pub struct MessageRow {
     pub attachments: sqlx::types::Json<Value>,
     pub components: sqlx::types::Json<Value>,
     pub message_reference: Option<sqlx::types::Json<Value>>,
+    pub sticker_items: sqlx::types::Json<Value>,
 }
 
-pub const MESSAGE_COLUMNS: &str = "id, channel_id, guild_id, author_id, content, edited_timestamp, tts, mention_everyone, mentions, mention_roles, type, flags, pinned, nonce, embeds, attachments, components, message_reference";
+pub const MESSAGE_COLUMNS: &str = "id, channel_id, guild_id, author_id, content, edited_timestamp, tts, mention_everyone, mentions, mention_roles, type, flags, pinned, nonce, embeds, attachments, components, message_reference, sticker_items";
 
 impl MessageRow {
     /// Message object. `users` must contain the author and every mentioned user.
@@ -535,6 +536,9 @@ impl MessageRow {
         });
         if let Some(r) = &self.message_reference {
             v["message_reference"] = r.0.clone();
+        }
+        if self.sticker_items.0.as_array().is_some_and(|a| !a.is_empty()) {
+            v["sticker_items"] = self.sticker_items.0.clone();
         }
         v
     }

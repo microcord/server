@@ -14,6 +14,7 @@ pub fn router(state: State) -> Router {
         .route("/embed/avatars/{file}", get(default_avatar))
         .route("/{kind}/{id}/{file}", get(image))
         .route("/emojis/{file}", get(emoji_image))
+        .route("/stickers/{file}", get(sticker_file))
         .route("/guilds/{guild}/users/{user}/{kind}/{file}", get(member_image))
         .route("/attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/ephemeral-attachments/{channel}/{attachment}/{file}", get(attachment))
@@ -68,6 +69,14 @@ async fn member_image(AxState(state): AxState<State>, Path((guild, user, kind, f
         return not_found();
     }
     match state.storage.get(&format!("guilds/{guild}/users/{user}/{kind}/{hash}")).await {
+        Ok(Some(d)) => serve(d),
+        _ => not_found(),
+    }
+}
+
+async fn sticker_file(AxState(state): AxState<State>, Path(file): Path<String>) -> Response {
+    let Ok(id) = file.split('.').next().unwrap_or("").parse::<u64>() else { return not_found() };
+    match state.storage.get(&format!("stickers/{id}")).await {
         Ok(Some(d)) => serve(d),
         _ => not_found(),
     }
