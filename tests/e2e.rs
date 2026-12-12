@@ -6294,3 +6294,112 @@ async fn mail_reset_asks_for_two_factor() {
     let (st, _) = s.req(M::POST, "/auth/reset", None, Some(json!({"token": rtok, "password": "another new password", "ticket": ticket, "method": "backup", "code": backup}))).await;
     assert_eq!(st, 400);
 }
+
+/// A bare SMTP server on localhost that keeps each message's DATA section.
+async fn smtp_catcher() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("smtp://{}", listener.local_addr().unwrap());
+    let keep = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let keep = keep.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut lines = BufReader::new(r).lines();
+                w.write_all(b"220 catcher ESMTP\r\n").await.ok();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let cmd = line.to_ascii_uppercase();
+                    if cmd.starts_with("EHLO") || cmd.starts_with("HELO") {
+                        w.write_all(b"250-catcher\r\n250 OK\r\n").await.ok();
+                    } else if cmd.starts_with("DATA") {
+                        w.write_all(b"354 go on\r\n").await.ok();
+                        let mut data = String::new();
+                        while let Ok(Some(l)) = lines.next_line().await {
+                            if l == "." {
+                                break;
+                            }
+                            data.push_str(&l);
+                            data.push('\n');
+                        }
+                        // Undo quoted-printable: soft line breaks and escaped `=`.
+                        keep.lock().unwrap().push(data.replace("=\n", "").replace("=3D", "="));
+                        w.write_all(b"250 queued\r\n").await.ok();
+                    } else if cmd.starts_with("QUIT") {
+                        w.write_all(b"221 bye\r\n").await.ok();
+                        return;
+                    } else {
+                        w.write_all(b"250 OK\r\n").await.ok();
+                    }
+                }
+            });
+        }
+    });
+    (url, seen)
+}
+
+#[tokio::test]
+async fn mail_over_smtp_and_backup_codes_key() {
+    use reqwest::Method as M;
+    let (smtp, seen) = smtp_catcher().await;
+    let Some(s) = server_with(move |c| {
+        c.mail.smtp_url = smtp;
+        c.mail.from = "dcb test <noreply@example.com>".into();
+    })
+    .await else { return };
+    assert!(s.state.mail.delivers());
+    let (a, _) = s.user("smtpuser").await;
+    let (_, me) = s.get("/users/@me", &a).await;
+    let email = me["email"].as_str().unwrap().to_string();
+    let wait_for = |marker: &'static str| {
+        let seen = seen.clone();
+        async move {
+            for _ in 0..50 {
+                if let Some(m) = seen.lock().unwrap().iter().rev().find(|m| m.contains(marker)).cloned() {
+                    return m;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("no mail with {marker}");
+        }
+    };
+    let after = |mail: &str, marker: &str| mail[mail.find(marker).unwrap() + marker.len()..].split(|c: char| c.is_whitespace()).next().unwrap().to_string();
+
+    // Registration's verification link arrives over SMTP, not in the log.
+    let mail = wait_for("/verify#token=").await;
+    assert!(mail.contains(&format!("To: {email}")), "{mail}");
+    assert!(mail.contains("From: \"dcb test\" <noreply@example.com>") || mail.contains("From: dcb test <noreply@example.com>"), "{mail}");
+    assert!(s.state.mail.logged().is_empty());
+    let tok = after(&mail, "/verify#token=");
+    let (st, v) = s.req(M::POST, "/auth/verify", None, Some(json!({"token": tok}))).await;
+    assert_eq!(st, 200, "{tok} {mail} {v}");
+
+    // With real mail and a verified address, viewing backup codes needs the mailed key.
+    let pw = "correct horse battery";
+    let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let (st, v) = s.post("/users/@me/mfa/totp/enable", &a, json!({"password": pw, "secret": secret, "code": totp_now(secret, 0)})).await;
+    assert_eq!(st, 200, "{v}");
+    let a = v["token"].as_str().unwrap().to_string();
+    let (st, v) = s.post("/auth/verify/view-backup-codes-challenge", &a, json!({"password": pw})).await;
+    assert_eq!(st, 200, "{v}");
+    let mail = wait_for("view your two-factor backup codes").await;
+    let key = after(&mail, "is:\n\n");
+    let (st, _) = s.post("/users/@me/mfa/codes-verification", &a, json!({"nonce": v["nonce"], "key": "deadbeef"})).await;
+    assert_eq!(st, 400);
+    let (st, r) = s.post("/users/@me/mfa/codes-verification", &a, json!({"nonce": v["nonce"], "key": key})).await;
+    assert_eq!(st, 400, "a wrong key used the nonce up: {r}");
+    let (_, v) = s.post("/auth/verify/view-backup-codes-challenge", &a, json!({"password": pw})).await;
+    for _ in 0..50 {
+        if seen.lock().unwrap().iter().filter(|m| m.contains("view your two-factor backup codes")).count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mail = seen.lock().unwrap().iter().rev().find(|m| m.contains("view your two-factor backup codes")).cloned().unwrap();
+    let key = after(&mail, "is:\n\n");
+    let (st, r) = s.post("/users/@me/mfa/codes-verification", &a, json!({"nonce": v["regenerate_nonce"], "regenerate": true, "key": key})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["backup_codes"].as_array().unwrap().len(), 10);
+}

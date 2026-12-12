@@ -539,7 +539,7 @@ fn harvest_json(state: &State, user_id: i64, (id, email, token, created, done): 
         "shadow_run": false,
         "harvest_metadata": {"user_is_staff": false, "sla_email_sent": false, "bypass_cooldown": false, "is_provisional": false},
     });
-    // Discord mails a link; this server has no mail, so the link is given here.
+    // Discord only mails the link; it is mailed here too, and also given in the answer.
     if done.is_some() {
         v["download_url"] = json!(format!("{}/harvests/{user_id}/{token}/package.json", state.cfg.cdn.public_url.trim_end_matches('/')));
     }
@@ -582,7 +582,15 @@ async fn create_harvest(AxState(state): AxState<State>, Auth(me): Auth) -> ApiRe
     .bind(&token)
     .fetch_one(&state.db)
     .await?;
-    Ok(Json(harvest_json(&state, me.id, &row)))
+    let out = harvest_json(&state, me.id, &row);
+    if let (Some(email), Some(url)) = (&me.email, out["download_url"].as_str()) {
+        state.mail.send(
+            email,
+            &format!("Your {} data package is ready", state.cfg.instance.name),
+            format!("The copy of your data you asked for is ready to download:\n\n{url}\n"),
+        );
+    }
+    Ok(Json(out))
 }
 
 /// Everything this server keeps about the user, as one JSON document.

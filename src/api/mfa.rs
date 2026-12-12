@@ -1,9 +1,9 @@
 //! Two-factor login and reprompts, backup codes, and disabling or deleting your own account.
 //!
 //! TOTP, WebAuthn security keys (ES256) and backup codes are supported, and SMS codes
-//! as a backup method when a text provider is set up (see `[sms]`). There is no mail,
-//! so viewing backup codes needs the password (to get the nonce) and ignores the
-//! emailed `key`.
+//! as a backup method when a text provider is set up (see `[sms]`). Viewing backup codes
+//! needs the password for the nonce, plus the `key` mailed to a verified address when
+//! mail really goes out (see `[mail]`); with log-only mail the key isn't asked for.
 
 use axum::extract::{Path, State as AxState};
 use axum::http::{HeaderMap, StatusCode};
@@ -576,15 +576,39 @@ async fn backup_challenge(AxState(state): AxState<State>, Auth(me): Auth, Json(b
     if !password_ok(&state, me.id, body.password).await? {
         return Err(wrong_password());
     }
-    Ok(Json(json!({
-        "nonce": mfa::make_ticket(secret(&state), me.id, "backup-view", 1800, now()),
-        "regenerate_nonce": mfa::make_ticket(secret(&state), me.id, "backup-regen", 1800, now()),
-    })))
+    let expires_in = 1800;
+    let out = json!({
+        "nonce": mfa::make_ticket(secret(&state), me.id, "backup-view", expires_in, now()),
+        "regenerate_nonce": mfa::make_ticket(secret(&state), me.id, "backup-regen", expires_in, now()),
+    });
+    if let Some(email) = backup_key_mailbox(&state, &me) {
+        let key = backup_key(&state, me.id, now() + expires_in);
+        state.mail.send(
+            &email,
+            &format!("Your {} backup codes verification key", state.cfg.instance.name),
+            format!("Your key to view your two-factor backup codes is:\n\n{key}\n\nIf you didn't ask for this, someone may know your password.\n"),
+        );
+    }
+    Ok(Json(out))
+}
+
+/// Where the backup codes key goes: a verified address, and only when mail really leaves the server.
+fn backup_key_mailbox(state: &State, me: &UserRow) -> Option<String> {
+    (state.mail.delivers() && me.verified).then(|| me.email.clone()).flatten()
+}
+
+/// The mailed key for one challenge. Both nonces of a challenge share their expiry, so one key fits both.
+fn backup_key(state: &State, user_id: i64, expires: i64) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret(state).as_bytes()).expect("any key length");
+    mac.update(format!("backup-key:{user_id}:{expires}").as_bytes());
+    mac.finalize().into_bytes().iter().take(5).map(|b| format!("{b:02x}")).collect::<String>()[..8].to_string()
 }
 
 #[derive(Deserialize)]
 struct CodesBody {
     nonce: String,
+    key: Option<String>,
     #[serde(default)]
     regenerate: bool,
 }
@@ -597,7 +621,11 @@ async fn backup_codes(AxState(state): AxState<State>, Auth(me): Auth, Json(body)
     let t = mfa::read_ticket(secret(&state), &body.nonce, purpose, now())
         .filter(|t| t.user_id == me.id)
         .ok_or_else(|| ApiError::coded(StatusCode::BAD_REQUEST, 60011, "Invalid key"))?;
+    // A nonce gets one try, so the mailed key can't be guessed.
     consume(&state, &body.nonce, t.expires).await?;
+    if backup_key_mailbox(&state, &me).is_some() && body.key.as_deref().map(str::trim) != Some(backup_key(&state, me.id, t.expires).as_str()) {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 60011, "Invalid key"));
+    }
     if body.regenerate {
         new_backup_codes(&state, me.id, true).await?;
     }
