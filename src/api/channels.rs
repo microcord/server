@@ -520,9 +520,11 @@ async fn create_message(
         }
     }
     if let Some(ctx) = &a.ctx {
-        // Timed out members cannot talk.
+        // Timed out and quarantined members cannot talk.
         if let Some(m) = crate::db::member(&state.db, ctx.guild_id, me.id).await? {
-            if m.communication_disabled_until.is_some_and(|t| t > chrono::Utc::now()) && !ctx.has(perm::ADMINISTRATOR) {
+            let timed_out = m.communication_disabled_until.is_some_and(|t| t > chrono::Utc::now());
+            let quarantined = m.flags & super::automod::QUARANTINED_NAME != 0;
+            if (timed_out || quarantined) && !ctx.has(perm::ADMINISTRATOR) {
                 return Err(ApiError::missing_permissions());
             }
         }

@@ -1,7 +1,9 @@
 //! AutoMod: per-guild rules that block, flag or time out messages by keyword,
-//! regular expression or mention count. Discord's built-in word lists
-//! (keyword presets) and spam detection have no equivalent here: such rules
-//! can be saved but never fire.
+//! regular expression, word list, repeated messages or mention count, and
+//! that quarantine members whose names match. The word lists behind keyword
+//! presets come from files named in `[automod]`; Discord's own lists are not
+//! shipped. Spam and mention-raid detection count messages in memory, so on a
+//! cluster each node counts the messages it handles.
 
 use axum::extract::{Path, State as AxState};
 use axum::http::StatusCode;
@@ -26,8 +28,13 @@ pub fn routes() -> Router<State> {
 }
 
 const KEYWORD: i64 = 1;
+const SPAM: i64 = 3;
 const KEYWORD_PRESET: i64 = 4;
 const MENTION_SPAM: i64 = 5;
+const USER_PROFILE: i64 = 6;
+
+/// Member flag set while AutoMod quarantines someone for their name.
+pub const QUARANTINED_NAME: i32 = 1 << 7;
 
 fn rule_json(id: i64, guild_id: i64, creator: i64, d: &Value) -> Value {
     let mut v = d.clone();
@@ -82,7 +89,16 @@ fn check_metadata(trigger: i64, m: Option<&Value>) -> ApiResult<Value> {
             out["allow_list"] = json!(strings(m.and_then(|m| m.get("allow_list")), "trigger_metadata.allow_list", 100, 60)?);
         }
         KEYWORD_PRESET => {
-            out["presets"] = m.and_then(|m| m.get("presets")).cloned().filter(|p| p.is_array()).unwrap_or(json!([]));
+            let presets = m.and_then(|m| m.get("presets")).and_then(|p| p.as_array()).cloned().unwrap_or_default();
+            let mut list: Vec<i64> = vec![];
+            for p in presets {
+                match p.as_i64() {
+                    Some(n @ 1..=3) if !list.contains(&n) => list.push(n),
+                    Some(1..=3) => {}
+                    _ => return Err(bad("trigger_metadata.presets", "Value must be one of {1, 2, 3}.")),
+                }
+            }
+            out["presets"] = json!(list);
             out["allow_list"] = json!(strings(m.and_then(|m| m.get("allow_list")), "trigger_metadata.allow_list", 1000, 60)?);
         }
         MENTION_SPAM => {
@@ -136,7 +152,9 @@ fn build(cur: &Value, b: &Value) -> ApiResult<Value> {
         }
         for (i, act) in list.iter().enumerate() {
             match act.get("type").and_then(|t| t.as_i64()) {
-                Some(1) | Some(4) => {}
+                Some(1) => {}
+                Some(4) if trigger == USER_PROFILE => {}
+                Some(4) => return Err(bad(&format!("actions.{i}.type"), "Quarantine is only available for member profile rules")),
                 Some(2) => {
                     parse_id(&format!("actions.{i}.metadata.channel_id"), act.pointer("/metadata/channel_id").and_then(|c| c.as_str()).unwrap_or(""))?;
                 }
@@ -190,6 +208,7 @@ async fn get_one(AxState(state): AxState<State>, Auth(me): Auth, Path((gid, rid)
 async fn create(AxState(state): AxState<State>, Auth(me): Auth, Path(gid): Path<String>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
     let gid = managed(&state, &gid, me.id).await?;
     let d = build(&json!({}), &b)?;
+    quarantine_allowed(&state, gid, me.id, &d).await?;
     let trigger = d["trigger_type"].as_i64().unwrap_or(0);
     let same = rules(&state, gid).await?.iter().filter(|r| r.3["trigger_type"].as_i64() == Some(trigger)).count();
     if same >= if trigger == KEYWORD { 6 } else { 1 } {
@@ -216,6 +235,7 @@ async fn modify(AxState(state): AxState<State>, Auth(me): Auth, Path((gid, rid))
         o.remove("trigger_type"); // fixed once created
     }
     let d = build(&r.3, &body)?;
+    quarantine_allowed(&state, gid, me.id, &d).await?;
     sqlx::query("UPDATE automod_rules SET data = $2 WHERE id = $1").bind(r.0).bind(&d).execute(&state.db).await?;
     let v = rule_json(r.0, gid, r.2, &d);
     dispatch_managers(&state, gid, "AUTO_MODERATION_RULE_UPDATE", v.clone()).await?;
@@ -228,6 +248,17 @@ async fn remove(AxState(state): AxState<State>, Auth(me): Auth, Path((gid, rid))
     sqlx::query("DELETE FROM automod_rules WHERE id = $1").bind(r.0).execute(&state.db).await?;
     dispatch_managers(&state, gid, "AUTO_MODERATION_RULE_DELETE", rule_json(r.0, gid, r.2, &r.3)).await?;
     Ok(no_content())
+}
+
+/// Quarantining members takes Moderate Members as well as Manage Server.
+async fn quarantine_allowed(state: &State, gid: i64, me: i64, d: &Value) -> ApiResult<()> {
+    if d["actions"].as_array().is_some_and(|a| a.iter().any(|x| x["type"] == 4)) {
+        let (_, ctx) = guild_access(state, &gid.to_string(), me).await?;
+        if !ctx.has(perm::MODERATE_MEMBERS) {
+            return Err(ApiError::missing_permissions());
+        }
+    }
+    Ok(())
 }
 
 /// Rule events only go to people who can see the rules.
@@ -294,36 +325,200 @@ fn find_keyword(text: &str, keyword: &str) -> Option<String> {
     None
 }
 
-/// The first keyword or pattern of a rule that matches, with the matched text.
-fn rule_match(d: &Value, c: &Candidate<'_>) -> Option<(String, String)> {
-    let m = &d["trigger_metadata"];
+/// The first keyword or pattern of a keyword-style rule that matches some
+/// text, with the matched text.
+fn keyword_match(m: &Value, text: &str) -> Option<(String, String)> {
     let allowed = |word: &str| m["allow_list"].as_array().is_some_and(|a| a.iter().filter_map(|x| x.as_str()).any(|x| find_keyword(word, x).is_some()));
-    match d["trigger_type"].as_i64() {
-        Some(KEYWORD) => {
-            for k in m["keyword_filter"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
-                if let Some(word) = find_keyword(c.content, k) {
-                    if !allowed(&word) {
-                        return Some((k.to_string(), word));
-                    }
-                }
+    for k in m["keyword_filter"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
+        if let Some(word) = find_keyword(text, k) {
+            if !allowed(&word) {
+                return Some((k.to_string(), word));
             }
-            for p in m["regex_patterns"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
-                let Ok(re) = regex_automata::meta::Regex::new(&format!("(?i){p}")) else { continue };
-                if let Some(hit) = re.find(c.content) {
-                    let word = c.content[hit.range()].to_string();
-                    if !allowed(&word) {
-                        return Some((p.to_string(), word));
-                    }
-                }
-            }
-            None
         }
+    }
+    for p in m["regex_patterns"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
+        let Ok(re) = regex_automata::meta::Regex::new(&format!("(?i){p}")) else { continue };
+        if let Some(hit) = re.find(text) {
+            let word = text[hit.range()].to_string();
+            if !allowed(&word) {
+                return Some((p.to_string(), word));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a message trips a rule, and on what.
+async fn rule_match(state: &State, d: &Value, c: &Candidate<'_>) -> ApiResult<Option<(String, String)>> {
+    let m = &d["trigger_metadata"];
+    Ok(match d["trigger_type"].as_i64() {
+        Some(KEYWORD) => keyword_match(m, c.content),
+        Some(KEYWORD_PRESET) => preset_match(state, m, c.content),
+        Some(SPAM) => is_spam(state, c).then(|| (String::new(), String::new())),
         Some(MENTION_SPAM) => {
             let limit = m["mention_total_limit"].as_u64().unwrap_or(u64::MAX) as usize;
-            (c.mentions > limit).then(|| (String::new(), String::new()))
+            if c.mentions > limit {
+                Some((String::new(), String::new()))
+            } else if m["mention_raid_protection_enabled"].as_bool() == Some(true) && c.mentions > 0 && mention_raid(state, c).await? {
+                Some((String::new(), String::new()))
+            } else {
+                None
+            }
         }
         _ => None,
+    })
+}
+
+// ---- built-in detectors ----------------------------------------------------------------
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+type SpamLog = HashMap<(i64, i64), VecDeque<(u64, Instant)>>;
+type RaidLog = HashMap<i64, VecDeque<(i64, Instant)>>;
+type PresetCache = HashMap<String, (SystemTime, Arc<Vec<String>>)>;
+
+fn spam_log() -> &'static StdMutex<SpamLog> {
+    static LOG: OnceLock<StdMutex<SpamLog>> = OnceLock::new();
+    LOG.get_or_init(Default::default)
+}
+
+fn raid_log() -> &'static StdMutex<RaidLog> {
+    static LOG: OnceLock<StdMutex<RaidLog>> = OnceLock::new();
+    LOG.get_or_init(Default::default)
+}
+
+fn preset_cache() -> &'static StdMutex<PresetCache> {
+    static CACHE: OnceLock<StdMutex<PresetCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Records a message and says whether its author has now sent the same text
+/// often enough, recently enough, to count as spam.
+fn is_spam(state: &State, c: &Candidate<'_>) -> bool {
+    use std::hash::{Hash, Hasher};
+    let norm: String = c.content.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    if norm.is_empty() {
+        return false;
     }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    norm.hash(&mut h);
+    let hash = h.finish();
+    let cfg = &state.cfg.automod;
+    let window = Duration::from_secs(cfg.spam_window_secs);
+    let now = Instant::now();
+    let mut log = spam_log().lock().unwrap();
+    // Forget idle authors now and then, so the map doesn't grow forever.
+    if log.len() > 10_000 {
+        log.retain(|_, q| q.back().is_some_and(|(_, t)| now.duration_since(*t) < window));
+    }
+    let q = log.entry((c.guild_id, c.author_id)).or_default();
+    while q.front().is_some_and(|(_, t)| now.duration_since(*t) >= window) {
+        q.pop_front();
+    }
+    q.push_back((hash, now));
+    while q.len() > 64 {
+        q.pop_front();
+    }
+    cfg.spam_duplicates > 0 && q.iter().filter(|(x, _)| *x == hash).count() >= cfg.spam_duplicates
+}
+
+/// The keywords of a preset word list, re-read when its file changes.
+fn preset_words(path: &str) -> Arc<Vec<String>> {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut cache = preset_cache().lock().unwrap();
+    if let (Some(mt), Some((seen, words))) = (mtime, cache.get(path)) {
+        if *seen == mt {
+            return words.clone();
+        }
+    }
+    let words: Vec<String> = std::fs::read_to_string(path)
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect())
+        .unwrap_or_else(|e| {
+            tracing::warn!("automod preset list {path} unreadable: {e}");
+            vec![]
+        });
+    let words = Arc::new(words);
+    if let Some(mt) = mtime {
+        cache.insert(path.to_string(), (mt, words.clone()));
+    }
+    words
+}
+
+fn preset_match(state: &State, m: &Value, text: &str) -> Option<(String, String)> {
+    let cfg = &state.cfg.automod;
+    let allowed = |word: &str| m["allow_list"].as_array().is_some_and(|a| a.iter().filter_map(|x| x.as_str()).any(|x| find_keyword(word, x).is_some()));
+    for preset in m["presets"].as_array().into_iter().flatten().filter_map(|p| p.as_i64()) {
+        let path = match preset {
+            1 => &cfg.preset_profanity,
+            2 => &cfg.preset_sexual_content,
+            3 => &cfg.preset_slurs,
+            _ => &None,
+        };
+        let Some(path) = path else { continue };
+        for k in preset_words(path).iter() {
+            if let Some(word) = find_keyword(text, k) {
+                if !allowed(&word) {
+                    return Some((k.clone(), word));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Mention raid protection: during a raid every message with mentions is
+/// stopped. A raid starts when enough different members send mention-heavy
+/// messages close together; managers are told when it does.
+async fn mention_raid(state: &State, c: &Candidate<'_>) -> ApiResult<bool> {
+    let ongoing: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT mention_raid_until FROM automod_incidents WHERE guild_id = $1 AND mention_raid_until > now()").bind(c.guild_id).fetch_optional(&state.db).await?;
+    if ongoing.is_some() {
+        return Ok(true);
+    }
+    let cfg = &state.cfg.automod;
+    if cfg.raid_authors == 0 || c.mentions < cfg.raid_min_mentions {
+        return Ok(false);
+    }
+    let window = Duration::from_secs(cfg.raid_window_secs);
+    let now = Instant::now();
+    let raiders = {
+        let mut log = raid_log().lock().unwrap();
+        let q = log.entry(c.guild_id).or_default();
+        while q.front().is_some_and(|(_, t)| now.duration_since(*t) >= window) {
+            q.pop_front();
+        }
+        q.push_back((c.author_id, now));
+        let mut authors: Vec<i64> = q.iter().map(|(a, _)| *a).collect();
+        authors.sort_unstable();
+        authors.dedup();
+        if authors.len() >= cfg.raid_authors {
+            q.clear();
+            true
+        } else {
+            false
+        }
+    };
+    if !raiders {
+        return Ok(false);
+    }
+    let until: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "INSERT INTO automod_incidents (guild_id, raid_detected_at, mention_raid_until) VALUES ($1, now(), now() + make_interval(secs => $2::double precision))
+         ON CONFLICT (guild_id) DO UPDATE SET raid_detected_at = EXCLUDED.raid_detected_at, mention_raid_until = EXCLUDED.mention_raid_until RETURNING mention_raid_until",
+    )
+    .bind(c.guild_id)
+    .bind(cfg.raid_lockdown_secs as f64)
+    .fetch_one(&state.db)
+    .await?;
+    dispatch_managers(
+        state,
+        c.guild_id,
+        "AUTO_MODERATION_MENTION_RAID_DETECTION",
+        json!({"guild_id": c.guild_id.to_string(), "decision_id": state.next_id().to_string(), "suspicious_mention_activity_until": crate::models::ts(&until)}),
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Runs a guild's message rules. Alerts and timeouts happen here; if any rule
@@ -342,7 +537,7 @@ pub async fn check_message(state: &State, c: Candidate<'_>) -> ApiResult<()> {
         if ex_ch.contains(&c.channel_id) || c.parent_id.is_some_and(|p| ex_ch.contains(&p)) || ids("exempt_roles").iter().any(|r| c.roles.contains(r)) {
             continue;
         }
-        let Some((keyword, matched)) = rule_match(&d, &c) else { continue };
+        let Some((keyword, matched)) = rule_match(state, &d, &c).await? else { continue };
         let blocks = d["actions"].as_array().is_some_and(|a| a.iter().any(|x| x["type"] == 1));
         for act in d["actions"].as_array().into_iter().flatten() {
             dispatch_managers(
@@ -365,7 +560,9 @@ pub async fn check_message(state: &State, c: Candidate<'_>) -> ApiResult<()> {
                 }
                 Some(2) => {
                     if let Some(ch) = act.pointer("/metadata/channel_id").and_then(|x| x.as_str()).and_then(|s| s.parse::<i64>().ok()) {
-                        alert(state, &c, ch, d["name"].as_str().unwrap_or(""), &keyword, &matched, blocks).await?;
+                        let outcome = if blocks { "blocked" } else { "flagged" };
+                        let src = Source { guild_id: c.guild_id, author_id: c.author_id, channel_id: Some(c.channel_id), content: c.content };
+                        alert(state, &src, ch, d["name"].as_str().unwrap_or(""), &keyword, &matched, outcome, &[]).await?;
                     }
                 }
                 Some(3) => {
@@ -389,25 +586,36 @@ pub async fn check_message(state: &State, c: Candidate<'_>) -> ApiResult<()> {
     }
 }
 
+/// Where flagged content came from, for alerts.
+struct Source<'a> {
+    guild_id: i64,
+    author_id: i64,
+    channel_id: Option<i64>,
+    content: &'a str,
+}
+
 /// Posts an AutoMod alert (message type 24) in the rule's log channel.
-async fn alert(state: &State, c: &Candidate<'_>, channel_id: i64, rule: &str, keyword: &str, matched: &str, blocked: bool) -> ApiResult<()> {
+#[allow(clippy::too_many_arguments)]
+async fn alert(state: &State, c: &Source<'_>, channel_id: i64, rule: &str, keyword: &str, matched: &str, outcome: &str, extra: &[(&str, String)]) -> ApiResult<()> {
     let Some(ch) = crate::db::channel(&state.db, channel_id).await? else { return Ok(()) };
     if ch.guild_id != Some(c.guild_id) {
         return Ok(());
     }
     let field = |n: &str, v: String| json!({"name": n, "value": v, "inline": false});
-    let embed = json!({
-        "type": "auto_moderation_message",
-        "description": c.content,
-        "fields": [
-            field("rule_name", rule.to_string()),
-            field("decision_id", state.next_id().to_string()),
-            field("decision_outcome", if blocked { "blocked".into() } else { "flagged".into() }),
-            field("channel_id", c.channel_id.to_string()),
-            field("keyword", keyword.to_string()),
-            field("keyword_matched_content", matched.to_string()),
-        ],
-    });
+    let mut fields = vec![
+        field("rule_name", rule.to_string()),
+        field("decision_id", state.next_id().to_string()),
+        field("decision_outcome", outcome.to_string()),
+    ];
+    if let Some(ch) = c.channel_id {
+        fields.push(field("channel_id", ch.to_string()));
+    }
+    fields.push(field("keyword", keyword.to_string()));
+    fields.push(field("keyword_matched_content", matched.to_string()));
+    for (k, v) in extra {
+        fields.push(field(k, v.clone()));
+    }
+    let embed = json!({"type": "auto_moderation_message", "description": c.content, "fields": fields});
     let row = state
         .messages
         .insert(NewMessage {
@@ -451,4 +659,108 @@ mod tests {
         assert_eq!(find_keyword("education", "cat*"), None);
         assert_eq!(find_keyword("breathe matter", "*the mat*").as_deref(), Some("breathe matter"));
     }
+}
+
+// ---- member profiles ------------------------------------------------------------------
+
+/// The member profile rules that apply to someone, or none when they are exempt.
+async fn profile_rules(state: &State, gid: i64, uid: i64, roles: &[i64]) -> ApiResult<Vec<Row>> {
+    let list: Vec<Row> = rules(state, gid)
+        .await?
+        .into_iter()
+        .filter(|r| r.3["trigger_type"].as_i64() == Some(USER_PROFILE) && r.3["enabled"].as_bool() == Some(true))
+        .filter(|r| {
+            let exempt = r.3["exempt_roles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()?.parse::<i64>().ok()).collect::<Vec<_>>()).unwrap_or_default();
+            !exempt.iter().any(|e| roles.contains(e))
+        })
+        .collect();
+    if list.is_empty() {
+        return Ok(list);
+    }
+    // The owner and anyone who can manage the server are never screened.
+    match guild_access(state, &gid.to_string(), uid).await {
+        Ok((g, ctx)) if g.owner_id != uid && !ctx.has(perm::MANAGE_GUILD) && !ctx.has(perm::ADMINISTRATOR) => Ok(list),
+        _ => Ok(vec![]),
+    }
+}
+
+/// Refuses a nickname that a member profile rule with a block action matches.
+pub async fn check_nick(state: &State, gid: i64, uid: i64, nick: &str) -> ApiResult<()> {
+    let roles = crate::db::member(&state.db, gid, uid).await?.map(|m| m.roles).unwrap_or_default();
+    for (rule_id, _, _, d) in profile_rules(state, gid, uid, &roles).await? {
+        if !d["actions"].as_array().is_some_and(|a| a.iter().any(|x| x["type"] == 1)) {
+            continue;
+        }
+        if let Some((keyword, matched)) = keyword_match(&d["trigger_metadata"], nick) {
+            dispatch_managers(
+                state,
+                gid,
+                "AUTO_MODERATION_ACTION_EXECUTION",
+                json!({
+                    "guild_id": gid.to_string(), "action": {"type": 1, "metadata": {}}, "rule_id": rule_id.to_string(),
+                    "rule_trigger_type": USER_PROFILE, "user_id": uid.to_string(), "channel_id": null, "message_id": null,
+                    "alert_system_message_id": null, "content": nick, "matched_keyword": keyword, "matched_content": matched,
+                }),
+            )
+            .await?;
+            return Err(ApiError::coded(StatusCode::BAD_REQUEST, 200000, "Nickname was blocked by AutoMod"));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a member's names against the guild's member profile rules after
+/// they join or change a name: a match on a rule that quarantines sets the
+/// quarantine flag, and a member whose names no longer match is let out.
+/// `event` names what happened, as AutoMod reports it.
+pub async fn screen_member(state: &State, gid: i64, uid: i64, event: &str) -> ApiResult<()> {
+    let Some(m) = crate::db::member(&state.db, gid, uid).await? else { return Ok(()) };
+    let Some(u) = crate::db::user(&state.db, uid).await? else { return Ok(()) };
+    if u.bot {
+        return Ok(());
+    }
+    let names: Vec<(&str, &str)> = [("username", Some(u.username.as_str())), ("display_name", u.global_name.as_deref()), ("nickname", m.nick.as_deref())]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k, v)))
+        .collect();
+    let mut quarantine = false;
+    for (rule_id, _, _, d) in profile_rules(state, gid, uid, &m.roles).await? {
+        let Some((reason, keyword, matched)) = names.iter().find_map(|(k, text)| keyword_match(&d["trigger_metadata"], text).map(|(kw, mt)| (*k, kw, mt))) else { continue };
+        let quarantines = d["actions"].as_array().is_some_and(|a| a.iter().any(|x| x["type"] == 4));
+        quarantine |= quarantines;
+        for act in d["actions"].as_array().into_iter().flatten() {
+            dispatch_managers(
+                state,
+                gid,
+                "AUTO_MODERATION_ACTION_EXECUTION",
+                json!({
+                    "guild_id": gid.to_string(), "action": act, "rule_id": rule_id.to_string(),
+                    "rule_trigger_type": USER_PROFILE, "user_id": uid.to_string(), "channel_id": null, "message_id": null,
+                    "alert_system_message_id": null, "content": names.iter().find(|(k, _)| *k == reason).map(|(_, t)| *t).unwrap_or(""),
+                    "matched_keyword": keyword, "matched_content": matched,
+                }),
+            )
+            .await?;
+            if act["type"] == 2 {
+                if let Some(ch) = act.pointer("/metadata/channel_id").and_then(|x| x.as_str()).and_then(|s| s.parse::<i64>().ok()) {
+                    let content = names.iter().find(|(k, _)| *k == reason).map(|(_, t)| *t).unwrap_or("");
+                    let src = Source { guild_id: gid, author_id: uid, channel_id: None, content };
+                    let mut extra = vec![("quarantine_user", reason.to_string()), ("quarantine_event", event.to_string())];
+                    if quarantines {
+                        extra.push(("quarantine_user_action", "quarantine_user".to_string()));
+                    }
+                    alert(state, &src, ch, d["name"].as_str().unwrap_or(""), &keyword, &matched, "flagged", &extra).await?;
+                }
+            }
+        }
+    }
+    let flags = if quarantine { m.flags | QUARANTINED_NAME } else { m.flags & !QUARANTINED_NAME };
+    if flags != m.flags {
+        sqlx::query("UPDATE members SET flags = $3 WHERE guild_id = $1 AND user_id = $2").bind(gid).bind(uid).bind(flags).execute(&state.db).await?;
+        if quarantine {
+            super::audit::log_with(state, gid, uid, 146, Some(uid), None, json!([]), Some(json!({"auto_moderation_rule_trigger_type": USER_PROFILE.to_string()}))).await;
+        }
+        super::guilds::member_update_dispatch(state, gid, uid).await?;
+    }
+    Ok(())
 }

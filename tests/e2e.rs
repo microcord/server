@@ -3139,3 +3139,130 @@ async fn recurring_scheduled_events() {
     let (st, _) = s.post(&exc, &a, json!({"original_scheduled_start_time": at(7, 18), "is_canceled": true})).await;
     assert_eq!(st, 400);
 }
+
+#[tokio::test]
+async fn automod_spam_presets_raids_and_quarantine() {
+    use reqwest::Method as M;
+    let dir = std::env::temp_dir().join(format!("dcb-presets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("profanity.txt");
+    std::fs::write(&list, "# test list\ndarn*\n").unwrap();
+    let list_path = list.to_string_lossy().to_string();
+    let Some(s) = server_with(|c| {
+        c.automod.spam_duplicates = 3;
+        c.automod.preset_profanity = Some(list_path);
+        c.automod.raid_authors = 2;
+        c.automod.raid_min_mentions = 2;
+        c.automod.raid_lockdown_secs = 600;
+    })
+    .await
+    else {
+        return;
+    };
+    let (a, _) = s.user("amx_owner").await;
+    let (b, bid) = s.user("amx_b").await;
+    let (c, cid) = s.user("amx_c").await;
+    let (d, did) = s.user("amx_d").await;
+    let (gid, general) = s.guild(&a).await;
+    for t in [&b, &c, &d] {
+        s.join(&a, &general, t).await;
+    }
+    let (_, logs) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "mod-log"})).await;
+    let logs = logs["id"].as_str().unwrap().to_string();
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, MODERN_CAPS).await;
+    let rules = format!("/guilds/{gid}/auto-moderation/rules");
+    let say = |t: &str, content: String| {
+        let (s, general, t) = (&s, general.clone(), t.to_string());
+        async move { s.post(&format!("/channels/{general}/messages"), &t, json!({"content": content})).await }
+    };
+
+    // Spam: the third copy of the same message is stopped.
+    let (st, r) = s.post(&rules, &a, json!({"name": "Spam", "trigger_type": 3, "enabled": true, "actions": [{"type": 1}]})).await;
+    assert_eq!(st, 200, "{r}");
+    for i in 0..2 {
+        let (st, _) = say(&b, "Buy   NOW cheap".into()).await;
+        assert_eq!(st, 200, "copy {i}");
+    }
+    let (st, e) = say(&b, "buy now cheap".into()).await;
+    assert_eq!((st, e["code"].clone()), (StatusCode::BAD_REQUEST, json!(200000)), "{e}");
+    assert_eq!(ga.wait("AUTO_MODERATION_ACTION_EXECUTION").await["rule_trigger_type"], 3);
+    let (st, _) = say(&b, "something else".into()).await;
+    assert_eq!(st, 200);
+
+    // Keyword presets read the configured list and honour the allow list.
+    let (st, _) = s.post(&rules, &a, json!({"name": "Bad", "trigger_type": 4, "trigger_metadata": {"presets": [9]}, "actions": [{"type": 1}]})).await;
+    assert_eq!(st, 400);
+    let (st, r) = s.post(&rules, &a, json!({"name": "Words", "trigger_type": 4, "enabled": true, "trigger_metadata": {"presets": [1, 2], "allow_list": ["darnell"]}, "actions": [{"type": 1}]})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["trigger_metadata"]["presets"], json!([1, 2]));
+    let (st, _) = say(&c, "oh darnit".into()).await;
+    assert_eq!(st, 400);
+    let (st, _) = say(&c, "hi darnell".into()).await;
+    assert_eq!(st, 200);
+
+    // Mention raids: two members sending mention-heavy messages close together.
+    let (st, r) = s
+        .post(&rules, &a, json!({"name": "Mentions", "trigger_type": 5, "enabled": true, "trigger_metadata": {"mention_total_limit": 10, "mention_raid_protection_enabled": true}, "actions": [{"type": 1}]}))
+        .await;
+    assert_eq!(st, 200, "{r}");
+    let (st, _) = say(&b, format!("hey <@{cid}> <@{did}>")).await;
+    assert_eq!(st, 200);
+    let (st, _) = say(&c, format!("yo <@{bid}> <@{did}>")).await;
+    assert_eq!(st, 400);
+    let raid = ga.wait("AUTO_MODERATION_MENTION_RAID_DETECTION").await;
+    assert_eq!(raid["guild_id"], gid);
+    assert!(raid["suspicious_mention_activity_until"].is_string(), "{raid}");
+    let (st, _) = say(&d, format!("just <@{bid}>")).await;
+    assert_eq!(st, 400, "mentions stay blocked during the raid");
+    let (st, _) = say(&d, "no mentions here".into()).await;
+    assert_eq!(st, 200);
+
+    // Member profiles: quarantine is only for profile rules, and needs a name match.
+    let (st, _) = s.post(&rules, &a, json!({"name": "Q", "trigger_type": 1, "trigger_metadata": {"keyword_filter": ["x"]}, "actions": [{"type": 4}]})).await;
+    assert_eq!(st, 400);
+    let (st, r) = s
+        .post(&rules, &a, json!({"name": "Names", "trigger_type": 6, "event_type": 2, "enabled": true, "trigger_metadata": {"keyword_filter": ["*scam*"]},
+            "actions": [{"type": 4}, {"type": 2, "metadata": {"channel_id": logs}}]}))
+        .await;
+    assert_eq!(st, 200, "{r}");
+    let rid = r["id"].as_str().unwrap().to_string();
+    let (e, eid) = s.user("amx_scammer").await;
+    s.join(&a, &general, &e).await;
+    // The alert comes first, then the member update with the flag.
+    let alert = loop {
+        let m = ga.wait("MESSAGE_CREATE").await;
+        if m["type"] == 24 {
+            break m;
+        }
+    };
+    assert_eq!(alert["channel_id"], logs);
+    loop {
+        let up = ga.wait("GUILD_MEMBER_UPDATE").await;
+        if up["user"]["id"] == eid {
+            assert_eq!(up["flags"].as_i64().unwrap() & 128, 128, "{up}");
+            break;
+        }
+    }
+    let (st, _) = say(&e, "hello".into()).await;
+    assert_eq!(st, 403, "quarantined members can't talk");
+    let (_, audit) = s.get(&format!("/guilds/{gid}/audit-logs?action_type=146"), &a).await;
+    assert_eq!(audit["audit_log_entries"][0]["target_id"], eid, "{audit}");
+
+    // A nickname can quarantine someone, and dropping it lets them out.
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/members/@me"), Some(&b), Some(json!({"nick": "Scammer Bob"}))).await;
+    assert_eq!(st, 200);
+    let (_, m) = s.get(&format!("/guilds/{gid}/members/{bid}"), &a).await;
+    assert_eq!(m["flags"].as_i64().unwrap() & 128, 128, "{m}");
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/members/@me"), Some(&b), Some(json!({"nick": null}))).await;
+    assert_eq!(st, 200);
+    let (_, m) = s.get(&format!("/guilds/{gid}/members/{bid}"), &a).await;
+    assert_eq!(m["flags"].as_i64().unwrap() & 128, 0, "{m}");
+
+    // With a block action the nickname is refused outright.
+    let (st, _) = s.req(M::PATCH, &format!("{rules}/{rid}"), Some(&a), Some(json!({"actions": [{"type": 1}, {"type": 4}]}))).await;
+    assert_eq!(st, 200);
+    let (st, err) = s.req(M::PATCH, &format!("/guilds/{gid}/members/@me"), Some(&b), Some(json!({"nick": "scam"}))).await;
+    assert_eq!((st, err["code"].clone()), (StatusCode::BAD_REQUEST, json!(200000)), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

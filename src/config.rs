@@ -32,6 +32,7 @@ pub struct Config {
     pub search: SearchConfig,
     pub voice: VoiceConfig,
     pub applications: ApplicationsConfig,
+    pub automod: AutomodConfig,
 }
 
 impl Default for Config {
@@ -54,6 +55,7 @@ impl Default for Config {
             search: SearchConfig::default(),
             voice: VoiceConfig::default(),
             applications: ApplicationsConfig::default(),
+            automod: AutomodConfig::default(),
         }
     }
 }
@@ -434,6 +436,45 @@ pub struct ApplicationsConfig {
 impl Default for ApplicationsConfig {
     fn default() -> Self {
         Self { enabled: true, max_per_user: 25, interaction_timeout_ms: 3000, allow_private_endpoints: false, verify_endpoints: true }
+    }
+}
+
+/// Tuning for AutoMod's built-in detectors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomodConfig {
+    /// SPAM rules: a member posting the same message this many times within
+    /// `spam_window_secs` is spamming.
+    pub spam_duplicates: usize,
+    pub spam_window_secs: u64,
+    /// Word lists for KEYWORD_PRESET rules: files with one keyword per line,
+    /// using the same wildcards as keyword rules. A preset without a file
+    /// matches nothing. Files are re-read when they change.
+    pub preset_profanity: Option<String>,
+    pub preset_sexual_content: Option<String>,
+    pub preset_slurs: Option<String>,
+    /// Mention raids: this many different members each sending a message with
+    /// at least `raid_min_mentions` mentions within `raid_window_secs`.
+    pub raid_authors: usize,
+    pub raid_min_mentions: usize,
+    pub raid_window_secs: u64,
+    /// How long messages with mentions stay blocked after a raid is detected.
+    pub raid_lockdown_secs: u64,
+}
+
+impl Default for AutomodConfig {
+    fn default() -> Self {
+        Self {
+            spam_duplicates: 4,
+            spam_window_secs: 30,
+            preset_profanity: None,
+            preset_sexual_content: None,
+            preset_slurs: None,
+            raid_authors: 5,
+            raid_min_mentions: 3,
+            raid_window_secs: 60,
+            raid_lockdown_secs: 3600,
+        }
     }
 }
 

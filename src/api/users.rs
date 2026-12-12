@@ -171,6 +171,11 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
     let mut out = user.private_json(cfg.features.premium_type);
     state.dispatch_user(me.id, "USER_UPDATE", out.clone());
     // Other people see profile changes through each shared guild.
+    if body.username.is_some() || body.global_name.is_some() {
+        for gid in crate::db::guild_ids_for_user(&state.db, me.id).await? {
+            super::automod::screen_member(&state, gid, me.id, "username_update").await?;
+        }
+    }
     if body.avatar.is_some() || body.username.is_some() || body.global_name.is_some() || body.banner.is_some() {
         for gid in crate::db::guild_ids_for_user(&state.db, me.id).await? {
             let _ = super::guilds::member_update_dispatch(&state, gid, me.id).await;

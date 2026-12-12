@@ -160,6 +160,23 @@ max_counted = 10000               # total_results stops counting here
 max_offset = 9975
 max_channels = 2000               # most channels covered by one guild-wide search
 
+[automod]
+# SPAM rules: the same message this many times within the window counts as spam.
+spam_duplicates = 4
+spam_window_secs = 30
+# KEYWORD_PRESET word lists, one keyword per line (wildcards as in keyword rules).
+# A preset without a file matches nothing. Files are re-read when they change.
+# preset_profanity = "/etc/dcb/presets/profanity.txt"
+# preset_sexual_content = "/etc/dcb/presets/sexual.txt"
+# preset_slurs = "/etc/dcb/presets/slurs.txt"
+# Mention raids: this many members each sending a message with at least
+# raid_min_mentions mentions within raid_window_secs. Messages with mentions
+# are then blocked for raid_lockdown_secs.
+raid_authors = 5
+raid_min_mentions = 3
+raid_window_secs = 60
+raid_lockdown_secs = 3600
+
 [applications]
 # Developer applications, bots, slash commands and interactions.
 enabled = true

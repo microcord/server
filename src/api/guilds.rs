@@ -331,6 +331,7 @@ pub async fn add_member(state: &State, gid: i64, user: &UserRow) -> ApiResult<bo
     state.dispatch_guild(gid, "GUILD_MEMBER_ADD", mv);
     let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
     send_guild_create(state, &g, user.id).await?;
+    super::automod::screen_member(state, gid, user.id, "guild_join").await?;
     if gated {
         super::join_requests::start(state, gid, user.id).await?;
     }
@@ -844,6 +845,9 @@ async fn patch_member(
         if nick.is_some_and(|n| n.chars().count() > 32) {
             return Err(ApiError::field("nick", "BASE_TYPE_MAX_LENGTH", "Must be 32 or fewer in length."));
         }
+        if let (Some(n), true) = (nick, uid == me.id) {
+            super::automod::check_nick(&state, g.id, uid, n).await?;
+        }
         sqlx::query("UPDATE members SET nick = $3 WHERE guild_id = $1 AND user_id = $2").bind(g.id).bind(uid).bind(nick).execute(&mut *tx).await?;
     }
     if let Some(new_roles) = &b.roles {
@@ -920,6 +924,9 @@ async fn patch_member(
         return Err(ApiError::missing_permissions());
     }
     tx.commit().await?;
+    if b.nick.is_some() {
+        super::automod::screen_member(&state, g.id, uid, "username_update").await?;
+    }
     if b.mute.is_some() || b.deaf.is_some() {
         super::voice::member_flags_changed(&state, g.id, uid).await?;
     }

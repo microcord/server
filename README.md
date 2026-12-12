@@ -24,8 +24,10 @@ What works, roughly in the order it was built:
 - **Community:** webhooks (including ones that start forum posts with `thread_name` and
   `applied_tags`), announcement channels that other servers follow and publish into,
   threads and forums, the audit log, message search (the old query form and the newer
-  tabbed form), member search for moderators, scheduled events, polls, AutoMod (keyword,
-  regex and mention rules that block, alert or time out), server templates, welcome screen,
+  tabbed form), member search for moderators, scheduled events (including recurring ones
+  with per-occurrence exceptions), polls, AutoMod (keyword, regex, word-list, spam,
+  mention and mention-raid rules that block, alert or time out, and name rules that
+  quarantine members; word lists come from files you configure), server templates, welcome screen,
   onboarding, widget, saved messages, notification settings.
 - **Voice:** voice channels, stages and stage instances, the soundboard, calls in DMs and
   group DMs (ringing, `CALL_CREATE`/`CALL_UPDATE`), Go Live streams, and DAVE end-to-end
