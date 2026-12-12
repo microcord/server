@@ -73,6 +73,14 @@ These are covered by tests in `tests/e2e.rs` and the unit tests next to the code
 - **Secrets:** tokens, signatures and codes are compared in constant time; mailed secrets
   are stored hashed.
 
+## Sessions and app access
+
+- A password change logs out every other session and closes its gateway connection.
+- A password reset (by mail or text) logs out every session and removes every app's access.
+- OAuth2 refresh tokens are replaced on each use and stop working after
+  `applications.refresh_token_days` (30 by default).
+- Public OAuth2 clients (no secret) never get `role_connections.write`.
+
 ## Known limits
 
 - Not yet tested against the official Discord clients end to end (they need TLS).
@@ -80,5 +88,3 @@ These are covered by tests in `tests/e2e.rs` and the unit tests next to the code
   under load.
 - An email verification link also signs the account in when two-factor is off, as on
   Discord, so a mistyped address at sign-up gives its owner a way in.
-- OAuth2 refresh tokens don't expire, and grants survive a password reset until the user
-  removes the app.
