@@ -198,7 +198,6 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("api listening on {} (public {}){}", cfg.api.bind, cfg.api.public_url, if single { ", serving every role on this port" } else { "" });
         serve("api", listener, app);
     }
-    drop(serve);
 
     tokio::select! {
         sig = shutdown_signal() => tracing::info!("{sig} received, shutting down"),
