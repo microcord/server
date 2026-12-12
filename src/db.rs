@@ -185,15 +185,22 @@ pub struct PermContext {
     pub user_id: i64,
     pub roles: Vec<RolePerm>,
     pub member_roles: Vec<i64>,
+    /// Hasn't passed the member verification gate yet: can look, not act.
+    pub pending: bool,
 }
+
+/// What a member who hasn't passed member verification may still do.
+pub const PENDING_MASK: u64 = permissions::VIEW_CHANNEL | permissions::READ_MESSAGE_HISTORY;
 
 impl PermContext {
     pub fn base(&self) -> u64 {
-        permissions::base_permissions(self.guild_id, self.owner_id, self.user_id, &self.roles, &self.member_roles)
+        let p = permissions::base_permissions(self.guild_id, self.owner_id, self.user_id, &self.roles, &self.member_roles);
+        if self.pending && self.user_id != self.owner_id { p & PENDING_MASK } else { p }
     }
 
     pub fn channel(&self, ch: &ChannelRow) -> u64 {
-        permissions::channel_permissions(self.base(), self.guild_id, self.user_id, &self.member_roles, ch.overwrites())
+        let p = permissions::channel_permissions(self.base(), self.guild_id, self.user_id, &self.member_roles, ch.overwrites());
+        if self.pending && self.user_id != self.owner_id { p & PENDING_MASK } else { p }
     }
 
     pub fn has(&self, perm: u64) -> bool {
@@ -268,13 +275,13 @@ pub async fn perm_context(db: &PgPool, guild_id: i64, user_id: i64) -> sqlx::Res
         .fetch_optional(db)
         .await?;
     let Some(owner_id) = owner else { return Ok(None) };
-    let member_roles: Option<Vec<i64>> =
-        sqlx::query_scalar("SELECT roles FROM members WHERE guild_id = $1 AND user_id = $2")
+    let member: Option<(Vec<i64>, bool)> =
+        sqlx::query_as("SELECT roles, pending FROM members WHERE guild_id = $1 AND user_id = $2")
             .bind(guild_id)
             .bind(user_id)
             .fetch_optional(db)
             .await?;
-    let Some(member_roles) = member_roles else { return Ok(None) };
+    let Some((member_roles, pending)) = member else { return Ok(None) };
     let roles: Vec<(i64, i64)> = sqlx::query_as("SELECT id, permissions FROM roles WHERE guild_id = $1")
         .bind(guild_id)
         .fetch_all(db)
@@ -285,6 +292,7 @@ pub async fn perm_context(db: &PgPool, guild_id: i64, user_id: i64) -> sqlx::Res
         user_id,
         roles: roles.into_iter().map(|(id, p)| RolePerm { id, permissions: p as u64 }).collect(),
         member_roles,
+        pending,
     }))
 }
 

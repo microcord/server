@@ -269,6 +269,24 @@ async fn patch_verification(AxState(state): AxState<State>, Auth(me): Auth, Path
     merge(&mut cur, &b, &["form_fields", "description"]);
     cur["version"] = json!(chrono::Utc::now().to_rfc3339());
     put_doc(&state, gid, "member-verification", &cur).await?;
+    if let Some(on) = b["enabled"].as_bool() {
+        let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
+        let mut feats: Vec<String> = g.features.iter().filter(|f| *f != super::join_requests::GATE && *f != "PREVIEW_ENABLED").cloned().collect();
+        if on {
+            feats.push(super::join_requests::GATE.into());
+            feats.push("PREVIEW_ENABLED".into());
+        }
+        if feats != g.features {
+            sqlx::query("UPDATE guilds SET features = $2, version = version + 1 WHERE id = $1").bind(gid).bind(&feats).execute(&state.db).await?;
+            let payload = super::guilds::guild_update_payload(&state, gid).await?;
+            state.dispatch_guild(gid, "GUILD_UPDATE", payload);
+        }
+        if !on {
+            // Turning the gate off lets everyone waiting in, unless the client asked otherwise.
+            let act = match b["bulk_action"].as_str() { Some("REJECTED") => "REJECTED", _ => "APPROVED" };
+            super::join_requests::settle_all(&state, gid, act, Some(me.id)).await?;
+        }
+    }
     Ok(Json(cur))
 }
 

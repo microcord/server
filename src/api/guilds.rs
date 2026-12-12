@@ -50,7 +50,7 @@ fn require(ctx: &PermContext, p: u64) -> ApiResult<()> {
 }
 
 /// GUILD_UPDATE payload: the properties plus roles, like Discord sends.
-async fn guild_update_payload(state: &State, gid: i64) -> ApiResult<Value> {
+pub(crate) async fn guild_update_payload(state: &State, gid: i64) -> ApiResult<Value> {
     let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
     let roles = crate::db::roles(&state.db, gid).await?;
     let mut v = g.rest_json(&roles, &state.cfg.features.guild_features);
@@ -311,9 +311,11 @@ pub async fn remove_member(state: &State, gid: i64, user: &UserRow) -> ApiResult
 }
 
 pub async fn add_member(state: &State, gid: i64, user: &UserRow) -> ApiResult<bool> {
-    let r = sqlx::query("INSERT INTO members (guild_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+    let gated = !user.bot && super::join_requests::gate_on(state, gid).await?;
+    let r = sqlx::query("INSERT INTO members (guild_id, user_id, pending) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
         .bind(gid)
         .bind(user.id)
+        .bind(gated)
         .execute(&state.db)
         .await?;
     if r.rows_affected() == 0 {
@@ -325,6 +327,9 @@ pub async fn add_member(state: &State, gid: i64, user: &UserRow) -> ApiResult<bo
     state.dispatch_guild(gid, "GUILD_MEMBER_ADD", mv);
     let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
     send_guild_create(state, &g, user.id).await?;
+    if gated {
+        super::join_requests::start(state, gid, user.id).await?;
+    }
     Ok(true)
 }
 

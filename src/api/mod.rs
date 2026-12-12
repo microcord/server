@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod mfa;
+pub mod join_requests;
 pub mod channels;
 pub mod emojis;
 pub mod events;
@@ -86,6 +87,7 @@ fn routes() -> Router<State> {
     Router::new()
         .merge(auth::routes())
         .merge(mfa::routes())
+        .merge(join_requests::routes())
         .merge(users::routes())
         .merge(guilds::routes())
         .merge(channels::routes())

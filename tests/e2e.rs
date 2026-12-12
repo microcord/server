@@ -2554,3 +2554,74 @@ async fn disable_and_delete_accounts() {
     let (_, v) = login(json!({"login": email, "password": pw})).await;
     assert_eq!(v["code"], 50035, "the login is gone: {v}");
 }
+
+#[tokio::test]
+async fn member_verification_and_join_requests() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("jr_owner").await;
+    let (b, b_id) = s.user("jr_joiner").await;
+    let (c, _) = s.user("jr_applicant").await;
+    let (gid, ch) = s.guild(&a).await;
+    let vpath = format!("/guilds/{gid}/member-verification");
+    let patch = |body: Value| s.req(reqwest::Method::PATCH, &vpath, Some(&a), Some(body));
+    // A rules-only form: turning it on flags the guild.
+    let (st, _) = patch(json!({"enabled": true, "form_fields": [{"field_type": "TERMS", "label": "Read the rules", "values": ["Be nice"], "required": true}]})).await;
+    assert_eq!(st, 200);
+    let (_, g) = s.get(&format!("/guilds/{gid}"), &a).await;
+    assert!(g["features"].as_array().unwrap().contains(&json!("MEMBER_VERIFICATION_GATE_ENABLED")), "{g}");
+
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+    s.join(&a, &ch, &b).await;
+    let created = gb.wait("GUILD_JOIN_REQUEST_CREATE").await;
+    assert_eq!(created["request"]["application_status"], "STARTED");
+    let (_, m) = s.get(&format!("/guilds/{gid}/members/{b_id}"), &a).await;
+    assert_eq!(m["pending"], true);
+    // Pending members can read but not talk.
+    let (st, _) = s.get(&format!("/channels/{ch}/messages"), &b).await;
+    assert_eq!(st, 200);
+    let (st, _) = s.post(&format!("/channels/{ch}/messages"), &b, json!({"content": "hi"})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // A missing answer is refused, agreeing approves at once.
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/guilds/{gid}/requests/@me"), Some(&b), Some(json!({"form_fields": [{"field_type": "TERMS", "label": "Read the rules", "response": false}]}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, r) = s.req(reqwest::Method::PUT, &format!("/guilds/{gid}/requests/@me"), Some(&b), Some(json!({"form_fields": [{"field_type": "TERMS", "label": "Read the rules", "response": true}]}))).await;
+    assert_eq!((st, r["application_status"].clone()), (StatusCode::OK, json!("APPROVED")), "{r}");
+    let upd = gb.wait("GUILD_MEMBER_UPDATE").await;
+    assert_eq!(upd["pending"], false);
+    let (st, _) = s.post(&format!("/channels/{ch}/messages"), &b, json!({"content": "hi"})).await;
+    assert_eq!(st, 200);
+    let (st, _) = s.post(&format!("/guilds/{gid}/requests/@me/ack"), &b, json!({})).await;
+    assert_eq!(st, 204);
+
+    // A form with a question waits for a moderator.
+    let (st, _) = patch(json!({"form_fields": [{"field_type": "PARAGRAPH", "label": "Why join?", "required": true}]})).await;
+    assert_eq!(st, 200);
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, 0).await;
+    let (_, inv) = s.post(&format!("/channels/{ch}/invites"), &a, json!({})).await;
+    let (st, _) = s.post(&format!("/invites/{}", inv["code"].as_str().unwrap()), &c, json!({})).await;
+    assert_eq!(st, 200);
+    let (st, r) = s.req(reqwest::Method::PUT, &format!("/guilds/{gid}/requests/@me"), Some(&c), Some(json!({"form_fields": [{"field_type": "PARAGRAPH", "label": "Why join?", "response": "I like it"}]}))).await;
+    assert_eq!((st, r["application_status"].clone()), (StatusCode::OK, json!("SUBMITTED")), "{r}");
+    let seen = ga.wait("GUILD_JOIN_REQUEST_UPDATE").await;
+    assert_eq!(seen["request"]["form_responses"][0]["response"], "I like it");
+    let (st, list) = s.get(&format!("/guilds/{gid}/requests?status=SUBMITTED"), &a).await;
+    assert_eq!((st, list["total"].clone()), (StatusCode::OK, json!(1)), "{list}");
+    let rid = list["guild_join_requests"][0]["id"].as_str().unwrap().to_string();
+    // Only moderators can list or act.
+    let (st, _) = s.get(&format!("/guilds/{gid}/requests"), &b).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, chan) = s.post(&format!("/join-requests/{rid}/interview"), &a, json!({})).await;
+    assert_eq!((st, chan["id"].clone()), (StatusCode::OK, json!(rid)), "{chan}");
+    let (st, r) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/requests/id/{rid}"), Some(&a), Some(json!({"action": "REJECTED", "rejection_reason": "Not now"}))).await;
+    assert_eq!((st, r["application_status"].clone()), (StatusCode::OK, json!("REJECTED")), "{r}");
+    let (st, _) = s.get(&format!("/guilds/{gid}"), &c).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Turning the gate off clears the feature.
+    let (st, _) = patch(json!({"enabled": false})).await;
+    assert_eq!(st, 200);
+    let (_, g) = s.get(&format!("/guilds/{gid}"), &a).await;
+    assert!(!g["features"].as_array().unwrap().contains(&json!("MEMBER_VERIFICATION_GATE_ENABLED")));
+}
