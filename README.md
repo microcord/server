@@ -301,6 +301,8 @@ It prints READY, send, fan-out and reconnect latencies, and the server's memory,
 files and database connections every 10 seconds; `cargo run --release --example load -- --help`
 lists every option. `--gateway` takes several URLs separated by commas, one per process:
 clients spread over them and RESUME on the next one, to test handover between nodes.
+`scripts/load/two-nodes.sh` does that with two processes on the Postgres bus, restarting
+one of them partway (or, with `OUTAGE=1`, stopping Postgres for a few seconds).
 
 ## Layout
 

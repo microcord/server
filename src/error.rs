@@ -55,6 +55,12 @@ impl ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
+        // The database being out of reach is temporary: 503 tells clients to retry,
+        // where a 500 reads as a bug in the request.
+        if matches!(e, sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_)) {
+            tracing::warn!("database unavailable: {e}");
+            return ApiError::coded(StatusCode::SERVICE_UNAVAILABLE, 0, "503: Service Unavailable");
+        }
         ApiError::Internal(e.to_string())
     }
 }

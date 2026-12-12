@@ -78,6 +78,8 @@ struct Stats {
     msg_received: AtomicU64,
     list_updates: AtomicU64,
     presence_received: AtomicU64,
+    /// Opcode 7 (the server is restarting): expected, and the client comes back.
+    asked_reconnect: AtomicU64,
     closes: Mutex<BTreeMap<String, u64>>,
     fanout_us: Mutex<Vec<u32>>,
     ready_ms: Mutex<Vec<u32>>,
@@ -485,7 +487,8 @@ async fn connect(
                                 _ => {}
                             }
                         }
-                        Some(7) => { stats.closed("reconnect (op 7)"); return None; }
+                        // A restarting server asks clients to come back: resume, like a real client.
+                        Some(7) => { stats.asked_reconnect.fetch_add(1, Ordering::Relaxed); return Some((sid, seq)); }
                         Some(9) => { stats.closed("invalid session (op 9)"); return None; }
                         _ => {}
                     }
@@ -747,6 +750,36 @@ async fn main() -> anyhow::Result<()> {
 
         // Churn: drop 10% of connections; resume half, re-identify the rest.
         if round < args.soak {
+            // Bring back clients a restarting server asked to reconnect: RESUME on the
+            // next gateway, or identify again when no process has the session any more.
+            let mut back = (0usize, 0usize);
+            for idx in 0..clients.len() {
+                if !clients[idx].as_ref().is_some_and(|c| c.task.is_finished()) {
+                    continue;
+                }
+                let c = clients[idx].take().unwrap();
+                let Some(session) = c.task.await.ok().flatten() else {
+                    continue;
+                };
+                let gw = gateway_for(&args, idx + 1);
+                let c = match connect(&args, &gw, &stats, &cache.tokens[idx], Some(session), lazy.clone()).await {
+                    Ok(c) => {
+                        back.0 += 1;
+                        Ok(c)
+                    }
+                    Err(_) => {
+                        back.1 += 1;
+                        connect(&args, &gw, &stats, &cache.tokens[idx], None, lazy.clone()).await
+                    }
+                };
+                match c {
+                    Ok(c) => clients[idx] = Some(c),
+                    Err(e) => stats.err(format!("reconnect after opcode 7: {e}")),
+                }
+            }
+            if back != (0, 0) {
+                println!("  came back after opcode 7: {} resumed, {} identified again", back.0, back.1);
+            }
             let n = clients.len() / 10;
             for i in 0..n {
                 let idx = (round * 7919 + i * 13) % clients.len();
@@ -766,6 +799,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    let asked = stats.asked_reconnect.load(Ordering::Relaxed);
+    if asked > 0 {
+        println!("asked to reconnect (opcode 7): {asked}");
+    }
     let closes = std::mem::take(&mut *stats.closes.lock().unwrap());
     if !closes.is_empty() {
         println!("unexpected closes: {closes:?}");
@@ -774,10 +811,15 @@ async fn main() -> anyhow::Result<()> {
     if !errors.is_empty() {
         println!("errors: {errors:?}");
     }
-    for c in clients.into_iter().flatten() {
-        drop(c.tx);
-        let _ = tokio::time::timeout(Duration::from_secs(5), c.task).await;
-    }
+    let tasks: Vec<_> = clients
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            drop(c.tx);
+            c.task
+        })
+        .collect();
+    let _ = tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(tasks)).await;
     println!("done{}", rss_of(server_pid));
     if !closes.is_empty() || !errors.is_empty() {
         std::process::exit(1);
