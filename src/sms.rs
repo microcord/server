@@ -103,12 +103,28 @@ pub async fn send_code(state: &State, phone: &str, purpose: &str, user_id: Optio
     if !enabled(cfg) {
         return Err(unavailable());
     }
-    let recent: i64 = sqlx::query_scalar("SELECT count(*) FROM sms_codes WHERE phone = $1 AND created_at > now() - interval '1 hour'")
-        .bind(phone)
-        .fetch_one(&state.db)
-        .await?;
+    if !cfg.allowed_prefixes.is_empty() && !cfg.allowed_prefixes.iter().any(|p| phone.starts_with(p.as_str())) {
+        return Err(ApiError::field("phone", "PHONE_NUMBER_UNSUPPORTED", "Phone numbers from this country can't be used here."));
+    }
+    let too_many = || ApiError::coded(StatusCode::TOO_MANY_REQUESTS, 70004, "Too many codes were sent to this phone number. Try again later.");
+    let (recent, total): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE phone = $1), count(*) FROM sms_codes WHERE created_at > now() - interval '1 hour'",
+    )
+    .bind(phone)
+    .fetch_one(&state.db)
+    .await?;
     if recent >= cfg.max_per_number_per_hour {
-        return Err(ApiError::coded(StatusCode::TOO_MANY_REQUESTS, 70004, "Too many codes were sent to this phone number. Try again later."));
+        return Err(too_many());
+    }
+    if cfg.max_per_hour > 0 && total >= cfg.max_per_hour {
+        tracing::warn!(target: "dcb::sms", "hourly text message cap of {} reached", cfg.max_per_hour);
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 70005, "The text message couldn't be sent. Try again later."));
+    }
+    if let Some(uid) = user_id {
+        let window = std::time::Duration::from_secs(3600);
+        if state.ratelimit.check("sms_user", &uid.to_string(), cfg.max_per_user_per_hour, window).await.is_err() {
+            return Err(too_many());
+        }
     }
     let code = format!("{:06}", rand::random::<u32>() % 1_000_000);
     sqlx::query("INSERT INTO sms_codes (phone, purpose, user_id, code_hash, expires_at) VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))")
@@ -146,7 +162,7 @@ pub async fn check_code(state: &State, phone: &str, purpose: &str, user_id: Opti
         return Err(bad());
     }
     let code: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digest(state, purpose, phone, &code) != hash {
+    if !crate::auth::ct_eq(digest(state, purpose, phone, &code).as_bytes(), hash.as_bytes()) {
         sqlx::query("UPDATE sms_codes SET attempts = attempts + 1 WHERE id = $1").bind(id).execute(&state.db).await?;
         return Err(bad());
     }

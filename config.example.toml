@@ -274,4 +274,10 @@ webhook_url = ""
 webhook_token = ""
 code_ttl_secs = 600
 max_per_number_per_hour = 5
+# Texts the whole server sends per hour (0 = no cap). Keeps the bill bounded if
+# someone requests codes for many numbers they don't own (SMS pumping).
+max_per_hour = 500
+max_per_user_per_hour = 10
+# Only text numbers starting with these prefixes, e.g. ["+1", "+44"]. Empty = all.
+allowed_prefixes = []
 allow_mfa = true

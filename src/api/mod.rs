@@ -334,6 +334,11 @@ const AUTH_ROUTES: &[&str] = &[
     "/auth/handoff/exchange",
     "/users/@me/remote-auth/login",
     "/unique-username/username-attempt-unauthed",
+    "/auth/register/phone",
+    "/auth/forgot",
+    "/auth/reset",
+    "/phone-verifications/verify",
+    "/phone-verifications/resend",
 ];
 
 async fn rate_limit(AxState(state): AxState<State>, req: Request, next: Next) -> Response {

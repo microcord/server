@@ -527,6 +527,14 @@ pub struct SmsConfig {
     pub code_ttl_secs: i64,
     /// Texts sent to one number per hour.
     pub max_per_number_per_hour: i64,
+    /// Texts sent by the whole server per hour. Caps the bill if someone
+    /// requests codes for many numbers (SMS pumping). 0 means no cap.
+    pub max_per_hour: i64,
+    /// Texts sent for one account per hour.
+    pub max_per_user_per_hour: u32,
+    /// Only text numbers starting with one of these, like ["+1", "+44"].
+    /// Empty allows every country.
+    pub allowed_prefixes: Vec<String>,
     /// Allow SMS as a two-factor method (needs a verified phone and TOTP or a security key).
     pub allow_mfa: bool,
 }
@@ -543,6 +551,9 @@ impl Default for SmsConfig {
             webhook_token: String::new(),
             code_ttl_secs: 600,
             max_per_number_per_hour: 5,
+            max_per_hour: 500,
+            max_per_user_per_hour: 10,
+            allowed_prefixes: vec![],
             allow_mfa: true,
         }
     }
