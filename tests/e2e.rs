@@ -5700,6 +5700,10 @@ async fn app_widget_configs_identities_and_profile_widgets() {
     assert_eq!((st, v["code"].clone()), (StatusCode::FORBIDDEN, json!(20002)));
     let (st, _) = s.req(M::GET, &prof, Some(&bot), None).await;
     assert_eq!(st, 404);
+    // Not on someone who never used the app.
+    let (st, _) = s.req(M::PATCH, &prof, Some(&bot), Some(json!({"username": "x"}))).await;
+    assert_eq!(st, 404);
+    let b_token = oauth_token(&s, &a, &app_id, &b, "identify").await;
     let body = json!({"username": "Gamer42", "metadata": {"level": "7"}, "data": {"primary": {"rank_name": "Gold", "total_wins": 12}, "dynamic": [{"name": "Kills", "value": 3, "type": 2}]}});
     let (st, v) = s.req(M::PATCH, &prof, Some(&bot), Some(body)).await;
     assert_eq!(st, 200, "{v}");
@@ -5717,9 +5721,11 @@ async fn app_widget_configs_identities_and_profile_widgets() {
     let (_, v) = s.get(&format!("/users/{b_id}/application-identities"), &b).await;
     assert_eq!(v["identities"].as_array().unwrap().len(), 1);
 
-    // Bulk lookup takes the application's OAuth2 token.
+    // Bulk lookup takes the application's OAuth2 token, not a player's.
     let (st, _) = s.post("/application-identities", &a, json!({"user_ids": [b_id]})).await;
     assert_eq!(st, 401);
+    let (st, _) = s.post("/application-identities", &b_token, json!({"user_ids": [b_id]})).await;
+    assert_eq!(st, 403);
     let tok = format!("oa.{}", unique("awtok"));
     sqlx::query("INSERT INTO oauth2_grants (id, application_id, user_id, scopes, access_token, expires_at) VALUES ($1, $2, $3, $4, $5, now() + interval '1 hour')")
         .bind(s.state.next_id())
@@ -5779,6 +5785,40 @@ async fn oauth_token(s: &Server, owner: &str, app_id: &str, user: &str, scope: &
         .form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect)])
         .send().await.unwrap().json().await.unwrap();
     format!("Bearer {}", v["access_token"].as_str().unwrap_or_else(|| panic!("{}", v.to_string())))
+}
+
+#[tokio::test]
+async fn public_oauth2_clients_must_use_pkce_and_get_no_app_tokens() {
+    let Some(s) = server().await else { return };
+    let (dev, _) = s.user("pub_dev").await;
+    let (user, _) = s.user("pub_user").await;
+    let (_, app) = s.post("/applications", &dev, json!({"name": "Public Client"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let redirect = "https://example.com/pub-cb";
+    s.req(reqwest::Method::PATCH, &format!("/applications/{app_id}"), Some(&dev), Some(json!({"redirect_uris": [redirect]}))).await;
+    sqlx::query("UPDATE applications SET flags = flags | 256 WHERE id = $1").bind(app_id.parse::<i64>().unwrap()).execute(&s.state.db).await.unwrap();
+    let post = |form: Vec<(&'static str, String)>, header: Option<&'static str>| {
+        let mut r = s.http.post(format!("{}/api/v9/oauth2/token", s.api)).form(&form);
+        if let Some(h) = header {
+            r = r.header("authorization", h);
+        }
+        async move {
+            let r = r.send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+
+    // Anyone knows the client id, so it alone never gets a token acting as the owner.
+    let (st, _) = post(vec![("grant_type", "client_credentials".into()), ("client_id", app_id.clone())], None).await;
+    assert_eq!(st, 401);
+
+    // A code made without PKCE can't be redeemed without the secret, even with some other header.
+    let (_, r) = s.post(&format!("/oauth2/authorize?client_id={app_id}&scope=identify&response_type=code&redirect_uri={redirect}"), &user, json!({"authorize": true})).await;
+    let loc = url::Url::parse(r["location"].as_str().unwrap()).unwrap();
+    let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    let form = vec![("grant_type", "authorization_code".into()), ("code", code), ("redirect_uri", redirect.to_string()), ("client_id", app_id.clone())];
+    let (st, v) = post(form, Some("Bearer whatever")).await;
+    assert_eq!((st, v["error"].clone()), (400, json!("invalid_client")), "{v}");
 }
 
 #[tokio::test]

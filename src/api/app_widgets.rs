@@ -514,6 +514,10 @@ fn check_profile_data(v: &Value) -> ApiResult<Option<Value>> {
     }
 }
 
+/// Identities one application may put on one user, and the size of a profile's data.
+const MAX_IDENTITIES_PER_USER: i64 = 10;
+const MAX_PROFILE_DATA_BYTES: usize = 16 * 1024;
+
 async fn patch_profile(
     AxState(state): AxState<State>,
     Auth(me): Auth,
@@ -524,6 +528,19 @@ async fn patch_profile(
     let uid = parse_id("user_id", &user_id)?;
     check_external_id(&external_user_id)?;
     crate::db::user(&state.db, uid).await?.filter(|u| !u.deleted).ok_or_else(ApiError::unknown_user)?;
+    // Only for people who use the app: an identity shows on their public profile.
+    let uses_app: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM oauth2_grants WHERE application_id = $1 AND user_id = $2)
+             OR EXISTS (SELECT 1 FROM application_installs WHERE application_id = $1 AND kind = 1 AND target_id = $2)
+             OR EXISTS (SELECT 1 FROM provisional_accounts WHERE application_id = $1 AND user_id = $2)",
+    )
+    .bind(app_id)
+    .bind(uid)
+    .fetch_one(&state.db)
+    .await?;
+    if !uses_app {
+        return Err(ApiError::unknown_user());
+    }
     let cur = sqlx::query_as::<_, IdentityRow>(&format!(
         "SELECT {IDENTITY_COLUMNS} FROM app_identities WHERE application_id = $1 AND user_id = $2 AND external_user_id = $3"
     ))
@@ -532,6 +549,16 @@ async fn patch_profile(
     .bind(&external_user_id)
     .fetch_optional(&state.db)
     .await?;
+    if cur.is_none() {
+        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM app_identities WHERE application_id = $1 AND user_id = $2")
+            .bind(app_id)
+            .bind(uid)
+            .fetch_one(&state.db)
+            .await?;
+        if held >= MAX_IDENTITIES_PER_USER {
+            return Err(ApiError::coded(StatusCode::BAD_REQUEST, 30000, format!("Maximum number of identities per user reached ({MAX_IDENTITIES_PER_USER})")));
+        }
+    }
     let (mut username, mut metadata, mut data) = match &cur {
         Some(c) => (c.username.clone(), c.metadata.clone(), c.data.clone()),
         None => (None, None, None),
@@ -547,6 +574,9 @@ async fn patch_profile(
         metadata = check_metadata(m)?;
     }
     if let Some(d) = b.get("data") {
+        if d.to_string().len() > MAX_PROFILE_DATA_BYTES {
+            return Err(ApiError::field("data", "BASE_TYPE_MAX_LENGTH", format!("Must be {MAX_PROFILE_DATA_BYTES} or fewer bytes.")));
+        }
         data = check_profile_data(d)?;
     }
     let row = sqlx::query_as::<_, IdentityRow>(&format!(
@@ -567,7 +597,8 @@ async fn patch_profile(
     Ok(Json(row.profile_json()))
 }
 
-/// Only an OAuth2 access token of the application can list its users' identities.
+/// Only the application itself (its owner's or client-credentials token) can list its
+/// users' identities; a player's token for the game can't look other players up.
 async fn bulk_identities(AxState(state): AxState<State>, headers: HeaderMap, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
     let tok = headers
         .get(header::AUTHORIZATION)
@@ -576,6 +607,10 @@ async fn bulk_identities(AxState(state): AxState<State>, headers: HeaderMap, Jso
         .map(str::trim)
         .ok_or(ApiError::Unauthorized)?;
     let grant = super::oauth2::lookup(&state, tok).await?.ok_or(ApiError::Unauthorized)?;
+    let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM applications WHERE id = $1").bind(grant.application_id).fetch_optional(&state.db).await?;
+    if grant.user.as_ref().map(|u| u.id) != owner {
+        return Err(ApiError::missing_access());
+    }
     let ids = b["user_ids"].as_array().ok_or_else(|| ApiError::field("user_ids", "BASE_TYPE_REQUIRED", "This field is required"))?;
     if ids.is_empty() || ids.len() > 100 {
         return Err(ApiError::field("user_ids", "BASE_TYPE_BAD_LENGTH", "Must be between 1 and 100 in length."));
@@ -608,7 +643,7 @@ async fn user_identities(AxState(state): AxState<State>, Auth(me): Auth, Path(us
     crate::db::user(&state.db, uid).await?.filter(|u| !u.deleted).ok_or_else(ApiError::unknown_user)?;
     let with_profiles = matches!(q.with_profiles.as_deref(), Some("true" | "True" | "1"));
     let rows = sqlx::query_as::<_, IdentityRow>(&format!(
-        "SELECT {IDENTITY_COLUMNS} FROM app_identities WHERE user_id = $1 AND (connection_visible OR user_id = $2) ORDER BY application_id, external_user_id"
+        "SELECT {IDENTITY_COLUMNS} FROM app_identities WHERE user_id = $1 AND (connection_visible OR user_id = $2) ORDER BY application_id, external_user_id LIMIT 200"
     ))
     .bind(uid)
     .bind(me.id)

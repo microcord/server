@@ -339,6 +339,11 @@ const AUTH_ROUTES: &[&str] = &[
     "/auth/reset",
     "/phone-verifications/verify",
     "/phone-verifications/resend",
+    // Reporting without an account mails codes and stores rows for anyone.
+    "/reporting/review",
+    "/reporting/unauthenticated/{kind}",
+    "/reporting/unauthenticated/{kind}/code",
+    "/reporting/unauthenticated/{kind}/verify",
 ];
 
 async fn rate_limit(AxState(state): AxState<State>, req: Request, next: Next) -> Response {

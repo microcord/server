@@ -201,13 +201,21 @@ pub fn remap_extensions(head: &mut Vec<u8>, rest: &mut Vec<u8>, from: &HashMap<u
     *rest = nb;
 }
 
+/// The most browser SSRCs one connection may alias to the server's.
+pub const MAX_SSRC_ALIASES: usize = 64;
+
 /// Turns a browser's op 12 into the SSRCs the server assigned, remembering
 /// which browser SSRC stands for which.
 pub fn translate_video(d: &Value, audio_ssrc: u32, assigned: &[Layer], map: &mut HashMap<u32, u32>) -> Value {
     let mut d = d.clone();
+    // The browser picks these numbers, so a client resending op 12 with new ones
+    // mustn't grow the map without end (op 5 has the same cap).
+    let room = |map: &HashMap<u32, u32>, from: u32| map.len() < MAX_SSRC_ALIASES || map.contains_key(&from);
     let mut set = |v: &mut Value, to: u32| {
         if let Some(from) = v.as_u64().filter(|x| *x != 0) {
-            map.insert(from as u32, to);
+            if room(map, from as u32) {
+                map.insert(from as u32, to);
+            }
             *v = to.into();
         }
     };
@@ -232,12 +240,14 @@ pub fn translate_video(d: &Value, audio_ssrc: u32, assigned: &[Layer], map: &mut
     }
     let top_video = d.get("video_ssrc").and_then(|v| v.as_u64()).unwrap_or(0);
     if let Some(l) = assigned.first() {
-        if top_video != 0 && !map.contains_key(&(top_video as u32)) {
+        if top_video != 0 && !map.contains_key(&(top_video as u32)) && room(map, top_video as u32) {
             map.insert(top_video as u32, l.ssrc);
         }
         if let Some(rtx) = d.get("rtx_ssrc").and_then(|v| v.as_u64()).filter(|x| *x != 0) {
             let target = first.filter(|(w, _)| *w == top_video).and_then(|(_, i)| assigned.get(i)).unwrap_or(l).rtx_ssrc;
-            map.entry(rtx as u32).or_insert(target);
+            if room(map, rtx as u32) {
+                map.entry(rtx as u32).or_insert(target);
+            }
         }
     }
     for k in ["video_ssrc", "rtx_ssrc"] {
@@ -321,7 +331,7 @@ pub mod stun {
         }
         let mut msg = pkt[..at].to_vec();
         msg[2..4].copy_from_slice(&((at + 24 - 20) as u16).to_be_bytes());
-        integrity(&msg, pwd.as_bytes())[..] == pkt[at + 4..at + 24]
+        crate::auth::ct_eq(&integrity(&msg, pwd.as_bytes())[..], &pkt[at + 4..at + 24])
     }
 
     pub fn success(tid: &[u8; 12], from: SocketAddr, pwd: &str) -> Vec<u8> {
@@ -597,5 +607,11 @@ mod tests {
         assert_eq!((t["audio_ssrc"].as_u64(), t["video_ssrc"].as_u64(), t["rtx_ssrc"].as_u64()), (Some(100), Some(101), Some(102)));
         assert_eq!(t["streams"][0]["ssrc"], 101);
         assert_eq!((map[&5000], map[&6000], map[&6001]), (100, 101, 102));
+        // Resending with ever new numbers stops adding aliases at the cap.
+        for n in 0..500u64 {
+            let d = serde_json::json!({"audio_ssrc": 10_000 + n, "video_ssrc": 20_000 + n, "rtx_ssrc": 30_000 + n});
+            translate_video(&d, 100, &assigned, &mut map);
+        }
+        assert_eq!(map.len(), MAX_SSRC_ALIASES);
     }
 }

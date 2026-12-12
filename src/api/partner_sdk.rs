@@ -122,7 +122,7 @@ async fn client(state: &State, b: &ExternalBody) -> ApiResult<AppRow> {
     let a = app(state, super::parse_id("client_id", &b.client_id)?).await?.ok_or_else(unknown_application)?;
     let public = a.flags & (1 << 8) != 0;
     let secret = b.client_secret.as_deref().unwrap_or("");
-    if !(public && secret.is_empty()) && (secret.len() != a.secret.len() || secret.bytes().zip(a.secret.bytes()).fold(0u8, |x, (p, q)| x | (p ^ q)) != 0) {
+    if !(public && secret.is_empty()) && !crate::auth::ct_eq(secret.as_bytes(), a.secret.as_bytes()) {
         return Err(ApiError::coded(StatusCode::UNAUTHORIZED, 0, "401: Unauthorized"));
     }
     Ok(a)
@@ -168,7 +168,10 @@ async fn child_token(AxState(state): AxState<State>, Json(b): Json<ChildBody>) -
         return Err(ApiError::missing_access());
     }
     let user = g.user.ok_or(ApiError::Unauthorized)?;
-    Ok(Json(super::oauth2::grant(&state, &child, Some(user.id), &g.scopes, false).await?))
+    // The child gets at most the game SDK's scopes, whatever the parent token held.
+    let sdk = sdk_scopes();
+    let scopes: Vec<String> = g.scopes.iter().filter(|s| sdk.contains(s)).cloned().collect();
+    Ok(Json(super::oauth2::grant(&state, &child, Some(user.id), &scopes, false).await?))
 }
 
 async fn drop_tokens(state: &State, a: &AppRow, uid: i64) -> ApiResult<()> {

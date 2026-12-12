@@ -227,7 +227,9 @@ impl Context {
         }
         let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
         let ssrc = u32::from_be_bytes(pkt[8..12].try_into().ok()?);
-        let st = *self.rocs.entry(ssrc).or_insert(Roc { roc: 0, last: seq });
+        // Nothing is stored until the packet proves genuine: forged packets must not
+        // grow the map or move a real stream's rollover counter.
+        let st = self.rocs.get(&ssrc).copied().unwrap_or(Roc { roc: 0, last: seq });
         let roc = st.guess(seq);
         let out = match self.profile {
             Profile::AesCm128Sha1_80 => {
@@ -249,7 +251,7 @@ impl Context {
                 out
             }
         };
-        self.rocs.get_mut(&ssrc).unwrap().update(roc, seq);
+        self.rocs.entry(ssrc).or_insert(st).update(roc, seq);
         Some(out)
     }
 
@@ -398,6 +400,22 @@ mod tests {
             let s = tx.protect_rtcp(&c).unwrap();
             assert_eq!(rx.unprotect_rtcp(&s).unwrap(), c);
         }
+    }
+
+    #[test]
+    fn forged_packets_leave_no_state() {
+        let profile = Profile::AesCm128Sha1_80;
+        let (key, salt) = (vec![7u8; profile.key_len()], vec![9u8; profile.salt_len()]);
+        let (mut tx, mut rx) = (Context::new(profile, &key, &salt), Context::new(profile, &key, &salt));
+        for ssrc in 0..1000u32 {
+            let mut junk = rtp(ssrc, 40000, false);
+            junk.extend_from_slice(&[0; 10]);
+            assert!(rx.unprotect_rtp(&junk).is_none());
+        }
+        assert!(rx.rocs.is_empty());
+        let p = rtp(42, 7, false);
+        assert_eq!(rx.unprotect_rtp(&tx.protect_rtp(&p).unwrap()).unwrap(), p);
+        assert_eq!(rx.rocs.len(), 1);
     }
 
     #[test]

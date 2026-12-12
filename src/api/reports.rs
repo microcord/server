@@ -426,6 +426,11 @@ async fn unauth_code(AxState(state): AxState<State>, Path(kind): Path<String>, J
     if recent {
         return Err(ApiError::coded(axum::http::StatusCode::TOO_MANY_REQUESTS, 0, "A code was sent to this address less than a minute ago"));
     }
+    // Beyond the per-IP limit on this route, a server-wide budget, so many addresses
+    // from many IPs can't turn the instance into a mail cannon.
+    if let Err(retry_after) = state.ratelimit.check("report_mail", "all", 300, std::time::Duration::from_secs(3600)).await {
+        return Err(ApiError::RateLimited { retry_after, global: false });
+    }
     let code = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000));
     sqlx::query(
         "INSERT INTO report_email_codes (email, menu, code) VALUES ($1,$2,$3)

@@ -102,8 +102,9 @@ struct TokenForm {
     device_code: Option<String>,
 }
 
-/// The client from HTTP Basic auth or the form body.
-async fn client(state: &State, headers: &HeaderMap, f: &TokenForm) -> ApiResult<Option<AppRow>> {
+/// The client from HTTP Basic auth or the form body, and whether it proved itself
+/// with its secret (a public client may leave the secret out).
+async fn client(state: &State, headers: &HeaderMap, f: &TokenForm) -> ApiResult<Option<(AppRow, bool)>> {
     let (id, secret) = match headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|h| h.strip_prefix("Basic ")) {
         Some(b) => {
             use base64::Engine;
@@ -117,13 +118,12 @@ async fn client(state: &State, headers: &HeaderMap, f: &TokenForm) -> ApiResult<
     let Some(a) = app(state, id).await? else { return Ok(None) };
     // A public client may leave the secret out; one it sends must still match.
     if secret.is_empty() && a.flags & PUBLIC_OAUTH2_CLIENT != 0 {
-        return Ok(Some(a));
+        return Ok(Some((a, false)));
     }
-    // Constant-time enough for a random 32-byte secret compared once.
     if secret.is_empty() || !crate::auth::ct_eq(secret.as_bytes(), a.secret.as_bytes()) {
         return Ok(None);
     }
-    Ok(Some(a))
+    Ok(Some((a, true)))
 }
 
 pub(crate) async fn grant(state: &State, a: &AppRow, user_id: Option<i64>, scopes: &[String], refresh: bool) -> ApiResult<Value> {
@@ -155,7 +155,7 @@ pub(crate) async fn grant(state: &State, a: &AppRow, user_id: Option<i64>, scope
 }
 
 async fn token(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form<TokenForm>) -> ApiResult<Response> {
-    let Some(a) = client(&state, &headers, &f).await? else {
+    let Some((a, authenticated)) = client(&state, &headers, &f).await? else {
         return Ok((StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid_client"}))).into_response());
     };
     match f.grant_type.as_str() {
@@ -180,7 +180,7 @@ async fn token(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form
                 return Ok(oauth_error("invalid_grant", "Invalid \"code_verifier\" in request."));
             }
             // A public client can only use a code it bound to a verifier.
-            if challenge.is_none() && f.client_secret.as_deref().unwrap_or("").is_empty() && !headers.contains_key("authorization") {
+            if challenge.is_none() && !authenticated {
                 return Ok(oauth_error("invalid_client", "A client secret or PKCE is required."));
             }
             Ok(Json(grant(&state, &a, Some(uid), &scopes, true).await?).into_response())
@@ -199,6 +199,10 @@ async fn token(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form
         }
         "client_credentials" => {
             // Acts as the app's owner, limited to identify and its own command edits.
+            // Anyone knows a client id, so this one always needs the secret.
+            if !authenticated {
+                return Ok((StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid_client"}))).into_response());
+            }
             let wanted: Vec<String> = f.scope.as_deref().unwrap_or("identify").split_whitespace().map(str::to_string).collect();
             let allowed = ["identify", "connections", "guilds", "applications.commands.update", "applications.commands.permissions.update"];
             if let Some(bad) = wanted.iter().find(|s| !allowed.contains(&s.as_str())) {
@@ -246,7 +250,7 @@ struct RevokeForm {
 
 async fn revoke(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form<RevokeForm>) -> ApiResult<Response> {
     let tf = TokenForm { grant_type: String::new(), code: None, redirect_uri: None, refresh_token: None, scope: None, client_id: f.client_id, client_secret: f.client_secret, code_verifier: None, device_code: None };
-    let Some(a) = client(&state, &headers, &tf).await? else {
+    let Some((a, _)) = client(&state, &headers, &tf).await? else {
         return Ok((StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid_client"}))).into_response());
     };
     let gone: Vec<(Option<i64>, String)> = sqlx::query_as("DELETE FROM oauth2_grants WHERE application_id = $1 AND (access_token = $2 OR refresh_token = $2) RETURNING user_id, access_token")
@@ -481,7 +485,7 @@ async fn device_authorize(AxState(state): AxState<State>, headers: HeaderMap, Fo
         code_verifier: None,
         device_code: None,
     };
-    let Some(a) = client(&state, &headers, &tf).await? else {
+    let Some((a, _)) = client(&state, &headers, &tf).await? else {
         return Ok((StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid_client"}))).into_response());
     };
     let scopes: Vec<String> = f.scope.as_deref().unwrap_or("identify").split_whitespace().map(str::to_string).collect();
@@ -537,21 +541,22 @@ async fn device_verify(AxState(state): AxState<State>, super::Auth(_me): super::
 }
 
 async fn device_finish(AxState(state): AxState<State>, super::Auth(me): super::Auth, Json(b): Json<DeviceBody>) -> ApiResult<Response> {
-    let (aid, _, approved, denied) = device_row(&state, &b.user_code).await?;
+    let used = || ApiError::coded(StatusCode::BAD_REQUEST, 50035, "This device code was already used");
+    let (_, _, approved, denied) = device_row(&state, &b.user_code).await?;
     if approved.is_some() || denied {
-        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50035, "This device code was already used"));
+        return Err(used());
     }
     let code: String = b.user_code.trim().to_uppercase().chars().filter(|c| *c != '-' && *c != ' ').collect();
-    match b.result.as_deref() {
-        Some("granted") => {
-            sqlx::query("UPDATE oauth2_device_codes SET approved_by = $2 WHERE user_code = $1").bind(&code).bind(me.id).execute(&state.db).await?;
-        }
-        Some("denied") => {
-            sqlx::query("UPDATE oauth2_device_codes SET denied = true WHERE user_code = $1").bind(&code).execute(&state.db).await?;
-        }
+    // The WHERE repeats the checks so two answers racing can't both land.
+    let open = format!("user_code = $1 AND approved_by IS NULL AND NOT denied AND created_at > now() - make_interval(secs => {DEVICE_CODE_SECS})");
+    let done = match b.result.as_deref() {
+        Some("granted") => sqlx::query(&format!("UPDATE oauth2_device_codes SET approved_by = $2 WHERE {open}")).bind(&code).bind(me.id).execute(&state.db).await?,
+        Some("denied") => sqlx::query(&format!("UPDATE oauth2_device_codes SET denied = true WHERE {open}")).bind(&code).execute(&state.db).await?,
         _ => return Err(ApiError::field("result", "BASE_TYPE_CHOICES", "Value must be one of granted, denied.")),
+    };
+    if done.rows_affected() == 0 {
+        return Err(used());
     }
-    let _ = aid;
     Ok(super::no_content())
 }
 
