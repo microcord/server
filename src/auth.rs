@@ -28,6 +28,14 @@ pub fn create_token(secret: &str, user_id: i64, issued_at: i64) -> String {
     format!("{p1}.{p2}.{sig}")
 }
 
+/// The id hash of the session a token belongs to (each token is its own session).
+pub fn session_hash(token: &str) -> String {
+    use sha2::Digest;
+    let token = token.strip_prefix("Bot ").or_else(|| token.strip_prefix("Bearer ")).unwrap_or(token).trim();
+    let sig = token.rsplit('.').next().unwrap_or(token);
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(sig.as_bytes()))
+}
+
 /// Checks the signature and returns the claims. Callers still check the user
 /// exists and that `issued_at` is not before the user's `tokens_valid_after`.
 pub fn verify_token(secret: &str, token: &str) -> Option<TokenClaims> {

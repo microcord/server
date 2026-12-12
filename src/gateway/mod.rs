@@ -134,7 +134,12 @@ pub struct Session {
     /// Reactions by others held back to send together (DEBOUNCE_MESSAGE_REACTIONS),
     /// per (channel, message).
     reactions: StdMutex<HashMap<(String, String), Vec<Value>>>,
+    /// The auth session (token) this gateway session logged in with.
+    auth_hash: StdMutex<String>,
 }
+
+/// Bus event (never sent to clients) that ends gateway sessions whose auth session was logged out.
+pub const AUTH_SESSIONS_REVOKED: &str = "__AUTH_SESSIONS_REVOKED";
 
 #[derive(Clone)]
 struct SessionInfo {
@@ -156,6 +161,7 @@ impl Session {
             close_notify: Notify::new(),
             full_member_requests: StdMutex::new(HashMap::new()),
             reactions: StdMutex::new(HashMap::new()),
+            auth_hash: StdMutex::new(String::new()),
             info: StdMutex::new(SessionInfo { client_info: json!({"client": "web", "os": "unknown", "version": 0}), status: "online".into(), activities: json!([]) }),
         }
     }
@@ -490,10 +496,13 @@ impl Conn {
             return Err((close::ALREADY_AUTHENTICATED, "You're already authenticated."));
         }
         let token = d.get("token").and_then(|v| v.as_str()).unwrap_or_default();
-        let user = match crate::api::authenticate(&self.state, token).await {
+        let p = d.get("properties");
+        let prop = |k: &str| p.and_then(|p| p.get(k)).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.chars().take(64).collect::<String>());
+        let user = match crate::api::authenticate_client(&self.state, token, Some((prop("os"), prop("browser")))).await {
             Ok(Some(u)) => u,
             _ => return Err((close::AUTHENTICATION_FAILED, "Authentication failed.")),
         };
+        let auth_hash = if user.bot { String::new() } else { crate::auth::session_hash(token) };
         let caps = Caps(d.get("capabilities").and_then(|v| v.as_u64()).unwrap_or(0));
         let presence = d.get("presence").cloned().unwrap_or(Value::Null);
         let status = presence
@@ -516,6 +525,7 @@ impl Conn {
         let bus_rx = self.state.bus.subscribe();
         sess.attach(self.conn_id, self.tx.clone()).await;
         sess.set_info(Some(client_info.clone()), &status, activities.clone());
+        *sess.auth_hash.lock().unwrap() = auth_hash.clone();
         let built = ready::build(&self.state, &user, &session_id, caps, client_info, &status)
             .await
             .map_err(|e| {
@@ -528,7 +538,9 @@ impl Conn {
             r.friends = built.friend_ids.into_iter().collect();
         }
         let cap = self.state.cfg.gateway.resume_buffer;
-        sess.push("READY", built.ready, cap).await;
+        let mut ready_payload = built.ready;
+        ready_payload["auth_session_id_hash"] = json!(auth_hash);
+        sess.push("READY", ready_payload, cap).await;
         if let Some(s) = built.supplemental {
             sess.push("READY_SUPPLEMENTAL", s, cap).await;
         }
@@ -804,6 +816,21 @@ async fn can_view(state: &State, sess: &Session, guild_id: i64, channel_id: i64)
 async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
     let uid = sess.user_id;
     let name = ev.name.as_str();
+    if name == AUTH_SESSIONS_REVOKED {
+        let mine = sess.auth_hash.lock().unwrap().clone();
+        let hit = matches!(ev.target, Target::User(u) if u == uid)
+            && !mine.is_empty()
+            && ev.data["hashes"].as_array().is_some_and(|h| h.iter().any(|x| x.as_str() == Some(mine.as_str())));
+        if hit {
+            let i = sess.inner.lock().await;
+            if let Some((_, tx)) = &i.out {
+                let _ = tx.send(Out::Op(op_payload(op::INVALID_SESSION, json!(false))));
+            }
+            drop(i);
+            sess.close();
+        }
+        return;
+    }
     let mut deliver = match &ev.target {
         Target::User(u) => *u == uid,
         Target::Users(us) => us.contains(&uid),

@@ -3958,3 +3958,55 @@ async fn bulk_bans_guild_mfa_and_vanity_urls() {
     let (st, _) = s.get("/invites/bb-vanity", &c).await;
     assert_eq!(st, 404);
 }
+
+#[tokio::test]
+async fn auth_sessions_logout_and_password_strength() {
+    use base64::Engine;
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (t1, _) = s.user("sess_a").await;
+    let (_, me) = s.get("/users/@me", &t1).await;
+    let email = me["email"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (st, l) = s.req(M::POST, "/auth/login", None, Some(json!({"login": email, "password": "correct horse battery"}))).await;
+    assert_eq!(st, 200, "{l}");
+    let t2 = l["token"].as_str().unwrap().to_string();
+    let props = base64::engine::general_purpose::STANDARD.encode(r#"{"os":"Linux","browser":"Firefox"}"#);
+    let r = s.http.get(format!("{}/api/v9/users/@me", s.api)).header("authorization", &t2).header("x-super-properties", props).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+
+    let mut g1 = Gw::connect(&s, "v=9").await;
+    let ready = g1.identify(&t1, 0).await;
+    let h1 = ready["auth_session_id_hash"].as_str().unwrap().to_string();
+    assert!(!h1.is_empty());
+    let (_, list) = s.get("/auth/sessions", &t2).await;
+    let list = list["user_sessions"].as_array().unwrap().clone();
+    assert_eq!(list.len(), 2, "{list:?}");
+    assert!(list.iter().any(|x| x["id_hash"] == json!(h1)));
+    assert!(list.iter().any(|x| x["client_info"]["os"] == "Linux" && x["client_info"]["platform"] == "Firefox"), "{list:?}");
+
+    // Logging out the first session closes its gateway and its token stops working.
+    let (st, _) = s.post("/auth/sessions/logout", &t2, json!({"session_id_hashes": [h1]})).await;
+    assert_eq!(st, 204);
+    loop {
+        let v = g1.recv().await;
+        if v["op"] == 9 {
+            assert_eq!(v["d"], false);
+            break;
+        }
+    }
+    let (st, _) = s.get("/users/@me", &t1).await;
+    assert_eq!(st, 401);
+    let (_, list) = s.get("/auth/sessions", &t2).await;
+    assert_eq!(list["user_sessions"].as_array().unwrap().len(), 1);
+    let (st, _) = s.post("/auth/logout", &t2, json!({})).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.get("/users/@me", &t2).await;
+    assert_eq!(st, 401);
+
+    let check = |p: &'static str| s.req(M::POST, "/auth/password/validate", None, Some(json!({"password": p})));
+    let (_, v) = check("aaaaaaaa").await;
+    assert_eq!((v["valid"].clone(), v["password_strength"].clone()), (json!(false), json!(0)));
+    let (_, v) = check("Correct-Horse-42!").await;
+    assert_eq!((v["valid"].clone(), v["password_strength"].clone()), (json!(true), json!(4)));
+}

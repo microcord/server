@@ -43,7 +43,7 @@ use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use serde_json::json;
+use serde_json::{json, Value};
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::error::ApiError;
@@ -73,9 +73,25 @@ impl FromRequestParts<State> for Auth {
             parts.extensions.insert(OAuthScopes(g.scopes));
             return Ok(Auth(user));
         }
-        let user = authenticate(state, header).await?.ok_or(ApiError::Unauthorized)?;
+        let client = parts.headers.get("x-super-properties").and_then(|v| v.to_str().ok()).map(client_from_super_properties);
+        let user = authenticate_client(state, header, client).await?.ok_or(ApiError::Unauthorized)?;
         Ok(Auth(user))
     }
+}
+
+/// What a session shows about its client: (os, platform).
+pub type ClientInfo = (Option<String>, Option<String>);
+
+/// Reads os and browser from the base64 JSON clients send as X-Super-Properties.
+pub fn client_from_super_properties(raw: &str) -> ClientInfo {
+    use base64::Engine;
+    let v: Value = base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null);
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(|x| x.chars().take(64).collect());
+    (s("os"), s("browser"))
 }
 
 /// Set on requests made with an OAuth2 Bearer token.
@@ -84,6 +100,40 @@ pub struct OAuthScopes(pub Vec<String>);
 
 /// Resolves a token to an active user.
 pub async fn authenticate(state: &State, token: &str) -> Result<Option<UserRow>, ApiError> {
+    authenticate_client(state, token, None).await
+}
+
+/// Like [`authenticate`], also refusing logged-out sessions and keeping the session list current.
+pub async fn authenticate_client(state: &State, token: &str, client: Option<ClientInfo>) -> Result<Option<UserRow>, ApiError> {
+    let Some(user) = authenticate_token(state, token).await? else { return Ok(None) };
+    if user.bot {
+        return Ok(Some(user));
+    }
+    let hash = crate::auth::session_hash(token);
+    let row: Option<(bool, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as("SELECT revoked, last_used FROM auth_sessions WHERE id_hash = $1").bind(&hash).fetch_optional(&state.db).await?;
+    match row {
+        Some((true, _)) => return Ok(None),
+        Some((false, last)) if last > chrono::Utc::now() - chrono::Duration::minutes(5) => {}
+        _ => {
+            let (os, platform) = client.unwrap_or((None, None));
+            sqlx::query(
+                "INSERT INTO auth_sessions (id_hash, user_id, os, platform) VALUES ($1,$2,$3,$4)
+                 ON CONFLICT (id_hash) DO UPDATE SET last_used = now(),
+                   os = coalesce(EXCLUDED.os, auth_sessions.os), platform = coalesce(EXCLUDED.platform, auth_sessions.platform)",
+            )
+            .bind(&hash)
+            .bind(user.id)
+            .bind(os)
+            .bind(platform)
+            .execute(&state.db)
+            .await?;
+        }
+    }
+    Ok(Some(user))
+}
+
+async fn authenticate_token(state: &State, token: &str) -> Result<Option<UserRow>, ApiError> {
     let Some(claims) = crate::auth::verify_token(&state.cfg.security.token_secret, token) else {
         return Ok(None);
     };
