@@ -62,6 +62,19 @@ pub fn to_datetime(id: i64) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp_millis(timestamp_ms(id) as i64).unwrap_or_default()
 }
 
+/// Claims one of the 1024 worker/process pairs with a Postgres advisory lock,
+/// held for as long as the returned connection lives.
+pub async fn claim_ids(db: &sqlx::PgPool) -> anyhow::Result<(u8, u8, sqlx::pool::PoolConnection<sqlx::Postgres>)> {
+    let mut conn = db.acquire().await?;
+    for n in 0..1024i64 {
+        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(1684234752, $1::int)").bind(n).fetch_one(&mut *conn).await?;
+        if got {
+            return Ok(((n / 32) as u8, (n % 32) as u8, conn));
+        }
+    }
+    anyhow::bail!("all 1024 snowflake worker ids are taken")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,17 +99,4 @@ mod tests {
         // Example from the Discord docs.
         assert_eq!(timestamp_ms(175928847299117063), 1462015105796);
     }
-}
-
-/// Claims one of the 1024 worker/process pairs with a Postgres advisory lock,
-/// held for as long as the returned connection lives.
-pub async fn claim_ids(db: &sqlx::PgPool) -> anyhow::Result<(u8, u8, sqlx::pool::PoolConnection<sqlx::Postgres>)> {
-    let mut conn = db.acquire().await?;
-    for n in 0..1024i64 {
-        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(1684234752, $1::int)").bind(n).fetch_one(&mut *conn).await?;
-        if got {
-            return Ok(((n / 32) as u8, (n % 32) as u8, conn));
-        }
-    }
-    anyhow::bail!("all 1024 snowflake worker ids are taken")
 }

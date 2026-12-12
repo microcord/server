@@ -59,7 +59,6 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut cfg = cfg;
     // Held for the life of the process so no other process takes the same ids.
     let _id_lock = if cfg.snowflake.auto {
         let (w, p, conn) = dcb::snowflake::claim_ids(&db).await.context("claiming snowflake ids")?;
@@ -111,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
                 if let Err(e) = dcb::sms::sweep(&state).await {
                     tracing::warn!("sweeping text message codes failed: {e}");
                 }
-                if ticks % 10 == 0 {
+                if ticks.is_multiple_of(10) {
                     match state.storage.sweep("pending", Duration::from_secs(2 * 3600)).await {
                         Ok(n) if n > 0 => tracing::info!("removed {n} abandoned uploads"),
                         Err(e) => tracing::warn!("sweeping uploads failed: {e}"),

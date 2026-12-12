@@ -697,7 +697,7 @@ fn before_time(s: &Option<String>) -> ApiResult<DateTime<Utc>> {
         None => Ok(Utc::now() + chrono::Duration::days(1)),
         Some(s) => DateTime::parse_from_rfc3339(s)
             .map(|d| d.with_timezone(&Utc))
-            .or_else(|_| s.parse::<i64>().map(|id| crate::snowflake::to_datetime(id)))
+            .or_else(|_| s.parse::<i64>().map(crate::snowflake::to_datetime))
             .map_err(|_| ApiError::field("before", "DATE_TIME_TYPE_PARSE", "Could not parse timestamp.")),
     }
 }

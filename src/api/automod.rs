@@ -380,13 +380,9 @@ async fn rule_match(state: &State, d: &Value, c: &Candidate<'_>) -> ApiResult<Op
         Some(SPAM) => is_spam(state, c).then(|| (String::new(), String::new())),
         Some(MENTION_SPAM) => {
             let limit = m["mention_total_limit"].as_u64().unwrap_or(u64::MAX) as usize;
-            if c.mentions > limit {
-                Some((String::new(), String::new()))
-            } else if m["mention_raid_protection_enabled"].as_bool() == Some(true) && c.mentions > 0 && mention_raid(state, c).await? {
-                Some((String::new(), String::new()))
-            } else {
-                None
-            }
+            let over = c.mentions > limit;
+            let raid = !over && m["mention_raid_protection_enabled"].as_bool() == Some(true) && c.mentions > 0 && mention_raid(state, c).await?;
+            (over || raid).then(|| (String::new(), String::new()))
         }
         _ => None,
     })
@@ -907,32 +903,6 @@ async fn clear_mention_raid(AxState(state): AxState<State>, Auth(me): Auth, Path
     Ok(no_content())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{compiled, find_keyword};
-
-    #[test]
-    fn regex_rules_are_compiled_once_and_bounded() {
-        let a = compiled("bad+word").unwrap();
-        let b = compiled("bad+word").unwrap();
-        assert!(std::sync::Arc::ptr_eq(&a, &b));
-        assert!(a.is_match("BADDDword"));
-        assert!(compiled("(\\w{100}){100}").is_none(), "a pattern this large is refused");
-        assert!(compiled("(").is_none());
-    }
-
-    #[test]
-    fn wildcards_follow_discord() {
-        assert_eq!(find_keyword("I like cats", "cat"), None);
-        assert_eq!(find_keyword("a cat!", "cat").as_deref(), Some("cat"));
-        assert_eq!(find_keyword("Catapult", "cat*").as_deref(), Some("catapult"));
-        assert_eq!(find_keyword("wildcat", "*cat").as_deref(), Some("wildcat"));
-        assert_eq!(find_keyword("education", "*cat*").as_deref(), Some("education"));
-        assert_eq!(find_keyword("education", "cat*"), None);
-        assert_eq!(find_keyword("breathe matter", "*the mat*").as_deref(), Some("breathe matter"));
-    }
-}
-
 // ---- member profiles ------------------------------------------------------------------
 
 /// The member profile rules that apply to someone, or none when they are exempt.
@@ -1035,4 +1005,30 @@ pub async fn screen_member(state: &State, gid: i64, uid: i64, event: &str) -> Ap
         super::guilds::member_update_dispatch(state, gid, uid).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compiled, find_keyword};
+
+    #[test]
+    fn regex_rules_are_compiled_once_and_bounded() {
+        let a = compiled("bad+word").unwrap();
+        let b = compiled("bad+word").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert!(a.is_match("BADDDword"));
+        assert!(compiled("(\\w{100}){100}").is_none(), "a pattern this large is refused");
+        assert!(compiled("(").is_none());
+    }
+
+    #[test]
+    fn wildcards_follow_discord() {
+        assert_eq!(find_keyword("I like cats", "cat"), None);
+        assert_eq!(find_keyword("a cat!", "cat").as_deref(), Some("cat"));
+        assert_eq!(find_keyword("Catapult", "cat*").as_deref(), Some("catapult"));
+        assert_eq!(find_keyword("wildcat", "*cat").as_deref(), Some("wildcat"));
+        assert_eq!(find_keyword("education", "*cat*").as_deref(), Some("education"));
+        assert_eq!(find_keyword("education", "cat*"), None);
+        assert_eq!(find_keyword("breathe matter", "*the mat*").as_deref(), Some("breathe matter"));
+    }
 }

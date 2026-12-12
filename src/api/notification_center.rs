@@ -177,7 +177,7 @@ async fn list(AxState(state): AxState<State>, Auth(me): Auth, Query(q): Query<Li
             it["message"] = v;
             items.push((m.id, it));
         }
-        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.sort_by_key(|i| std::cmp::Reverse(i.0));
     }
     let has_more = items.len() as i64 > limit;
     items.truncate(limit as usize);

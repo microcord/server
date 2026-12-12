@@ -395,7 +395,7 @@ mod tests {
         let mut a = soft::Authenticator::new("https://chat.example.org");
         let opts = creation_options("example.org", "dcb", 1, "u", "U", "abc", &[]);
         let cred = verify_registration(&a.create(&opts), "abc", "example.org", &[]).unwrap();
-        let req = request_options("example.org", "xyz", &[cred.cred_id.clone()]);
+        let req = request_options("example.org", "xyz", std::slice::from_ref(&cred.cred_id));
         let asr = a.get(&req);
         assert_eq!(assertion_id(&asr).unwrap(), cred.cred_id);
         assert_eq!(verify_assertion(&asr, &cred.public_key, 0, "xyz", "example.org", &[]), Ok(1));

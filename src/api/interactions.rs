@@ -301,10 +301,8 @@ async fn create(AxState(state): AxState<State>, Auth(me): Auth, body: MessageBod
         5 => prepare_modal(&state, &me, &b, a.ch.id).await?,
         _ => return Err(ApiError::field("type", "BASE_TYPE_CHOICES", "Value must be one of {2, 3, 4, 5}.")),
     };
-    if b.kind == 2 || b.kind == 4 {
-        if a.ch.guild_id.is_some() && p.via_guild && !a.has(perm::USE_APPLICATION_COMMANDS) {
-            return Err(ApiError::missing_permissions());
-        }
+    if (b.kind == 2 || b.kind == 4) && a.ch.guild_id.is_some() && p.via_guild && !a.has(perm::USE_APPLICATION_COMMANDS) {
+        return Err(ApiError::missing_permissions());
     }
     let id = state.next_id();
     let token = new_token(id);
@@ -807,10 +805,11 @@ fn deliver(state: State, ix: InteractionRow, app: AppRow, payload: Value) {
                 Ok((status, _)) => tracing::debug!("interaction {} endpoint answered {status}", ix.id),
                 Err(e) => tracing::debug!("interaction {} endpoint failed: {e}", ix.id),
             },
-            None => match app.bot_user_id {
-                Some(bot) => state.dispatch(Target::User(bot), "INTERACTION_CREATE", payload),
-                None => {}
-            },
+            None => {
+                if let Some(bot) = app.bot_user_id {
+                    state.dispatch(Target::User(bot), "INTERACTION_CREATE", payload);
+                }
+            }
         }
     });
     tokio::spawn(async move {
@@ -874,7 +873,7 @@ async fn respond(state: &State, ix: &InteractionRow, kind: i16, data: Value, fil
         2 => matches!(kind, 4 | 5 | 9 | 10 | 12),
         3 => matches!(kind, 4 | 5 | 6 | 7 | 9 | 10),
         4 => kind == 8,
-        5 => matches!(kind, 4 | 5 | 6 | 7),
+        5 => matches!(kind, 4..=7),
         _ => false,
     };
     if !allowed {
@@ -1237,7 +1236,7 @@ async fn post_message(state: &State, ix: &InteractionRow, d: &Value, files: Vec<
 // ---- editing --------------------------------------------------------------------------
 
 enum Found {
-    Stored(MessageRow),
+    Stored(Box<MessageRow>),
     Ephemeral(Value),
 }
 
@@ -1253,11 +1252,11 @@ async fn find_message(state: &State, ix: &InteractionRow, message_id: &str) -> A
     }
     let m = state.messages.get(ix.channel_id, mid).await?.ok_or_else(ApiError::unknown_message)?;
     let mine = m.webhook_id == Some(ix.application_id)
-        && (Some(m.id) == ix.response_message_id || m.extra.as_ref().is_some_and(|e| e.0["interaction_metadata"]["id"] == ix.id.to_string()));
+        && (Some(m.id) == ix.response_message_id || m.extra.as_ref().is_some_and(|e| e.0["interaction_metadata"]["id"].as_str().and_then(|s| s.parse::<i64>().ok()) == Some(ix.id)));
     if !mine {
         return Err(ApiError::unknown_message());
     }
-    Ok(Found::Stored(m))
+    Ok(Found::Stored(Box::new(m)))
 }
 
 /// The fields of an edit that change a message, applied to its JSON form.
@@ -1354,7 +1353,7 @@ async fn edit_found(state: &State, ix: &InteractionRow, found: Found, d: &Value,
                     m.attachments.0.as_array().cloned().unwrap_or_default().into_iter().partition(|a| a["id"].as_str().is_some_and(|id| keep.iter().any(|k| k == id)));
                 let existing: Vec<String> = m.attachments.0.as_array().into_iter().flatten().filter_map(|a| a["id"].as_str().map(str::to_string)).collect();
                 let new_refs: Vec<super::uploads::AttachmentRef> =
-                    refs.into_iter().flatten().filter(|r| r.uploaded_filename.is_none() && !r.id.as_ref().is_some_and(|v| existing.iter().any(|e| v.as_str() == Some(e) || v.to_string() == *e))).collect();
+                    refs.into_iter().flatten().filter(|r| r.uploaded_filename.is_none() && !r.id.as_ref().is_some_and(|v| existing.iter().any(|e| v.as_str() == Some(e) || e.parse::<Value>().is_ok_and(|n| n == *v)))).collect();
                 let added = super::uploads::build_attachments(state, m.author_id, m.channel_id, Some(new_refs), files).await?;
                 let mut all = kept;
                 all.extend(added);
@@ -1392,7 +1391,7 @@ async fn edit_source(state: &State, ix: &InteractionRow, d: &Value, files: Vec<s
             if m.author_id != app.bot_user_id.unwrap_or(app.id) {
                 return Err(ApiError::unknown_message());
             }
-            Found::Stored(m)
+            Found::Stored(Box::new(m))
         }
     };
     edit_found(state, ix, found, d, files).await
@@ -1418,7 +1417,7 @@ pub async fn get_message(state: &State, application_id: &str, token: &str, messa
     let ix = by_token(state, application_id, token).await?;
     Ok(Json(match find_message(state, &ix, message_id).await? {
         Found::Ephemeral(v) => v,
-        Found::Stored(m) => crate::views::messages_json(state, std::slice::from_ref(&m)).await?.remove(0),
+        Found::Stored(m) => crate::views::messages_json(state, std::slice::from_ref(&*m)).await?.remove(0),
     }))
 }
 

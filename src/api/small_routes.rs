@@ -163,7 +163,7 @@ async fn channel_ack(AxState(state): AxState<State>, Auth(me): Auth, Path(channe
 async fn feed_toggle(AxState(state): AxState<State>, Auth(me): Auth, Path((channel_id, message_id)): Path<(String, String)>) -> ApiResult<Response> {
     let a = super::channels::channel_access(&state, &channel_id, me.id).await?;
     let mid = super::parse_id("message_id", &message_id)?;
-    state.messages.get(a.ch.id, mid).await.map_err(|e| ApiError::from(e))?.ok_or_else(ApiError::unknown_message)?;
+    state.messages.get(a.ch.id, mid).await.map_err(ApiError::from)?.ok_or_else(ApiError::unknown_message)?;
     if a.ch.guild_id.is_none() || a.perms & perm::MANAGE_MESSAGES == 0 {
         return Err(ApiError::missing_permissions());
     }

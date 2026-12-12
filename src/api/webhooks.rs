@@ -652,7 +652,7 @@ async fn edit_message(
             .attachments
             .into_iter()
             .flatten()
-            .filter(|r| r.uploaded_filename.is_none() && !r.id.as_ref().is_some_and(|v| existing.iter().any(|e| v.as_str() == Some(e) || v.to_string() == *e)))
+            .filter(|r| r.uploaded_filename.is_none() && !r.id.as_ref().is_some_and(|v| existing.iter().any(|e| v.as_str() == Some(e) || e.parse::<Value>().is_ok_and(|n| n == *v))))
             .collect();
         let added = super::uploads::build_attachments(&state, h.id, m.channel_id, Some(new_refs), body.files).await?;
         let mut all = kept;

@@ -277,7 +277,7 @@ impl Default for BusConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnowflakeConfig {
     /// Claim a free worker/process pair from the database at startup, so many
@@ -287,12 +287,6 @@ pub struct SnowflakeConfig {
     pub worker_id: u8,
     /// 0..=31, unique per process on a machine.
     pub process_id: u8,
-}
-
-impl Default for SnowflakeConfig {
-    fn default() -> Self {
-        Self { auto: false, worker_id: 0, process_id: 0 }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,19 +461,13 @@ impl Default for RateLimitConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeaturesConfig {
     /// Report every user as having this premium type (0 none, 1 Classic, 2 Nitro, 3 Basic).
     pub premium_type: u8,
     /// Guild feature strings added to every guild (e.g. "COMMUNITY", "BANNER").
     pub guild_features: Vec<String>,
-}
-
-impl Default for FeaturesConfig {
-    fn default() -> Self {
-        Self { premium_type: 0, guild_features: vec![] }
-    }
 }
 
 /// Developer applications, bots and interactions.

@@ -359,9 +359,7 @@ async fn widget_json(AxState(state): AxState<State>, Path(guild_id): Path<String
     let ids: Vec<i64> = sqlx::query_scalar("SELECT user_id FROM members WHERE guild_id = $1 LIMIT 1000").bind(gid).fetch_all(&state.db).await?;
     let online: Vec<i64> = ids.into_iter().filter(|u| state.gateway.presences.is_online(*u)).take(100).collect();
     let users = crate::db::users(&state.db, &online).await?;
-    let members: Vec<Value> = users
-        .iter()
-        .map(|(_, u)| json!({"id": u.id.to_string(), "username": u.username, "discriminator": "0000", "avatar": null, "status": "online", "avatar_url": ""}))
+    let members: Vec<Value> = users.values().map(|u| json!({"id": u.id.to_string(), "username": u.username, "discriminator": "0000", "avatar": null, "status": "online", "avatar_url": ""}))
         .collect();
     // Only voice channels that @everyone can see and join, as on Discord.
     let everyone = crate::db::roles(&state.db, gid).await?.iter().find(|r| r.id == gid).map(|r| r.permissions as u64).unwrap_or(0);
@@ -696,7 +694,7 @@ async fn modify_tag(AxState(state): AxState<State>, Auth(me): Auth, Path((cid, t
     check_tag_name(&b)?;
     let tid = parse_id("tag_id", &tag)?;
     let mut tags: Vec<Value> = a.ch.available_tags.0.as_array().cloned().unwrap_or_default();
-    let slot = tags.iter_mut().find(|t| t["id"] == tid.to_string()).ok_or_else(|| ApiError::coded(axum::http::StatusCode::NOT_FOUND, 10087, "Unknown Tag"))?;
+    let slot = tags.iter_mut().find(|t| t["id"].as_str().and_then(|s| s.parse::<i64>().ok()) == Some(tid)).ok_or_else(|| ApiError::coded(axum::http::StatusCode::NOT_FOUND, 10087, "Unknown Tag"))?;
     *slot = tag_json(tid, &b);
     save_tags(&state, &a, tags).await
 }

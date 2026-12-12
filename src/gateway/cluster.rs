@@ -131,11 +131,9 @@ async fn run(state: State) {
                         let st = if uid == Some(sess.user_id) { super::hand_off(&state, &sess, seq).await } else { None };
                         internal(&state, "__RESUME_STATE", json!({"req": ev.data["req"], "to": node.to_string(), "ok": st.is_some(), "state": st}));
                     }
-                    "__RESUME_STATE" => {
-                        if ev.data["to"].as_str() == Some(me.to_string().as_str()) {
-                            if let Some((_, tx)) = ev.data["req"].as_str().and_then(|r| state.gateway.resume_waits.remove(r)) {
-                                let _ = tx.send((*ev.data).clone());
-                            }
+                    "__RESUME_STATE" if ev.data["to"].as_str() == Some(me.to_string().as_str()) => {
+                        if let Some((_, tx)) = ev.data["req"].as_str().and_then(|r| state.gateway.resume_waits.remove(r)) {
+                            let _ = tx.send((*ev.data).clone());
                         }
                     }
                     _ => {}

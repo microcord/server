@@ -1539,7 +1539,7 @@ async fn put_permissions(
 
 /// Overwrite verdict for one entity list: Some(allowed) when an entry applies.
 fn verdict(list: &[Value], user: i64, roles: &[i64], channel: Option<i64>, gid: i64) -> (Option<bool>, Option<bool>) {
-    let find = |t: i64, id: i64| list.iter().find(|p| p["type"] == t && p["id"] == id.to_string()).and_then(|p| p["permission"].as_bool());
+    let find = |t: i64, id: i64| list.iter().find(|p| p["type"] == t && p["id"].as_str().and_then(|s| s.parse::<i64>().ok()) == Some(id)).and_then(|p| p["permission"].as_bool());
     let member = find(2, user).or_else(|| {
         let rs: Vec<bool> = roles.iter().filter_map(|r| find(1, *r)).collect();
         if rs.contains(&true) {

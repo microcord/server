@@ -1,5 +1,9 @@
 //! dcb: a scalable, configurable backend compatible with Discord clients.
 
+// Query results are read straight into tuples matching their SELECT lists;
+// naming each one would add more noise than it removes.
+#![allow(clippy::type_complexity)]
+
 pub mod api;
 pub mod auth;
 pub mod bus;

@@ -258,7 +258,7 @@ async fn get_welcome(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_
 fn text(v: &Value, field: &str, max: usize, required: bool) -> ApiResult<Value> {
     match v.as_str() {
         Some(s) if s.chars().count() <= max => Ok(json!(s)),
-        Some(_) => Err(ApiError::field(field, "BASE_TYPE_MAX_LENGTH", &format!("Must be {max} or fewer in length."))),
+        Some(_) => Err(ApiError::field(field, "BASE_TYPE_MAX_LENGTH", format!("Must be {max} or fewer in length."))),
         None if !required && v.is_null() => Ok(json!("")),
         None => Err(ApiError::field(field, "BASE_TYPE_REQUIRED", "This field is required")),
     }
@@ -268,7 +268,7 @@ fn text(v: &Value, field: &str, max: usize, required: bool) -> ApiResult<Value> 
 async fn entries(state: &State, gid: i64, field: &str, list: &Value, max: usize, actions: bool, old: &Value) -> ApiResult<Value> {
     let Some(items) = list.as_array() else { return Err(ApiError::field(field, "BASE_TYPE_ARRAY", "Must be an array.")) };
     if items.len() > max {
-        return Err(ApiError::field(field, "BASE_TYPE_MAX_LENGTH", &format!("Must be {max} or fewer in length.")));
+        return Err(ApiError::field(field, "BASE_TYPE_MAX_LENGTH", format!("Must be {max} or fewer in length.")));
     }
     let mut out = Vec::new();
     for it in items {

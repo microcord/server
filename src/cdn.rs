@@ -196,11 +196,10 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 pub fn solid_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
     use std::io::Write;
     let mut raw = Vec::with_capacity(((w * 3 + 1) * h) as usize);
+    // Each row: filter type 0, then the colour repeated across.
+    let row: Vec<u8> = std::iter::once(0).chain(rgb.iter().copied().cycle().take(w as usize * 3)).collect();
     for _ in 0..h {
-        raw.push(0);
-        for _ in 0..w {
-            raw.extend_from_slice(&rgb);
-        }
+        raw.extend_from_slice(&row);
     }
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     z.write_all(&raw).unwrap();

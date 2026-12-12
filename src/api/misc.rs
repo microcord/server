@@ -435,10 +435,8 @@ async fn patch_relationship(AxState(state): AxState<State>, Auth(me): Auth, Path
 async fn delete_relationship(AxState(state): AxState<State>, Auth(me): Auth, Path(user_id): Path<String>) -> ApiResult<Response> {
     let target = parse_id("user_id", &user_id)?;
     let old = clear_rel(&state, me.id, target).await?;
-    if old != Some(rel::BLOCKED) {
-        if rel_type(&state, target, me.id).await? != Some(rel::BLOCKED) {
-            clear_rel(&state, target, me.id).await?;
-        }
+    if old != Some(rel::BLOCKED) && rel_type(&state, target, me.id).await? != Some(rel::BLOCKED) {
+        clear_rel(&state, target, me.id).await?;
     }
     Ok(no_content())
 }

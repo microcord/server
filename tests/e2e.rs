@@ -798,7 +798,7 @@ async fn custom_emojis() {
     let (st, e) = s.post(&format!("/guilds/{gid}/emojis"), &a, json!({"name": "dot", "image": uri})).await;
     assert_eq!(st, 200, "{e}");
     let eid = e["id"].as_str().unwrap().to_string();
-    assert_eq!(e["user"]["username"].as_str().unwrap().starts_with("emo_owner"), true);
+    assert!(e["user"]["username"].as_str().unwrap().starts_with("emo_owner"));
     let upd = gb.wait("GUILD_EMOJIS_UPDATE").await;
     assert_eq!(upd["emojis"][0]["name"], "dot");
     assert_eq!(s.http.get(format!("{}/emojis/{eid}.webp?size=48", s.cdn)).send().await.unwrap().status(), 200);
@@ -1683,6 +1683,7 @@ impl Vc {
 
     /// Connects with extra Identify fields and these codecs; also returns Ready
     /// and the Session Description.
+    #[allow(clippy::too_many_arguments)]
     async fn connect_with(s: &Server, server_update: &Value, gid: &str, uid: &str, session: &str, mode: dcb::voice::Mode, extra: Value, codecs: Value) -> (Vc, Value, Value) {
         assert_eq!(server_update["endpoint"], s.voice);
         let dave = extra["max_dave_protocol_version"].as_u64().unwrap_or(0);
@@ -5161,7 +5162,7 @@ async fn oauth2_pkce_device_flow_and_userinfo() {
     let loc = url::Url::parse(r["location"].as_str().unwrap()).unwrap();
     let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
     let ok: Value = s.http.post(&token_url).form(&[("grant_type", "authorization_code"), ("client_id", app_id.as_str()), ("code", code.as_str()), ("redirect_uri", redirect), ("code_verifier", verifier.as_str())]).send().await.unwrap().json().await.unwrap();
-    let bearer = format!("Bearer {}", ok["access_token"].as_str().expect(&ok.to_string()));
+    let bearer = format!("Bearer {}", ok["access_token"].as_str().unwrap_or_else(|| panic!("{}", ok.to_string())));
     let (st, info) = s.get("/oauth2/userinfo", &bearer).await;
     assert_eq!(st, 200, "{info}");
     assert_eq!(info["sub"], json!(b_id));
@@ -5192,7 +5193,7 @@ async fn oauth2_pkce_device_flow_and_userinfo() {
 
     // Device flow: pending, then granted by the user, then a token.
     let dev: Value = s.http.post(format!("{}/api/v9/oauth2/device/authorize", s.api)).form(&[("client_id", app_id.as_str()), ("scope", "identify")]).send().await.unwrap().json().await.unwrap();
-    let device_code = dev["device_code"].as_str().expect(&dev.to_string()).to_string();
+    let device_code = dev["device_code"].as_str().unwrap_or_else(|| panic!("{}", dev.to_string())).to_string();
     let user_code = dev["user_code"].as_str().unwrap().to_string();
     let poll = || s.http.post(&token_url).form(&[("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("client_id", app_id.as_str()), ("device_code", device_code.as_str())]).send();
     let pending: Value = poll().await.unwrap().json().await.unwrap();
@@ -5202,7 +5203,7 @@ async fn oauth2_pkce_device_flow_and_userinfo() {
     let (st, _) = s.post("/oauth2/device/finish", &b, json!({"user_code": user_code, "result": "granted"})).await;
     assert_eq!(st, 204);
     let done: Value = poll().await.unwrap().json().await.unwrap();
-    let bearer = format!("Bearer {}", done["access_token"].as_str().expect(&done.to_string()));
+    let bearer = format!("Bearer {}", done["access_token"].as_str().unwrap_or_else(|| panic!("{}", done.to_string())));
     let (st, me) = s.get("/users/@me", &bearer).await;
     assert_eq!((st, me["id"].clone()), (StatusCode::OK, json!(b_id)));
     let again: Value = poll().await.unwrap().json().await.unwrap();
@@ -5763,12 +5764,12 @@ async fn oauth_token(s: &Server, owner: &str, app_id: &str, user: &str, scope: &
     let (_, sec) = s.post(&format!("/applications/{app_id}/reset"), owner, json!({})).await;
     let secret = sec["secret"].as_str().unwrap().to_string();
     let (_, r) = s.post(&format!("/oauth2/authorize?client_id={app_id}&scope={scope}&response_type=code&redirect_uri={redirect}"), user, json!({"authorize": true})).await;
-    let loc = url::Url::parse(r["location"].as_str().expect(&r.to_string())).unwrap();
+    let loc = url::Url::parse(r["location"].as_str().unwrap_or_else(|| panic!("{}", r.to_string()))).unwrap();
     let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
     let v: Value = s.http.post(format!("{}/api/v9/oauth2/token", s.api)).basic_auth(app_id, Some(&secret))
         .form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect)])
         .send().await.unwrap().json().await.unwrap();
-    format!("Bearer {}", v["access_token"].as_str().expect(&v.to_string()))
+    format!("Bearer {}", v["access_token"].as_str().unwrap_or_else(|| panic!("{}", v.to_string())))
 }
 
 #[tokio::test]

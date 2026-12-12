@@ -836,7 +836,7 @@ fn banner(style: &str) -> Vec<u8> {
     const DARK: [u8; 3] = [0x2B, 0x2D, 0x31];
     const LIGHT: [u8; 3] = [0xFF, 0xFF, 0xFF];
     match style {
-        "banner1" | "banner2" | "banner3" => png(320, 76, |x, y| if style == "banner2" && y >= 56 { BLURPLE } else if x < 76 { BLURPLE } else if y >= 52 && style != "banner2" { [0x40, 0x44, 0x4B] } else { DARK }),
+        "banner1" | "banner2" | "banner3" => png(320, 76, |x, y| if (style == "banner2" && y >= 56) || x < 76 { BLURPLE } else if y >= 52 && style != "banner2" { [0x40, 0x44, 0x4B] } else { DARK }),
         "banner4" => png(320, 120, |_, y| if y < 80 { BLURPLE } else { LIGHT }),
         _ => png(148, 20, |x, _| if x < 60 { BLURPLE } else { DARK }),
     }
