@@ -179,34 +179,47 @@ async fn list(AxState(state): AxState<State>, _: Auth, Query(q): Pairs) -> ApiRe
     page(&state, gs, limit, offset, false).await
 }
 
-/// Discoverable guilds matching a text query (and category), most members first.
-async fn matching(state: &State, query: &str, category: Option<i64>, published_only: bool) -> ApiResult<Vec<GuildRow>> {
-    let needle = query.trim().to_lowercase();
-    let mut scored = vec![];
-    for g in discoverable_guilds(state).await? {
-        let (m, _) = stored(state, g.id).await?;
-        if published_only && m["is_published"] != json!(true) {
-            continue;
-        }
-        if let Some(c) = category {
-            let in_cat = m["primary_category_id"].as_i64() == Some(c) || m["category_ids"].as_array().is_some_and(|l| l.iter().any(|x| x.as_i64() == Some(c)));
-            if !in_cat {
-                continue;
-            }
-        }
-        let hay = format!(
-            "{} {} {}",
-            g.name.to_lowercase(),
-            g.description.clone().unwrap_or_default().to_lowercase(),
-            m["keywords"].as_array().into_iter().flatten().filter_map(|k| k.as_str()).collect::<Vec<_>>().join(" ").to_lowercase()
-        );
-        if needle.is_empty() || needle.split_whitespace().all(|w| hay.contains(w)) {
-            let n = crate::db::member_count(&state.db, g.id).await?;
-            scored.push((n, g));
+/// Discoverable guilds matching a text query (and category), most members first,
+/// newest first among equals. One query, however many guilds there are: search
+/// needs no account, so it mustn't cost a query per guild.
+async fn matching(state: &State, query: &str, category: Option<i64>, published_only: bool) -> ApiResult<Vec<i64>> {
+    let words: Vec<String> = query.to_lowercase().split_whitespace().take(10).map(str::to_string).collect();
+    Ok(sqlx::query_scalar(
+        "WITH d AS (
+            SELECT g.id,
+                   lower(g.name || ' ' || coalesce(g.description, '') || ' ' || coalesce((
+                       SELECT string_agg(k, ' ') FROM jsonb_array_elements_text(
+                           CASE WHEN jsonb_typeof(gd.metadata->'keywords') = 'array' THEN gd.metadata->'keywords' ELSE '[]'::jsonb END) k), '')) AS hay,
+                   coalesce((gd.metadata->>'primary_category_id')::bigint, $4) AS primary_category,
+                   CASE WHEN jsonb_typeof(gd.metadata->'category_ids') = 'array' THEN gd.metadata->'category_ids' ELSE '[]'::jsonb END AS categories,
+                   coalesce(gd.metadata->>'is_published', 'false') = 'true' AS published
+              FROM guilds g LEFT JOIN guild_discovery gd ON gd.guild_id = g.id
+             WHERE $1 = ANY(g.features))
+         SELECT d.id FROM d
+          WHERE (NOT $2 OR d.published)
+            AND ($3::bigint IS NULL OR d.primary_category = $3 OR d.categories @> jsonb_build_array($3::bigint))
+            AND NOT EXISTS (SELECT 1 FROM unnest($5::text[]) w WHERE position(w IN d.hay) = 0)
+          ORDER BY (SELECT count(*) FROM members m WHERE m.guild_id = d.id) DESC, d.id DESC",
+    )
+    .bind(DISCOVERABLE)
+    .bind(published_only)
+    .bind(category)
+    .bind(state.cfg.discovery.default_primary_category_id)
+    .bind(&words)
+    .fetch_all(&state.db)
+    .await?)
+}
+
+/// A page of `ids`, loading only the guilds on it.
+async fn page_of_ids(state: &State, ids: Vec<i64>, limit: i64, offset: i64) -> ApiResult<Json<Value>> {
+    let total = ids.len();
+    let mut out = vec![];
+    for id in ids.iter().skip(offset as usize).take(limit as usize) {
+        if let Some(g) = crate::db::guild(&state.db, *id).await? {
+            out.push(discoverable_json(state, &g, false, true).await?);
         }
     }
-    scored.sort_by_key(|s| std::cmp::Reverse(s.0));
-    Ok(scored.into_iter().map(|(_, g)| g).collect())
+    Ok(Json(json!({"guilds": out, "total": total, "limit": limit, "offset": offset})))
 }
 
 async fn search(AxState(state): AxState<State>, _: Auth, Query(q): Pairs) -> ApiResult<Json<Value>> {
@@ -218,14 +231,14 @@ async fn search(AxState(state): AxState<State>, _: Auth, Query(q): Pairs) -> Api
         Some(c) => Some(c.parse::<i64>().map_err(|_| ApiError::field("category_id", "NUMBER_TYPE_COERCE", "Value is not int."))?),
         None => None,
     };
-    let gs = matching(&state, query, category, false).await?;
-    page(&state, gs, num(&q, "limit", 24, 48)?, num(&q, "offset", 0, 2999)?, true).await
+    let ids = matching(&state, query, category, false).await?;
+    page_of_ids(&state, ids, num(&q, "limit", 24, 48)?, num(&q, "offset", 0, 2999)?).await
 }
 
 async fn search_published(AxState(state): AxState<State>, Query(q): Pairs) -> ApiResult<Json<Value>> {
     let limit = num(&q, "limit", 48, 48)?.max(1);
-    let gs = matching(&state, param(&q, "query").unwrap_or(""), None, true).await?;
-    page(&state, gs, limit, num(&q, "offset", 0, 2999)?, true).await
+    let ids = matching(&state, param(&q, "query").unwrap_or(""), None, true).await?;
+    page_of_ids(&state, ids, limit, num(&q, "offset", 0, 2999)?).await
 }
 
 async fn categories(AxState(state): AxState<State>, Query(q): Pairs) -> Json<Value> {
