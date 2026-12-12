@@ -6,7 +6,7 @@
 
 # Which parts this process runs. Run them all in one process, or split them
 # across machines (for example several "gateway" nodes behind a load balancer).
-roles = ["api", "gateway", "cdn"]
+roles = ["api", "gateway", "cdn", "voice"]
 
 [instance]
 name = "dcb"
@@ -47,6 +47,17 @@ access_key = ""
 secret_key = ""          # or DCB__CDN__S3__SECRET_KEY in the environment
 path_style = true        # false for bucket.endpoint/key addressing
 prefix = ""              # prepended to every key, e.g. "dcb/"
+
+[voice]
+enabled = true
+bind = "0.0.0.0:8083"                  # the voice WebSocket; put TLS in front of it
+endpoints = ["localhost:8083"]         # host:port clients connect to, one per voice process
+this_endpoint = ""                     # which of those this process is ("" = take any channel)
+udp_bind = "0.0.0.0:50000"
+udp_public_ip = "127.0.0.1"            # the address clients send media to
+udp_public_port = 0                    # 0 = the port udp_bind got
+token_ttl_secs = 300                   # how long a VOICE_SERVER_UPDATE token can be used
+heartbeat_interval_ms = 13750
 
 [database]
 url = "postgres://dcb@localhost/dcb"

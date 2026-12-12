@@ -4,7 +4,7 @@ A self-hosted backend that speaks Discord's client API: REST under `/api/v6`–`
 the WebSocket gateway, and a small CDN. Written in Rust (axum, tokio, sqlx) on Postgres.
 The API reference used throughout is Discord Userdoccers.
 
-**Status: milestone 1 done, stage 2 started.** Accounts, guilds, channels, roles and
+**Status: stages 1 to 5 built; video and screen share are signalled and relayed but untested.** Accounts, guilds, channels, roles and
 permissions, members, bans, invites, messages, replies, mentions, pins, typing, read
 states, DMs and group DMs, friends and blocks, presence, the lazy member list, RESUME, and
 JSON/ETF with zlib-stream or zstd-stream compression. From stage 2: avatars, banners,
@@ -14,7 +14,8 @@ against fetching private addresses). From stage 3: incoming webhooks (create, ex
 token with files, edit and delete their messages), the audit log with reasons, threads
 (public, private and announcement, with members, archiving, locking and auto-archive) and
 forum channels (posts with tags, the post search the client's forum view uses), message search with Discord's filters, and scheduled events with "interested" users.
-From stage 4: several processes can share one database (see below). Voice is stage 5.
+From stage 4: several processes can share one database (see below). From stage 5: voice
+channels and stages (see Voice below).
 
 ## Run it
 
@@ -73,6 +74,27 @@ events the client missed (a few events published during the handover may arrive 
 Discord clients ignore duplicates by id). An unknown session id takes up to 2 seconds
 to be refused, while the other processes are asked.
 
+## Voice
+
+The `voice` role runs Discord's voice server: the voice WebSocket (versions 4 to 8) on
+`voice.bind` and a UDP relay on `voice.udp_bind`. Gateway opcode 4 joins, moves and
+leaves channels; the client then gets `VOICE_SERVER_UPDATE` with a signed token and the
+endpoint from `voice.endpoints`. Media is relayed, never mixed: each packet is decrypted
+with the sender's key and encrypted again for each listener (modes
+`aead_aes256_gcm_rtpsize` and `aead_xchacha20_poly1305_rtpsize`). Moving, muting and
+disconnecting members, stage suppress and request to speak work through the usual REST
+routes.
+
+To run several voice processes, list every one in `voice.endpoints` and give each its
+own `voice.this_endpoint`; a channel always lands on the same one. Set
+`voice.udp_public_ip` to the address clients can reach. Clients connect with
+`wss://<endpoint>`, so put TLS in front of the voice WebSocket (any reverse proxy).
+
+Not yet: end-to-end encryption (DAVE is not offered; discord.py accepts that, the official
+client is untested), voice
+in DMs and group DMs, Go Live streams, and RTCP passthrough. `scripts/compat/dpy_voice.py`
+checks that two discord.py clients can join a channel and hear each other.
+
 ## Tests
 
 ```sh
@@ -91,6 +113,7 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 - `src/permissions.rs`: Discord's permission math, with overwrites and timeouts
 - `src/bus.rs`: event fan-out between the REST side and gateway sessions
 - `src/cdn.rs`: serves stored files at Discord CDN paths, takes direct uploads
+- `src/voice/`: voice WebSocket, transport encryption, UDP relay; `src/api/voice.rs`: voice states
 - `src/storage.rs`: where files live (local disk), image checks; `src/s3.rs`: S3-compatible storage
 - `migrations/`: the Postgres schema
 
@@ -100,4 +123,4 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 2. Avatars, icons, attachments, reactions, custom emojis, stickers, member avatars, link previews (done)
 3. Threads, forums, webhooks, audit log, search, scheduled events (done)
 4. Shared event bus and horizontal scaling: Postgres bus, shared rate limits and cross-node RESUME done
-5. Voice and video
+5. Voice and stages (done); video, Go Live, DAVE and DM calls next

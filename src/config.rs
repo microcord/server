@@ -15,7 +15,7 @@ use std::path::Path;
 #[serde(default)]
 pub struct Config {
     pub instance: InstanceConfig,
-    /// Which roles this process runs: any of "api", "gateway", "cdn".
+    /// Which roles this process runs: any of "api", "gateway", "cdn", "voice".
     pub roles: Vec<String>,
     pub api: ApiConfig,
     pub gateway: GatewayConfig,
@@ -454,8 +454,8 @@ impl Config {
             anyhow::bail!("snowflake.worker_id and snowflake.process_id must be 0..=31");
         }
         for r in &self.roles {
-            if !["api", "gateway", "cdn"].contains(&r.as_str()) {
-                anyhow::bail!("unknown role {r:?}; use api, gateway or cdn");
+            if !["api", "gateway", "cdn", "voice"].contains(&r.as_str()) {
+                anyhow::bail!("unknown role {r:?}; use api, gateway, cdn or voice");
             }
         }
         if !["open", "invite", "closed"].contains(&self.registration.mode.as_str()) {
@@ -527,5 +527,13 @@ impl Default for VoiceConfig {
             token_ttl_secs: 300,
             heartbeat_interval_ms: 13_750,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn defaults_are_valid() {
+        super::Config::default().validate().unwrap();
     }
 }
