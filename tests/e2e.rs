@@ -5772,3 +5772,56 @@ async fn lobby_idle_timeout_shuts_it_down() {
     let empty: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar("SELECT empty_since FROM lobbies WHERE id = $1").bind(l2_n).fetch_one(&s.state.db).await.unwrap();
     assert!(empty.is_some());
 }
+
+#[tokio::test]
+async fn discovery_categories_and_terms_from_config() {
+    use dcb::config::DiscoveryCategory;
+    use reqwest::Method as M;
+    let Some(s) = server_with(|c| {
+        let cat = |id: i64, name: &str, is_primary: bool, fr: Option<&str>| DiscoveryCategory {
+            id,
+            name: name.into(),
+            is_primary,
+            name_localizations: fr.map(|f| [("fr".to_string(), f.to_string())].into_iter().collect()).unwrap_or_default(),
+        };
+        c.discovery.categories = vec![cat(7, "Everything", true, None), cat(100, "Gaming", true, Some("Jeux")), cat(101, "Zines", false, None)];
+        c.discovery.default_primary_category_id = 7;
+        c.discovery.banned_terms = vec!["Gizmo".into()];
+    })
+    .await
+    else {
+        return;
+    };
+    let (a, _) = s.user("dcfg").await;
+    let (gid, _) = s.guild(&a).await;
+    let (st, cats) = s.req(M::GET, "/discovery/categories", None, None).await;
+    assert_eq!(st, 200);
+    assert_eq!(cats, json!([{"id": 7, "name": "Everything", "is_primary": true}, {"id": 100, "name": "Gaming", "is_primary": true}, {"id": 101, "name": "Zines", "is_primary": false}]));
+    let (_, cats) = s.req(M::GET, "/discovery/categories?primary_only=true&locale=fr", None, None).await;
+    assert_eq!(cats, json!([{"id": 7, "name": "Everything", "is_primary": true}, {"id": 100, "name": "Jeux", "is_primary": true}]));
+
+    let (_, m) = s.get(&format!("/guilds/{gid}/discovery-metadata"), &a).await;
+    assert_eq!(m["primary_category_id"], 7, "{m}");
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/discovery-metadata"), Some(&a), Some(json!({"primary_category_id": 1}))).await;
+    assert_eq!(st, 400, "1 isn't configured");
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/discovery-metadata"), Some(&a), Some(json!({"primary_category_id": 101}))).await;
+    assert_eq!(st, 400, "101 isn't primary");
+    let (st, m) = s.req(M::PATCH, &format!("/guilds/{gid}/discovery-metadata"), Some(&a), Some(json!({"primary_category_id": 100}))).await;
+    assert_eq!((st, m["primary_category_id"].clone()), (StatusCode::OK, json!(100)));
+    let (st, _) = s.req(M::PUT, &format!("/guilds/{gid}/discovery-categories/22"), Some(&a), None).await;
+    assert_eq!(st, 404);
+    let (st, _) = s.req(M::PUT, &format!("/guilds/{gid}/discovery-categories/101"), Some(&a), None).await;
+    assert_eq!(st, 204);
+
+    // Banned terms come from the config; the built-in ones are gone.
+    let (_, v) = s.get("/discovery/valid-term?term=nsfw", &a).await;
+    assert_eq!(v["valid"], true);
+    let (_, v) = s.get("/discovery/valid-term?term=my%20gizmos", &a).await;
+    assert_eq!(v["valid"], false);
+    let (st, v) = s.req(M::PATCH, &format!("/guilds/{gid}/discovery-metadata"), Some(&a), Some(json!({"keywords": ["GIZMO"]}))).await;
+    assert_eq!(st, 400, "{v}");
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}"), Some(&a), Some(json!({"name": "Gizmo Hub"}))).await;
+    assert_eq!(st, 200);
+    let (_, req) = s.get(&format!("/guilds/{gid}/discovery-requirements"), &a).await;
+    assert_eq!(req["nsfw_properties"]["name_banned_keywords"], json!(["gizmo"]), "{req}");
+}

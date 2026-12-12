@@ -11,6 +11,9 @@ use figment::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+mod discovery;
+pub use discovery::{DiscoveryCategory, DiscoveryConfig};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -30,6 +33,7 @@ pub struct Config {
     pub features: FeaturesConfig,
     pub embeds: EmbedsConfig,
     pub search: SearchConfig,
+    pub discovery: DiscoveryConfig,
     pub voice: VoiceConfig,
     pub applications: ApplicationsConfig,
     pub automod: AutomodConfig,
@@ -53,6 +57,7 @@ impl Default for Config {
             features: FeaturesConfig::default(),
             embeds: EmbedsConfig::default(),
             search: SearchConfig::default(),
+            discovery: DiscoveryConfig::default(),
             voice: VoiceConfig::default(),
             applications: ApplicationsConfig::default(),
             automod: AutomodConfig::default(),
@@ -612,6 +617,7 @@ impl Config {
         if !self.api.versions.contains(&self.api.default_version) {
             anyhow::bail!("api.default_version must be one of api.versions");
         }
+        self.discovery.validate()?;
         Ok(())
     }
 

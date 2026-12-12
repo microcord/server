@@ -1,8 +1,9 @@
 //! Server discovery: discoverable guild listings and search, discovery categories, a
 //! guild's discovery settings and requirements, its public landing page, and the guild
 //! profile (tag, badge, traits, visibility). Search is a plain database match on name,
-//! description and keywords; Discord's Algolia index isn't involved. The category list is
-//! dcb's own, numbered like Discord's where the ids are known.
+//! description and keywords; Discord's Algolia index isn't involved. Discord doesn't
+//! publish its category list, so the list (and the disallowed terms) come from the
+//! `[discovery]` config section; the built-in list is dcb's own.
 
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::StatusCode;
@@ -32,62 +33,12 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/profile", get(get_profile).patch(modify_profile))
 }
 
-/// (id, name, can be a primary category)
-const CATEGORIES: &[(i64, &str, bool)] = &[
-    (0, "General", true),
-    (1, "Gaming", true),
-    (2, "Music", true),
-    (3, "Entertainment", true),
-    (4, "Creative Arts", true),
-    (5, "Science & Tech", true),
-    (6, "Education", true),
-    (7, "Sports", true),
-    (8, "Fashion & Beauty", true),
-    (9, "Relationships & Identity", true),
-    (10, "Travel & Food", true),
-    (11, "Fitness & Health", true),
-    (12, "Finance", true),
-    (13, "Other", true),
-    (14, "General Chatting", true),
-    (15, "Esports", false),
-    (16, "Anime & Manga", false),
-    (17, "Movies & TV", false),
-    (18, "Books", false),
-    (19, "Art", false),
-    (20, "Writing", false),
-    (21, "Crafts, DIY, & Making", false),
-    (22, "Programming", false),
-    (23, "Podcasts", false),
-    (24, "Tabletop Games", false),
-    (25, "Memes", false),
-    (26, "News & Current Events", false),
-    (27, "Cryptocurrency", false),
-    (28, "Investing", false),
-    (29, "Studying & Teaching", false),
-    (30, "LFG", false),
-    (31, "Theorycraft", false),
-    (32, "Events", false),
-    (33, "Fan Community", false),
-    (34, "Language", false),
-    (35, "Linux", false),
-    (36, "Classical", false),
-    (37, "Hip-Hop & Rap", false),
-    (38, "Film Making", false),
-    (39, "Graphic Design", false),
-    (40, "Cooking", false),
-    (41, "Photography", false),
-    (42, "Roleplay", false),
-    (43, "Emoji", false),
-    (44, "Content Creator", false),
-    (45, "Social", false),
-    (46, "Lifestyle", false),
-    (47, "Community", false),
-    (48, "Clubs & Societies", false),
-    (49, "Hobbies", true),
-];
-
-fn category_json(id: i64) -> Option<Value> {
-    CATEGORIES.iter().find(|c| c.0 == id).map(|(id, name, p)| json!({"id": id, "name": name, "is_primary": p}))
+/// A discovery category object, named in `locale` when the config has a name for it.
+fn category_json(cfg: &crate::config::DiscoveryConfig, id: i64, locale: Option<&str>) -> Option<Value> {
+    cfg.category(id).map(|c| {
+        let name = locale.and_then(|l| c.name_localizations.get(l).or_else(|| c.name_localizations.get(l.split('-').next().unwrap_or(l)))).unwrap_or(&c.name);
+        json!({"id": c.id, "name": name, "is_primary": c.is_primary})
+    })
 }
 
 const DISCOVERABLE: &str = "DISCOVERABLE";
@@ -97,7 +48,7 @@ async fn stored(state: &State, gid: i64) -> ApiResult<(Value, Value)> {
     let row: Option<(Value, Value)> = sqlx::query_as("SELECT metadata, profile FROM guild_discovery WHERE guild_id = $1").bind(gid).fetch_optional(&state.db).await?;
     let (mut m, p) = row.unwrap_or((json!({}), json!({})));
     let defaults = json!({
-        "primary_category_id": 0, "keywords": null, "emoji_discoverability_enabled": true,
+        "primary_category_id": state.cfg.discovery.default_primary_category_id, "keywords": null, "emoji_discoverability_enabled": true,
         "partner_actioned_timestamp": null, "partner_application_timestamp": null, "is_published": false,
         "reasons_to_join": [], "social_links": null, "about": null, "category_ids": [],
     });
@@ -139,8 +90,9 @@ async fn discoverable_json(state: &State, g: &GuildRow, page: bool, with_categor
         v["created_at"] = json!(g.created_at.to_rfc3339());
     }
     if with_categories {
-        v["primary_category"] = m["primary_category_id"].as_i64().and_then(category_json).unwrap_or(Value::Null);
-        v["categories"] = json!(m["category_ids"].as_array().into_iter().flatten().filter_map(|c| c.as_i64().and_then(category_json)).collect::<Vec<_>>());
+        let cfg = &state.cfg.discovery;
+        v["primary_category"] = m["primary_category_id"].as_i64().and_then(|c| category_json(cfg, c, None)).unwrap_or(Value::Null);
+        v["categories"] = json!(m["category_ids"].as_array().into_iter().flatten().filter_map(|c| c.as_i64().and_then(|c| category_json(cfg, c, None))).collect::<Vec<_>>());
     }
     Ok(v)
 }
@@ -276,22 +228,21 @@ async fn search_published(AxState(state): AxState<State>, Query(q): Pairs) -> Ap
     page(&state, gs, limit, num(&q, "offset", 0, 2999)?, true).await
 }
 
-async fn categories(Query(q): Pairs) -> Json<Value> {
+async fn categories(AxState(state): AxState<State>, Query(q): Pairs) -> Json<Value> {
     let primary_only = matches!(param(&q, "primary_only"), Some("true" | "True" | "1"));
-    Json(json!(CATEGORIES.iter().filter(|c| !primary_only || c.2).filter_map(|c| category_json(c.0)).collect::<Vec<_>>()))
+    let locale = param(&q, "locale");
+    let cfg = &state.cfg.discovery;
+    Json(json!(cfg.categories.iter().filter(|c| !primary_only || c.is_primary).filter_map(|c| category_json(cfg, c.id, locale)).collect::<Vec<_>>()))
 }
 
-/// Words a discovery search term or listing can't use. dcb ships an empty list beyond
-/// the obvious; operators can extend this later.
-fn banned_terms(text: &str) -> Vec<String> {
-    const BANNED: [&str; 3] = ["nsfw", "porn", "hentai"];
-    let lower = text.to_lowercase();
-    BANNED.iter().filter(|w| lower.contains(*w)).map(|w| w.to_string()).collect()
+/// Disallowed terms (`discovery.banned_terms`) found in a search term or listing text.
+fn banned_terms(state: &State, text: &str) -> Vec<String> {
+    state.cfg.discovery.banned_in(text)
 }
 
-async fn valid_term(_: Auth, Query(q): Pairs) -> Json<Value> {
+async fn valid_term(AxState(state): AxState<State>, _: Auth, Query(q): Pairs) -> Json<Value> {
     let term = param(&q, "term").unwrap_or("");
-    Json(json!({"valid": !term.trim().is_empty() && term.chars().count() <= 100 && banned_terms(term).is_empty()}))
+    Json(json!({"valid": !term.trim().is_empty() && term.chars().count() <= 100 && banned_terms(&state, term).is_empty()}))
 }
 
 async fn slug(AxState(state): AxState<State>, Path(guild_id): Path<String>) -> ApiResult<Json<Value>> {
@@ -316,20 +267,20 @@ async fn managed(state: &State, guild_id: &str, me: i64) -> ApiResult<GuildRow> 
 async fn requirements(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>) -> ApiResult<Json<Value>> {
     let g = managed(&state, &guild_id, me.id).await?;
     let mut nsfw = json!({});
-    let name_bad = banned_terms(&g.name);
+    let name_bad = banned_terms(&state, &g.name);
     if !name_bad.is_empty() {
         nsfw["name"] = json!(g.name);
         nsfw["name_banned_keywords"] = json!(name_bad);
     }
     let desc = g.description.clone().unwrap_or_default();
-    let desc_bad = banned_terms(&desc);
+    let desc_bad = banned_terms(&state, &desc);
     if !desc_bad.is_empty() {
         nsfw["description"] = json!(desc);
         nsfw["description_banned_keywords"] = json!(desc_bad);
     }
     let mut bad_channels = serde_json::Map::new();
     for ch in crate::db::channels(&state.db, g.id).await? {
-        let words = banned_terms(ch.name.as_deref().unwrap_or(""));
+        let words = banned_terms(&state, ch.name.as_deref().unwrap_or(""));
         if !words.is_empty() && !ch.nsfw {
             bad_channels.insert(ch.id.to_string(), json!(words));
         }
@@ -391,14 +342,14 @@ async fn modify_metadata(AxState(state): AxState<State>, Auth(me): Auth, Path(gu
     let get = |k: &str| b.get(k);
     if let Some(v) = get("primary_category_id") {
         let id = if v.is_null() { 0 } else { v.as_i64().unwrap_or(-1) };
-        if !CATEGORIES.iter().any(|c| c.0 == id && c.2) {
+        if !state.cfg.discovery.category(id).is_some_and(|c| c.is_primary) {
             return Err(ApiError::field("primary_category_id", "DISCOVERY_CATEGORY_INVALID", "Invalid primary category"));
         }
         m["primary_category_id"] = json!(id);
     }
     if let Some(v) = get("keywords") {
         m["keywords"] = string_list(v, "keywords", 10, 30)?;
-        if let Some(k) = v.as_array().into_iter().flatten().filter_map(|k| k.as_str()).find(|k| !banned_terms(k).is_empty()) {
+        if let Some(k) = v.as_array().into_iter().flatten().filter_map(|k| k.as_str()).find(|k| !banned_terms(&state, k).is_empty()) {
             return Err(ApiError::field("keywords", "DISCOVERY_SEARCH_TERM_INVALID", format!("\"{k}\" is not allowed")));
         }
     }
@@ -446,7 +397,7 @@ async fn modify_metadata(AxState(state): AxState<State>, Auth(me): Auth, Path(gu
 
 async fn set_category(state: &State, me: i64, guild_id: &str, category: &str, add: bool) -> ApiResult<Response> {
     let g = managed(state, guild_id, me).await?;
-    let id: i64 = category.parse().ok().filter(|c| CATEGORIES.iter().any(|x| x.0 == *c)).ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, 10051, "Unknown Discovery Category"))?;
+    let id: i64 = category.parse().ok().filter(|c| state.cfg.discovery.category(*c).is_some()).ok_or_else(|| ApiError::coded(StatusCode::NOT_FOUND, 10051, "Unknown Discovery Category"))?;
     let (mut m, _) = stored(state, g.id).await?;
     let mut list: Vec<i64> = m["category_ids"].as_array().into_iter().flatten().filter_map(|c| c.as_i64()).collect();
     if add {

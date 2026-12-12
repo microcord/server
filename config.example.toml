@@ -179,6 +179,21 @@ max_counted = 10000               # total_results stops counting here
 max_offset = 9975
 max_channels = 2000               # most channels covered by one guild-wide search
 
+[discovery]
+# Server discovery. Discord doesn't publish its category list, so the built-in one
+# (ids 0-49: General, Gaming, Music, ...) is dcb's own. Setting `categories` replaces
+# the whole list; each entry is {id, name, is_primary} plus optional name_localizations,
+# used when a client asks GET /discovery/categories?locale=...
+# categories = [
+#   { id = 0, name = "General", is_primary = true },
+#   { id = 1, name = "Gaming", is_primary = true, name_localizations = { fr = "Jeux" } },
+#   { id = 22, name = "Programming", is_primary = false },
+# ]
+default_primary_category_id = 0   # must be a primary category in the list
+# Terms not allowed in discovery search terms, keywords, guild names, descriptions
+# and channel names (case-insensitive substring match).
+banned_terms = ["nsfw", "porn", "hentai"]
+
 [automod]
 # SPAM rules: the same message this many times within the window counts as spam.
 spam_duplicates = 4
