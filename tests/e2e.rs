@@ -4822,6 +4822,23 @@ async fn oauth2_pkce_device_flow_and_userinfo() {
     assert!(info["preferred_username"].is_string());
     let (st, keys) = s.req(M::GET, "/oauth2/keys", None, None).await;
     assert_eq!((st, keys["keys"].is_array()), (StatusCode::OK, true));
+    // The ID token verifies against the published key.
+    {
+        use base64::Engine;
+        use p256::ecdsa::signature::Verifier;
+        let idt = ok["id_token"].as_str().expect("id_token").to_string();
+        let parts: Vec<&str> = idt.split('.').collect();
+        let dec = |x: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(x).unwrap();
+        let claims: Value = serde_json::from_slice(&dec(parts[1])).unwrap();
+        assert_eq!((claims["sub"].clone(), claims["aud"].clone()), (json!(b_id), json!(app_id)));
+        let k = &keys["keys"][0];
+        let mut point = vec![4u8];
+        point.extend(dec(k["x"].as_str().unwrap()));
+        point.extend(dec(k["y"].as_str().unwrap()));
+        let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&point).unwrap();
+        let sig = p256::ecdsa::Signature::from_slice(&dec(parts[2])).unwrap();
+        vk.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig).expect("signature");
+    }
     let (st, toks) = s.get(&format!("/oauth2/applications/{app_id}/tokens"), &b).await;
     assert_eq!(st, 200);
     assert_eq!(toks.as_array().unwrap().len(), 1, "{toks}");
@@ -4843,4 +4860,23 @@ async fn oauth2_pkce_device_flow_and_userinfo() {
     assert_eq!((st, me["id"].clone()), (StatusCode::OK, json!(b_id)));
     let again: Value = poll().await.unwrap().json().await.unwrap();
     assert_eq!(again["error"], "invalid_grant");
+
+    // Provisional accounts issued by the app's bot.
+    let (_, t) = s.post(&format!("/applications/{app_id}/bot/reset"), &a, json!({})).await;
+    let bot = format!("Bot {}", t["token"].as_str().unwrap());
+    let (st, pt) = s.post("/partner-sdk/token/bot", &bot, json!({"external_user_id": "player-1", "preferred_global_name": "Player One"})).await;
+    assert_eq!(st, 200, "{pt}");
+    let pbearer = format!("Bearer {}", pt["access_token"].as_str().unwrap());
+    let (st, pme) = s.get("/users/@me", &pbearer).await;
+    assert_eq!(st, 200, "{pme}");
+    assert_eq!(pme["global_name"], "Player One");
+    let (_, pt2) = s.post("/partner-sdk/token/bot", &bot, json!({"external_user_id": "player-1"})).await;
+    let (_, pme2) = s.get("/users/@me", &format!("Bearer {}", pt2["access_token"].as_str().unwrap())).await;
+    assert_eq!(pme2["id"], pme["id"], "same player, same account");
+    let (st, _) = s.post("/partner-sdk/token/bot", &b, json!({"external_user_id": "x"})).await;
+    assert_eq!(st, 403, "users can't mint provisional accounts");
+    let (st, _) = s.post("/partner-sdk/provisional-accounts/unmerge/bot", &bot, json!({"external_user_id": "player-1"})).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.get("/users/@me", &pbearer).await;
+    assert_eq!(st, 401, "unmerging drops the tokens");
 }

@@ -130,7 +130,7 @@ fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-async fn grant(state: &State, a: &AppRow, user_id: Option<i64>, scopes: &[String], refresh: bool) -> ApiResult<Value> {
+pub(crate) async fn grant(state: &State, a: &AppRow, user_id: Option<i64>, scopes: &[String], refresh: bool) -> ApiResult<Value> {
     let access = format!("{ACCESS_PREFIX}{}", random_token(24));
     let refresh_token = refresh.then(|| random_token(24));
     sqlx::query("INSERT INTO oauth2_grants (id, application_id, user_id, scopes, access_token, refresh_token, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)")
@@ -149,6 +149,11 @@ async fn grant(state: &State, a: &AppRow, user_id: Option<i64>, scopes: &[String
     let mut v = json!({"access_token": access, "token_type": "Bearer", "expires_in": LIFETIME_SECS, "scope": scopes.join(" ")});
     if let Some(r) = refresh_token {
         v["refresh_token"] = json!(r);
+    }
+    if let Some(uid) = user_id.filter(|_| scopes.iter().any(|s| s == "openid")) {
+        if let Some(u) = crate::db::user(&state.db, uid).await? {
+            v["id_token"] = json!(id_token(state, a, &u, scopes));
+        }
     }
     Ok(v)
 }
@@ -371,9 +376,65 @@ async fn userinfo(AxState(state): AxState<State>, headers: HeaderMap) -> ApiResu
     Ok(Json(v))
 }
 
-/// No ID tokens are signed here yet, so the key set is empty.
-async fn keys() -> Json<Value> {
-    Json(json!({"keys": []}))
+/// The ID token signing key: P-256, derived from the server's token secret so it
+/// stays the same across restarts and instances.
+fn signing_key(state: &State) -> p256::ecdsa::SigningKey {
+    use sha2::Digest;
+    let mut seed = sha2::Sha256::digest(format!("oidc-id-token:{}", state.cfg.security.token_secret).as_bytes());
+    loop {
+        if let Ok(k) = p256::ecdsa::SigningKey::from_bytes(&seed) {
+            return k;
+        }
+        seed = sha2::Sha256::digest(seed);
+    }
+}
+
+fn b64(data: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+fn jwk(state: &State) -> Value {
+    let point = signing_key(state).verifying_key().to_encoded_point(false);
+    let (x, y) = (b64(point.x().map(|x| x.as_slice()).unwrap_or(&[])), b64(point.y().map(|y| y.as_slice()).unwrap_or(&[])));
+    let kid = {
+        use sha2::Digest;
+        b64(&sha2::Sha256::digest(format!("{x}.{y}").as_bytes())[..12])
+    };
+    json!({"kty": "EC", "crv": "P-256", "x": x, "y": y, "kid": kid, "alg": "ES256", "use": "sig"})
+}
+
+/// A signed OpenID Connect ID token for this user and app.
+pub(crate) fn id_token(state: &State, a: &AppRow, u: &UserRow, scopes: &[String]) -> String {
+    use p256::ecdsa::signature::Signer;
+    let now = Utc::now().timestamp();
+    let key = jwk(state);
+    let header = json!({"alg": "ES256", "typ": "JWT", "kid": key["kid"]});
+    let mut claims = json!({
+        "iss": state.cfg.api.public_url.trim_end_matches('/'),
+        "sub": u.id.to_string(),
+        "aud": a.id.to_string(),
+        "iat": now,
+        "auth_time": now,
+        "exp": now + 3600,
+    });
+    if scopes.iter().any(|s| s == "email") {
+        claims["email"] = json!(u.email);
+        claims["email_verified"] = json!(u.verified);
+    }
+    if scopes.iter().any(|s| s == "identify") {
+        let p = u.public_json();
+        claims["preferred_username"] = p["username"].clone();
+        claims["nickname"] = p["global_name"].clone();
+    }
+    let signing_input = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
+    let sig: p256::ecdsa::Signature = signing_key(state).sign(signing_input.as_bytes());
+    format!("{signing_input}.{}", b64(&sig.to_bytes()))
+}
+
+/// The key set that verifies the ID tokens above.
+async fn keys(AxState(state): AxState<State>) -> Json<Value> {
+    Json(json!({"keys": [jwk(&state)]}))
 }
 
 #[derive(Deserialize)]

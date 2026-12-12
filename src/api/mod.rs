@@ -8,6 +8,7 @@ pub mod interactions;
 pub mod oauth2;
 pub mod teams;
 pub mod app_extras;
+pub mod partner_sdk;
 pub mod channels;
 pub mod emojis;
 pub mod events;
@@ -173,7 +174,7 @@ fn routes() -> Router<State> {
         .merge(interactions::routes())
         .merge(oauth2::routes())
         .merge(teams::routes())
-        .merge(app_extras::routes())
+        .merge(app_extras::routes()).merge(partner_sdk::routes())
         .merge(users::routes())
         .merge(guilds::routes())
         .merge(channels::routes())
