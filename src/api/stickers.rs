@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use super::guilds::guild_access;
 use super::users::double_option;
+use super::audit::AuditReason;
 use super::{no_content, parse_id, Auth};
 use crate::error::{ApiError, ApiResult};
 use crate::permissions as perm;
@@ -103,7 +104,7 @@ async fn get_any(AxState(state): AxState<State>, Auth(_me): Auth, Path(sid): Pat
     Ok(Json(s.json()))
 }
 
-async fn create(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>, mut mp: Multipart) -> ApiResult<Json<Value>> {
+async fn create(AxState(state): AxState<State>, Auth(me): Auth, AuditReason(reason): AuditReason, Path(guild_id): Path<String>, mut mp: Multipart) -> ApiResult<Json<Value>> {
     let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
     if !ctx.has(perm::CREATE_GUILD_EXPRESSIONS) && !ctx.has(perm::MANAGE_GUILD_EXPRESSIONS) {
         return Err(ApiError::missing_permissions());
@@ -157,6 +158,7 @@ async fn create(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): 
     .fetch_one(&state.db)
     .await?;
     dispatch_update(&state, g.id).await?;
+    super::audit::log(&state, g.id, me.id, 90, Some(id), reason.as_deref(), json!([])).await;
     let mut v = s.json();
     v["user"] = me.public_json();
     Ok(Json(v))
@@ -176,7 +178,7 @@ fn can_manage(ctx: &crate::db::PermContext, s: &StickerRow, me: i64) -> bool {
 
 async fn patch(
     AxState(state): AxState<State>,
-    Auth(me): Auth,
+    Auth(me): Auth, AuditReason(reason): AuditReason,
     Path((guild_id, sid)): Path<(String, String)>,
     Json(b): Json<PatchSticker>,
 ) -> ApiResult<Json<Value>> {
@@ -198,10 +200,11 @@ async fn patch(
         sqlx::query("UPDATE stickers SET tags = $2 WHERE id = $1").bind(s.id).bind(t).execute(&state.db).await?;
     }
     dispatch_update(&state, g.id).await?;
+    super::audit::log(&state, g.id, me.id, 91, Some(s.id), reason.as_deref(), json!([])).await;
     Ok(Json(sticker(&state.db, s.id).await?.ok_or_else(unknown)?.json()))
 }
 
-async fn remove(AxState(state): AxState<State>, Auth(me): Auth, Path((guild_id, sid)): Path<(String, String)>) -> ApiResult<Response> {
+async fn remove(AxState(state): AxState<State>, Auth(me): Auth, AuditReason(reason): AuditReason, Path((guild_id, sid)): Path<(String, String)>) -> ApiResult<Response> {
     let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
     let s = sticker(&state.db, parse_id("sticker_id", &sid)?).await?.filter(|s| s.guild_id == g.id).ok_or_else(unknown)?;
     if !can_manage(&ctx, &s, me.id) {
@@ -210,6 +213,7 @@ async fn remove(AxState(state): AxState<State>, Auth(me): Auth, Path((guild_id, 
     sqlx::query("DELETE FROM stickers WHERE id = $1").bind(s.id).execute(&state.db).await?;
     let _ = state.storage.delete(&format!("stickers/{}", s.id)).await;
     dispatch_update(&state, g.id).await?;
+    super::audit::log(&state, g.id, me.id, 92, Some(s.id), reason.as_deref(), json!([])).await;
     Ok(no_content())
 }
 

@@ -8,6 +8,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::audit::AuditReason;
 use super::guilds::{validate_channel_name, ChannelBody};
 use super::{no_content, parse_id, Auth};
 use crate::bus::Target;
@@ -130,6 +131,7 @@ struct PatchChannel {
 async fn patch_channel(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path(channel_id): Path<String>,
     Json(b): Json<PatchChannel>,
 ) -> ApiResult<Json<Value>> {
@@ -232,10 +234,12 @@ async fn patch_channel(
     let v = ch.json(true);
     // Overwrite edits can hide the channel from members, so send to the whole guild.
     state.dispatch(Target::Guild { guild_id: gid, channel_id: if editing_overwrites { None } else { Some(cid) } }, "CHANNEL_UPDATE", v.clone());
+    super::audit::log(&state, gid, me.id, 11, Some(cid), reason.as_deref(), json!([])).await;
     Ok(Json(v))
 }
 
-async fn delete_channel(AxState(state): AxState<State>, Auth(me): Auth, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {
+async fn delete_channel(AxState(state): AxState<State>, Auth(me): Auth,
+    AuditReason(reason): AuditReason, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {
     let a = channel_access(&state, &channel_id, me.id).await?;
     let v = channel_json(&state, &a, me.id).await?;
     match a.ch.guild_id {
@@ -248,6 +252,7 @@ async fn delete_channel(AxState(state): AxState<State>, Auth(me): Auth, Path(cha
             sqlx::query("UPDATE guilds SET system_channel_id = NULL WHERE id = $1 AND system_channel_id = $2").bind(gid).bind(a.ch.id).execute(&state.db).await?;
             crate::db::bump_guild_version(&state.db, gid).await?;
             state.dispatch(target, "CHANNEL_DELETE", v.clone());
+            super::audit::log(&state, gid, me.id, 12, Some(a.ch.id), reason.as_deref(), json!([{"key": "name", "old_value": a.ch.name}])).await;
         }
         None if a.ch.kind == channel_type::GROUP_DM => {
             leave_group(&state, &a, me.id).await?;
@@ -381,12 +386,12 @@ async fn get_message(
     Ok(Json(v.remove(0)))
 }
 
-#[derive(Deserialize, Default)]
-struct AllowedMentions {
-    parse: Option<Vec<String>>,
-    users: Option<Vec<String>>,
-    roles: Option<Vec<String>>,
-    replied_user: Option<bool>,
+#[derive(Deserialize, Default, Clone)]
+pub(crate) struct AllowedMentions {
+    pub parse: Option<Vec<String>>,
+    pub users: Option<Vec<String>>,
+    pub roles: Option<Vec<String>>,
+    pub replied_user: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -637,6 +642,8 @@ async fn create_message(
             embeds: Value::Array(embeds),
             attachments: Value::Array(attachments),
             sticker_items: Value::Array(sticker_items),
+            webhook_id: None,
+            author_override: None,
             message_reference,
         })
         .await?;
@@ -775,6 +782,7 @@ async fn edit_message(
 async fn delete_message(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path((channel_id, message_id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let a = channel_access(&state, &channel_id, me.id).await?;
@@ -791,6 +799,9 @@ async fn delete_message(
     sqlx::query("DELETE FROM reactions WHERE message_id = $1").bind(mid).execute(&state.db).await?;
     super::uploads::delete_files(&state, a.ch.id, m.attachments.0.as_array().map(|v| v.as_slice()).unwrap_or(&[])).await;
     state.dispatch(a.target(), "MESSAGE_DELETE", ev);
+    if let (Some(gid), true) = (a.ch.guild_id, m.author_id != me.id) {
+        super::audit::log_with(&state, gid, me.id, 72, Some(m.author_id), reason.as_deref(), json!([]), Some(json!({"channel_id": a.ch.id.to_string(), "count": "1"}))).await;
+    }
     Ok(no_content())
 }
 
@@ -887,6 +898,9 @@ async fn set_pin(state: &State, me: &UserRow, channel_id: &str, message_id: &str
             v["guild_id"] = json!(g.to_string());
         }
         state.dispatch(a.target(), "MESSAGE_UPDATE", v);
+        if let Some(gid) = a.ch.guild_id {
+            super::audit::log_with(state, gid, me.id, if pinned { 74 } else { 75 }, Some(m.author_id), None, json!([]), Some(json!({"channel_id": a.ch.id.to_string(), "message_id": m.id.to_string()}))).await;
+        }
     }
     Ok(no_content())
 }
@@ -998,6 +1012,7 @@ fn invite_code() -> String {
 async fn create_invite(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path(channel_id): Path<String>,
     body: Option<Json<CreateInvite>>,
 ) -> ApiResult<Json<Value>> {
@@ -1055,6 +1070,7 @@ async fn create_invite(
     ev["guild_id"] = json!(gid.to_string());
     ev["channel_id"] = json!(a.ch.id.to_string());
     state.dispatch(Target::Guild { guild_id: gid, channel_id: Some(a.ch.id) }, "INVITE_CREATE", ev);
+    super::audit::log(&state, gid, me.id, 40, None, reason.as_deref(), json!([{"key": "code", "new_value": inv.code}, {"key": "channel_id", "new_value": a.ch.id.to_string()}, {"key": "max_uses", "new_value": inv.max_uses}, {"key": "max_age", "new_value": inv.max_age}])).await;
     Ok(Json(v))
 }
 

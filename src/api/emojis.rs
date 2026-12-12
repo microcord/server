@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use super::guilds::guild_access;
 use super::users::double_option;
+use super::audit::AuditReason;
 use super::{no_content, parse_id, Auth};
 use crate::error::{ApiError, ApiResult, FormErrors};
 use crate::permissions as perm;
@@ -116,7 +117,7 @@ fn parse_roles(roles: &[String]) -> ApiResult<Vec<i64>> {
     roles.iter().map(|r| parse_id("roles", r)).collect()
 }
 
-async fn create(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>, Json(b): Json<CreateEmoji>) -> ApiResult<Json<Value>> {
+async fn create(AxState(state): AxState<State>, Auth(me): Auth, AuditReason(reason): AuditReason, Path(guild_id): Path<String>, Json(b): Json<CreateEmoji>) -> ApiResult<Json<Value>> {
     let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
     if !ctx.has(perm::CREATE_GUILD_EXPRESSIONS) && !ctx.has(perm::MANAGE_GUILD_EXPRESSIONS) {
         return Err(ApiError::missing_permissions());
@@ -148,6 +149,7 @@ async fn create(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): 
         .fetch_one(&state.db)
         .await?;
     dispatch_update(&state, g.id).await?;
+    super::audit::log(&state, g.id, me.id, 60, Some(id), reason.as_deref(), json!([])).await;
     let mut v = e.json();
     v["user"] = me.public_json();
     Ok(Json(v))
@@ -168,7 +170,7 @@ fn can_manage(ctx: &crate::db::PermContext, e: &EmojiRow, me: i64) -> bool {
 
 async fn patch(
     AxState(state): AxState<State>,
-    Auth(me): Auth,
+    Auth(me): Auth, AuditReason(reason): AuditReason,
     Path((guild_id, emoji_id)): Path<(String, String)>,
     Json(b): Json<PatchEmoji>,
 ) -> ApiResult<Json<Value>> {
@@ -189,11 +191,12 @@ async fn patch(
         sqlx::query("UPDATE emojis SET roles = $2 WHERE id = $1").bind(id).bind(roles).execute(&state.db).await?;
     }
     dispatch_update(&state, g.id).await?;
+    super::audit::log(&state, g.id, me.id, 61, Some(id), reason.as_deref(), json!([])).await;
     let e = emoji(&state.db, id).await?.ok_or_else(unknown)?;
     Ok(Json(e.json()))
 }
 
-async fn remove(AxState(state): AxState<State>, Auth(me): Auth, Path((guild_id, emoji_id)): Path<(String, String)>) -> ApiResult<Response> {
+async fn remove(AxState(state): AxState<State>, Auth(me): Auth, AuditReason(reason): AuditReason, Path((guild_id, emoji_id)): Path<(String, String)>) -> ApiResult<Response> {
     let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
     let id = parse_id("emoji_id", &emoji_id)?;
     let e = emoji(&state.db, id).await?.filter(|e| e.guild_id == g.id).ok_or_else(unknown)?;
@@ -203,5 +206,6 @@ async fn remove(AxState(state): AxState<State>, Auth(me): Auth, Path((guild_id, 
     sqlx::query("DELETE FROM emojis WHERE id = $1").bind(id).execute(&state.db).await?;
     let _ = state.storage.delete(&format!("emojis/{id}")).await;
     dispatch_update(&state, g.id).await?;
+    super::audit::log(&state, g.id, me.id, 62, Some(id), reason.as_deref(), json!([])).await;
     Ok(no_content())
 }

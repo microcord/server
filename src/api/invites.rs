@@ -7,6 +7,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::audit::AuditReason;
 use super::Auth;
 use crate::error::{ApiError, ApiResult};
 use crate::models::*;
@@ -130,6 +131,8 @@ pub async fn join_with_invite(state: &State, user_id: i64, inv: &InviteRow) -> A
                         embeds: json!([]),
                         attachments: serde_json::json!([]),
                         sticker_items: serde_json::json!([]),
+                        webhook_id: None,
+                        author_override: None,
                         message_reference: None,
                     })
                     .await;
@@ -157,7 +160,8 @@ async fn accept_invite(AxState(state): AxState<State>, Auth(me): Auth, Path(code
     Ok(Json(v))
 }
 
-async fn delete_invite(AxState(state): AxState<State>, Auth(me): Auth, Path(code): Path<String>) -> ApiResult<Json<Value>> {
+async fn delete_invite(AxState(state): AxState<State>, Auth(me): Auth,
+    AuditReason(reason): AuditReason, Path(code): Path<String>) -> ApiResult<Json<Value>> {
     let inv = crate::db::invite(&state.db, &code).await?.ok_or_else(ApiError::unknown_invite)?;
     let Some(gid) = inv.guild_id else { return Err(ApiError::unknown_invite()) };
     let ctx = crate::db::perm_context(&state.db, gid, me.id).await?.ok_or_else(ApiError::unknown_invite)?;
@@ -173,5 +177,6 @@ async fn delete_invite(AxState(state): AxState<State>, Auth(me): Auth, Path(code
         "INVITE_DELETE",
         json!({"code": inv.code, "guild_id": gid.to_string(), "channel_id": inv.channel_id.to_string()}),
     );
+    super::audit::log(&state, gid, me.id, 42, None, reason.as_deref(), json!([{"key": "code", "old_value": inv.code}])).await;
     Ok(Json(v))
 }

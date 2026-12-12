@@ -370,15 +370,20 @@ impl Unfurler {
         format!("{}/external/{}/{enc}/{}", self.cdn, sign(&self.secret, &enc), if name.is_empty() { "media".into() } else { name })
     }
 
-    /// Checks a media proxy link and fetches what it points to. Only images and
-    /// video are passed through, up to `media_proxy_max_bytes`.
+    /// Checks a media proxy link and fetches what it points to.
     pub async fn proxy_fetch(&self, sig: &str, enc: &str) -> Option<(String, Vec<u8>)> {
         use base64::Engine;
         if !self.cfg.media_proxy || sign(&self.secret, enc) != sig {
             return None;
         }
         let raw = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(enc).ok()?).ok()?;
-        let url = reqwest::Url::parse(&raw).ok()?;
+        self.fetch_media(&raw, self.cfg.media_proxy_max_bytes).await
+    }
+
+    /// Fetches an image or video (never SVG) through the same address guard,
+    /// up to `max` bytes. Used by the media proxy and for webhook `avatar_url`.
+    pub async fn fetch_media(&self, raw: &str, max: usize) -> Option<(String, Vec<u8>)> {
+        let url = reqwest::Url::parse(raw).ok()?;
         if !host_allowed(&self.cfg, &url) {
             return None;
         }
@@ -390,13 +395,13 @@ impl Unfurler {
         if !(ctype.starts_with("image/") || ctype.starts_with("video/")) || ctype.contains("svg") {
             return None;
         }
-        if res.content_length().is_some_and(|l| l as usize > self.cfg.media_proxy_max_bytes) {
+        if res.content_length().is_some_and(|l| l as usize > max) {
             return None;
         }
         let mut body = Vec::new();
         while let Ok(Some(chunk)) = res.chunk().await {
             body.extend_from_slice(&chunk);
-            if body.len() > self.cfg.media_proxy_max_bytes {
+            if body.len() > max {
                 return None;
             }
         }

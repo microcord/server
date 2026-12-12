@@ -10,7 +10,9 @@ states, DMs and group DMs, friends and blocks, presence, the lazy member list, R
 JSON/ETF with zlib-stream or zstd-stream compression. From stage 2: avatars, banners,
 guild and group DM icons, attachments (both the upload-slot flow and multipart), custom
 emojis, stickers, reactions, per-guild member avatars and link previews (with a guard
-against fetching private addresses). Voice is stage 5.
+against fetching private addresses). From stage 3: incoming webhooks (create, execute by
+token with files, edit and delete their messages) and the audit log with reasons. Voice
+is stage 5.
 
 ## Run it
 

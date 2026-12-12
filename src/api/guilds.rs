@@ -8,6 +8,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::audit::AuditReason;
 use super::users::double_option;
 use super::{no_content, parse_id, Auth};
 use crate::bus::Target;
@@ -207,6 +208,7 @@ fn opt_channel(field: &str, v: &Option<String>) -> ApiResult<Option<i64>> {
 async fn patch_guild(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path(guild_id): Path<String>,
     Json(b): Json<PatchGuild>,
 ) -> ApiResult<Json<Value>> {
@@ -271,6 +273,7 @@ async fn patch_guild(
     tx.commit().await?;
     let payload = guild_update_payload(&state, g.id).await?;
     state.dispatch_guild(g.id, "GUILD_UPDATE", payload.clone());
+    super::audit::log(&state, g.id, me.id, 1, Some(g.id), reason.as_deref(), json!([])).await;
     Ok(Json(payload))
 }
 
@@ -375,6 +378,7 @@ pub fn validate_channel_name(name: &str, kind: i16, max: usize, errs: &mut FormE
 async fn create_channel(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path(guild_id): Path<String>,
     Json(b): Json<ChannelBody>,
 ) -> ApiResult<Json<Value>> {
@@ -434,6 +438,7 @@ async fn create_channel(
     crate::db::bump_guild_version(&state.db, g.id).await?;
     let v = ch.json(true);
     state.dispatch(Target::Guild { guild_id: g.id, channel_id: Some(ch.id) }, "CHANNEL_CREATE", v.clone());
+    super::audit::log(&state, g.id, me.id, 10, Some(ch.id), reason.as_deref(), json!([{"key": "name", "new_value": ch.name}, {"key": "type", "new_value": ch.kind}])).await;
     Ok(Json(v))
 }
 
@@ -514,6 +519,7 @@ struct RoleBody {
 async fn create_role(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path(guild_id): Path<String>,
     Json(raw): Json<Value>,
 ) -> ApiResult<Json<Value>> {
@@ -551,12 +557,14 @@ async fn create_role(
     tx.commit().await?;
     let rj = role.json();
     state.dispatch_guild(g.id, "GUILD_ROLE_CREATE", json!({"guild_id": g.id.to_string(), "role": rj}));
+    super::audit::log(&state, g.id, me.id, 30, Some(role.id), reason.as_deref(), json!([{"key": "name", "new_value": role.name}])).await;
     Ok(Json(rj))
 }
 
 async fn patch_role(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path((guild_id, role_id)): Path<(String, String)>,
     Json(raw): Json<Value>,
 ) -> ApiResult<Json<Value>> {
@@ -599,6 +607,7 @@ async fn patch_role(
     let role = crate::db::role(&state.db, g.id, rid).await?.ok_or_else(ApiError::unknown_role)?;
     let rj = role.json();
     state.dispatch_guild(g.id, "GUILD_ROLE_UPDATE", json!({"guild_id": g.id.to_string(), "role": rj}));
+    super::audit::log(&state, g.id, me.id, 31, Some(rid), reason.as_deref(), json!([])).await;
     Ok(Json(rj))
 }
 
@@ -644,6 +653,7 @@ async fn role_positions(
 async fn delete_role(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path((guild_id, role_id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
@@ -663,6 +673,7 @@ async fn delete_role(
     sqlx::query("UPDATE guilds SET version = version + 1 WHERE id = $1").bind(g.id).execute(&mut *tx).await?;
     tx.commit().await?;
     state.dispatch_guild(g.id, "GUILD_ROLE_DELETE", json!({"guild_id": g.id.to_string(), "role_id": rid.to_string()}));
+    super::audit::log(&state, g.id, me.id, 32, Some(rid), reason.as_deref(), json!([])).await;
     Ok(no_content())
 }
 
@@ -738,6 +749,7 @@ pub(crate) async fn member_update_dispatch(state: &State, gid: i64, uid: i64) ->
 async fn patch_member(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path((guild_id, user_id)): Path<(String, String)>,
     Json(b): Json<PatchMember>,
 ) -> ApiResult<Json<Value>> {
@@ -836,16 +848,18 @@ async fn patch_member(
             .await?;
     }
     tx.commit().await?;
+    super::audit::log(&state, g.id, me.id, 24, Some(uid), reason.as_deref(), json!([])).await;
     Ok(Json(member_update_dispatch(&state, g.id, uid).await?))
 }
 
 async fn patch_me_member(
     state: AxState<State>,
     auth: Auth,
+    reason: AuditReason,
     Path(guild_id): Path<String>,
     body: Json<PatchMember>,
 ) -> ApiResult<Json<Value>> {
-    patch_member(state, auth, Path((guild_id, "@me".to_string())), body).await
+    patch_member(state, auth, reason, Path((guild_id, "@me".to_string())), body).await
 }
 
 async fn change_member_role(state: &State, me: &UserRow, guild_id: &str, user_id: &str, role_id: &str, add: bool) -> ApiResult<Response> {
@@ -866,6 +880,8 @@ async fn change_member_role(state: &State, me: &UserRow, guild_id: &str, user_id
     };
     sqlx::query(sql).bind(g.id).bind(uid).bind(rid).execute(&state.db).await?;
     member_update_dispatch(state, g.id, uid).await?;
+    let name = crate::db::role(&state.db, g.id, rid).await?.map(|r| r.name).unwrap_or_default();
+    super::audit::log(state, g.id, me.id, 25, Some(uid), None, json!([{"key": if add { "$add" } else { "$remove" }, "new_value": [{"id": rid.to_string(), "name": name}]}])).await;
     Ok(no_content())
 }
 
@@ -903,6 +919,7 @@ async fn check_can_moderate(state: &State, g: &GuildRow, ctx: &PermContext, me: 
 async fn kick_member(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path((guild_id, user_id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
@@ -910,6 +927,7 @@ async fn kick_member(
     check_can_moderate(&state, &g, &ctx, me.id, uid, perm::KICK_MEMBERS).await?;
     let user = crate::db::user(&state.db, uid).await?.ok_or_else(ApiError::unknown_user)?;
     remove_member(&state, g.id, &user).await?;
+    super::audit::log(&state, g.id, me.id, 20, Some(uid), reason.as_deref(), json!([])).await;
     Ok(no_content())
 }
 
@@ -963,14 +981,13 @@ async fn ban(
     AxState(state): AxState<State>,
     Auth(me): Auth,
     Path((guild_id, user_id)): Path<(String, String)>,
-    headers: axum::http::HeaderMap,
+    AuditReason(reason): AuditReason,
     body: Option<Json<BanBody>>,
 ) -> ApiResult<Response> {
     let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
     let uid = parse_id("user_id", &user_id)?;
     check_can_moderate(&state, &g, &ctx, me.id, uid, perm::BAN_MEMBERS).await?;
     let user = crate::db::user(&state.db, uid).await?.ok_or_else(ApiError::unknown_user)?;
-    let reason = headers.get("x-audit-log-reason").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     let body = body.map(|b| b.0).unwrap_or_default();
     let delete_secs = body.delete_message_seconds.or(body.delete_message_days.map(|d| d * 86400)).unwrap_or(0).clamp(0, 604800);
     sqlx::query("INSERT INTO bans (guild_id, user_id, reason) VALUES ($1,$2,$3) ON CONFLICT (guild_id, user_id) DO UPDATE SET reason = EXCLUDED.reason")
@@ -987,12 +1004,14 @@ async fn ban(
         remove_member(&state, g.id, &user).await?;
     }
     state.dispatch_guild(g.id, "GUILD_BAN_ADD", json!({"guild_id": g.id.to_string(), "user": user.public_json()}));
+    super::audit::log(&state, g.id, me.id, 22, Some(uid), reason.as_deref(), json!([])).await;
     Ok(no_content())
 }
 
 async fn unban(
     AxState(state): AxState<State>,
     Auth(me): Auth,
+    AuditReason(reason): AuditReason,
     Path((guild_id, user_id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
@@ -1008,6 +1027,7 @@ async fn unban(
         "GUILD_BAN_REMOVE",
         json!({"guild_id": g.id.to_string(), "user": u.map(|u| u.public_json()).unwrap_or_else(|| deleted_user_json(uid))}),
     );
+    super::audit::log(&state, g.id, me.id, 23, Some(uid), reason.as_deref(), json!([])).await;
     Ok(no_content())
 }
 

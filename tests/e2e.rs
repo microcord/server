@@ -821,3 +821,99 @@ async fn link_previews() {
     let up = ga.wait("MESSAGE_UPDATE").await;
     assert_eq!(up["embeds"], json!([]));
 }
+
+#[tokio::test]
+async fn webhooks_and_audit_log() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("hook_owner").await;
+    let (b, b_id) = s.user("hook_member").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, 0).await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+
+    // Members can't make webhooks; the owner can.
+    let (st, _) = s.post(&format!("/channels/{ch}/webhooks"), &b, json!({"name": "nope"})).await;
+    assert_eq!(st, 403);
+    let (st, bad) = s.post(&format!("/channels/{ch}/webhooks"), &a, json!({"name": "my discord bot"})).await;
+    assert_eq!(st, 400, "{bad}");
+    let (st, h) = s.post(&format!("/channels/{ch}/webhooks"), &a, json!({"name": "Hooky", "avatar": format!("data:image/png;base64,{PNG_1X1}")})).await;
+    assert_eq!(st, 200, "{h}");
+    let (hid, token) = (h["id"].as_str().unwrap().to_string(), h["token"].as_str().unwrap().to_string());
+    assert!(h["avatar"].is_string());
+    assert!(h["user"]["username"].as_str().unwrap().starts_with("hook_owner"));
+    ga.wait("WEBHOOKS_UPDATE").await;
+    let (_, list) = s.get(&format!("/guilds/{gid}/webhooks"), &a).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Execute without auth, by token.
+    let url = format!("{}/api/v9/webhooks/{hid}/{token}", s.api);
+    let r = s.http.post(&url).json(&json!({"content": "from a hook"})).send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    let ev = gb.wait("MESSAGE_CREATE").await;
+    assert_eq!(ev["webhook_id"], hid);
+    assert_eq!(ev["author"]["username"], "Hooky");
+    assert_eq!(ev["author"]["bot"], true);
+    let r = s.http.post(format!("{url}?wait=true")).json(&json!({"content": format!("hey <@{b_id}> @everyone"), "username": "Renamed"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let m: Value = r.json().await.unwrap();
+    assert_eq!(m["author"]["username"], "Renamed");
+    assert_eq!(m["mention_everyone"], true);
+    assert_eq!(m["mentions"][0]["id"], b_id);
+    let mid = m["id"].as_str().unwrap().to_string();
+    // Wrong token.
+    let r = s.http.post(format!("{}/api/v9/webhooks/{hid}/nottoken", s.api)).json(&json!({"content": "x"})).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    // Multipart file.
+    let form = reqwest::multipart::Form::new()
+        .text("payload_json", r#"{"content":"file"}"#)
+        .part("files[0]", reqwest::multipart::Part::bytes(b"hello".to_vec()).file_name("a.txt"));
+    let r = s.http.post(format!("{url}?wait=true")).multipart(form).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let fm: Value = r.json().await.unwrap();
+    assert_eq!(fm["attachments"][0]["filename"], "a.txt");
+
+    // Edit and delete its own message by token.
+    let r = s.http.patch(format!("{url}/messages/{mid}")).json(&json!({"content": "edited"})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let em: Value = r.json().await.unwrap();
+    assert_eq!(em["content"], "edited");
+    let r = s.http.delete(format!("{url}/messages/{mid}")).send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    let (st, _) = s.get(&format!("/channels/{ch}/messages/{mid}"), &a).await;
+    assert_eq!(st, 404);
+
+    // Token-only GET hides the creator.
+    let r: Value = s.http.get(&url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["name"], "Hooky");
+    assert!(r.get("user").is_none());
+
+    // Audit log: only the owner can read it, and it records what happened, with reasons.
+    let r = s.http.delete(format!("{}/api/v9/guilds/{gid}/members/{b_id}", s.api)).header("authorization", &a).header("x-audit-log-reason", "too%20loud").send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    // The webhook's creation was logged first, then the kick.
+    assert_eq!(ga.wait("GUILD_AUDIT_LOG_ENTRY_CREATE").await["action_type"], 50);
+    let entry = ga.wait("GUILD_AUDIT_LOG_ENTRY_CREATE").await;
+    assert_eq!((entry["action_type"].clone(), entry["reason"].clone()), (json!(20), json!("too loud")));
+    let (st, _) = s.get(&format!("/guilds/{gid}/audit-logs"), &b).await;
+    assert_ne!(st, 200);
+    let (st, log) = s.get(&format!("/guilds/{gid}/audit-logs"), &a).await;
+    assert_eq!(st, 200, "{log}");
+    let entries = log["audit_log_entries"].as_array().unwrap();
+    assert_eq!(entries[0]["action_type"], 20);
+    assert_eq!(entries[0]["reason"], "too loud");
+    assert_eq!(entries[0]["target_id"], b_id);
+    assert!(entries.iter().any(|e| e["action_type"] == 50 && e["target_id"] == hid));
+    assert!(log["users"].as_array().unwrap().iter().any(|u| u["id"] == b_id));
+    assert_eq!(log["webhooks"][0]["id"], hid);
+    let (_, only) = s.get(&format!("/guilds/{gid}/audit-logs?action_type=50"), &a).await;
+    assert_eq!(only["audit_log_entries"].as_array().unwrap().len(), 1);
+
+    // Deleting the webhook stops execution.
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/webhooks/{hid}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let r = s.http.post(&url).json(&json!({"content": "x"})).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+}

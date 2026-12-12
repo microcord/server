@@ -52,13 +52,8 @@ pub fn routes() -> Router<State> {
         .route("/promotions", empty_list())
         .route("/sticker-packs", get(|| async { Json(json!({"sticker_packs": []})) }))
         .route("/guilds/{guild_id}/premium/subscriptions", empty_list())
-        .route("/guilds/{guild_id}/webhooks", empty_list())
         .route("/guilds/{guild_id}/integrations", empty_list())
         .route("/guilds/{guild_id}/scheduled-events", empty_list())
-        .route("/guilds/{guild_id}/audit-logs", get(|| async {
-            Json(json!({"audit_log_entries": [], "users": [], "integrations": [], "webhooks": [], "guild_scheduled_events": [], "threads": [], "application_commands": [], "auto_moderation_rules": []}))
-        }))
-        .route("/channels/{channel_id}/webhooks", empty_list())
         .route("/channels/{channel_id}/threads/archived/public", get(|| async { Json(json!({"threads": [], "members": [], "has_more": false})) }))
 }
 

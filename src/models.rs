@@ -503,17 +503,19 @@ pub struct MessageRow {
     pub components: sqlx::types::Json<Value>,
     pub message_reference: Option<sqlx::types::Json<Value>>,
     pub sticker_items: sqlx::types::Json<Value>,
+    pub webhook_id: Option<i64>,
+    pub author_override: Option<sqlx::types::Json<Value>>,
 }
 
-pub const MESSAGE_COLUMNS: &str = "id, channel_id, guild_id, author_id, content, edited_timestamp, tts, mention_everyone, mentions, mention_roles, type, flags, pinned, nonce, embeds, attachments, components, message_reference, sticker_items";
+pub const MESSAGE_COLUMNS: &str = "id, channel_id, guild_id, author_id, content, edited_timestamp, tts, mention_everyone, mentions, mention_roles, type, flags, pinned, nonce, embeds, attachments, components, message_reference, sticker_items, webhook_id, author_override";
 
 impl MessageRow {
     /// Message object. `users` must contain the author and every mentioned user.
     pub fn json(&self, users: &std::collections::HashMap<i64, UserRow>) -> Value {
-        let author = users
-            .get(&self.author_id)
-            .map(|u| u.public_json())
-            .unwrap_or_else(|| deleted_user_json(self.author_id));
+        let author = match &self.author_override {
+            Some(a) => a.0.clone(),
+            None => users.get(&self.author_id).map(|u| u.public_json()).unwrap_or_else(|| deleted_user_json(self.author_id)),
+        };
         let mentions: Vec<Value> =
             self.mentions.iter().filter_map(|id| users.get(id).map(|u| u.public_json())).collect();
         let mut v = json!({
@@ -539,6 +541,9 @@ impl MessageRow {
         }
         if self.sticker_items.0.as_array().is_some_and(|a| !a.is_empty()) {
             v["sticker_items"] = self.sticker_items.0.clone();
+        }
+        if let Some(w) = self.webhook_id {
+            v["webhook_id"] = json!(w.to_string());
         }
         v
     }

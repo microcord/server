@@ -77,6 +77,9 @@ async fn main() -> anyhow::Result<()> {
                         Err(e) => tracing::warn!("sweeping uploads failed: {e}"),
                         _ => {}
                     }
+                    if let Err(e) = dcb::api::audit::prune(&state.db, state.cfg.limits.audit_log_retention_days).await {
+                        tracing::warn!("pruning the audit log failed: {e}");
+                    }
                 }
             }
         });
