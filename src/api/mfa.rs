@@ -1,8 +1,9 @@
 //! Two-factor login and reprompts, backup codes, and disabling or deleting your own account.
 //!
-//! TOTP, WebAuthn security keys (ES256) and backup codes are supported. SMS isn't: dcb
-//! sends no texts. There is no mail either, so viewing backup codes needs the password
-//! (to get the nonce) and ignores the emailed `key`.
+//! TOTP, WebAuthn security keys (ES256) and backup codes are supported, and SMS codes
+//! as a backup method when a text provider is set up (see `[sms]`). There is no mail,
+//! so viewing backup codes needs the password (to get the nonce) and ignores the
+//! emailed `key`.
 
 use axum::extract::{Path, State as AxState};
 use axum::http::{HeaderMap, StatusCode};
@@ -21,13 +22,13 @@ use crate::state::State;
 
 pub fn routes() -> Router<State> {
     Router::new()
-        .route("/auth/mfa/sms/send", post(sms_unavailable))
+        .route("/auth/mfa/sms/send", post(sms_send))
         .route("/auth/mfa/{kind}", post(login_verify))
         .route("/mfa/finish", post(finish))
         .route("/users/@me/mfa/totp/enable", post(totp_enable))
         .route("/users/@me/mfa/totp/disable", post(totp_disable))
-        .route("/users/@me/mfa/sms/enable", post(sms_unavailable))
-        .route("/users/@me/mfa/sms/disable", post(sms_unavailable))
+        .route("/users/@me/mfa/sms/enable", post(sms_enable))
+        .route("/users/@me/mfa/sms/disable", post(sms_disable))
         .route("/users/@me/mfa/webauthn/credentials", get(list_keys).post(create_key))
         .route("/users/@me/mfa/webauthn/credentials/{id}", patch(rename_key).delete(delete_key))
         .route("/auth/verify/view-backup-codes-challenge", post(backup_challenge))
@@ -56,8 +57,67 @@ fn bad_ticket() -> ApiError {
     ApiError::coded(StatusCode::BAD_REQUEST, 60006, "Invalid two-factor auth ticket")
 }
 
-async fn sms_unavailable() -> ApiError {
+fn sms_unavailable() -> ApiError {
     ApiError::coded(StatusCode::BAD_REQUEST, 70003, "SMS two-factor isn't available on this instance.")
+}
+
+/// The phone to text two-factor codes to, when SMS two-factor is on for this user.
+async fn sms_phone(state: &State, user_id: i64) -> ApiResult<Option<String>> {
+    if !state.cfg.sms.allow_mfa || !crate::sms::enabled(&state.cfg.sms) {
+        return Ok(None);
+    }
+    let row: Option<(Option<String>, bool)> = sqlx::query_as("SELECT phone, sms_mfa FROM users WHERE id = $1").bind(user_id).fetch_optional(&state.db).await?;
+    Ok(row.and_then(|(p, on)| p.filter(|_| on)))
+}
+
+#[derive(Deserialize)]
+struct SmsSend {
+    ticket: String,
+}
+
+/// POST /auth/mfa/sms/send: texts a code for a login or a reprompt ticket.
+async fn sms_send(AxState(state): AxState<State>, Json(body): Json<SmsSend>) -> ApiResult<Json<Value>> {
+    let t = ["login", "login-undelete", "reprompt"]
+        .iter()
+        .find_map(|p| mfa::read_ticket(secret(&state), &body.ticket, p, now()))
+        .ok_or_else(bad_ticket)?;
+    let phone = sms_phone(&state, t.user_id).await?.ok_or_else(sms_unavailable)?;
+    crate::sms::send_code(&state, &phone, "mfa", Some(t.user_id)).await?;
+    Ok(Json(json!({"phone": crate::sms::masked(&phone)})))
+}
+
+#[derive(Deserialize)]
+struct SmsToggle {
+    password: Option<String>,
+}
+
+/// POST /users/@me/mfa/sms/enable: SMS codes as a backup for an account that
+/// already has TOTP or a security key, and a verified phone.
+async fn sms_enable(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Json<SmsToggle>) -> ApiResult<Response> {
+    if !state.cfg.sms.allow_mfa || !crate::sms::enabled(&state.cfg.sms) {
+        return Err(sms_unavailable());
+    }
+    if !me.mfa_enabled {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 60002, "Two-factor is disabled"));
+    }
+    if me.phone.is_none() {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 70006, "Add a phone number to your account first"));
+    }
+    if !password_ok(&state, me.id, body.password).await? {
+        return Err(wrong_password());
+    }
+    sqlx::query("UPDATE users SET sms_mfa = TRUE WHERE id = $1").bind(me.id).execute(&state.db).await?;
+    refresh_types(&state, me.id).await?;
+    Ok(no_content())
+}
+
+async fn sms_disable(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Json<SmsToggle>) -> ApiResult<Response> {
+    if !password_ok(&state, me.id, body.password).await? {
+        return Err(wrong_password());
+    }
+    sqlx::query("UPDATE users SET sms_mfa = FALSE WHERE id = $1").bind(me.id).execute(&state.db).await?;
+    refresh_types(&state, me.id).await?;
+    Ok(no_content())
 }
 
 pub async fn password_ok(state: &State, user_id: i64, password: Option<String>) -> ApiResult<bool> {
@@ -70,7 +130,7 @@ pub async fn password_ok(state: &State, user_id: i64, password: Option<String>) 
     })
 }
 
-fn wrong_password() -> ApiError {
+pub(crate) fn wrong_password() -> ApiError {
     ApiError::field("password", "PASSWORD_DOES_NOT_MATCH", "Password does not match.")
 }
 
@@ -142,7 +202,7 @@ pub async fn login_challenge(state: &State, user: &UserRow, undelete: bool) -> A
     Ok(json!({
         "user_id": user.id.to_string(),
         "mfa": true,
-        "sms": false,
+        "sms": sms_phone(state, user.id).await?.is_some(),
         "totp": has_totp(user),
         "backup": true,
         "webauthn": webauthn_request(state, user.id, &ticket).await?,
@@ -172,8 +232,11 @@ async fn check_factor(state: &State, user_id: i64, kind: &str, data: &str, ticke
         }
         "backup" => check_backup(state, user_id, data).await?.then_some(()).ok_or_else(bad_code),
         "webauthn" => check_key(state, user_id, data, ticket).await,
-        "sms" => Err(sms_unavailable().await),
-        _ => Err(ApiError::field("mfa_type", "BASE_TYPE_CHOICES", "Value must be one of ('totp', 'backup', 'webauthn').")),
+        "sms" => {
+            let phone = sms_phone(state, user_id).await?.ok_or_else(sms_unavailable)?;
+            crate::sms::check_code(state, &phone, "mfa", Some(user_id), data).await.map(|_| ()).map_err(|_| bad_code())
+        }
+        _ => Err(ApiError::field("mfa_type", "BASE_TYPE_CHOICES", "Value must be one of ('totp', 'sms', 'backup', 'webauthn').")),
     }
 }
 
@@ -265,6 +328,9 @@ pub async fn require_mfa(state: &State, user: &UserRow, headers: &HeaderMap) -> 
     if has_totp(user) {
         methods.push(json!({"type": "totp", "backup_codes_allowed": true}));
     }
+    if sms_phone(state, user.id).await?.is_some() {
+        methods.push(json!({"type": "sms"}));
+    }
     methods.push(json!({"type": "backup"}));
     Err(ApiError::MfaRequired { ticket, methods: Value::Array(methods) })
 }
@@ -296,11 +362,15 @@ async fn finish(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Json
 }
 
 /// Recomputes `authenticator_types` and `mfa_enabled` and tells the user's clients.
-async fn refresh_types(state: &State, user_id: i64) -> ApiResult<UserRow> {
+pub(crate) async fn refresh_types(state: &State, user_id: i64) -> ApiResult<UserRow> {
     sqlx::query(
         "UPDATE users SET
+            sms_mfa = sms_mfa AND phone IS NOT NULL
+                AND (totp_secret IS NOT NULL OR EXISTS (SELECT 1 FROM webauthn_credentials WHERE user_id = $1)),
             authenticator_types = ARRAY(SELECT 1::smallint WHERE EXISTS (SELECT 1 FROM webauthn_credentials WHERE user_id = $1))
-                || ARRAY(SELECT 2::smallint WHERE totp_secret IS NOT NULL),
+                || ARRAY(SELECT 2::smallint WHERE totp_secret IS NOT NULL)
+                || ARRAY(SELECT 3::smallint WHERE sms_mfa AND phone IS NOT NULL
+                    AND (totp_secret IS NOT NULL OR EXISTS (SELECT 1 FROM webauthn_credentials WHERE user_id = $1))),
             mfa_enabled = totp_secret IS NOT NULL OR EXISTS (SELECT 1 FROM webauthn_credentials WHERE user_id = $1)
          WHERE id = $1",
     )

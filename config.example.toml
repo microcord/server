@@ -244,3 +244,19 @@ interaction_timeout_ms = 3000
 allow_private_endpoints = false
 # Check a new endpoint with a PING and a bad signature, like Discord does.
 verify_endpoints = true
+
+# Text messages for phone verification and SMS two-factor codes.
+[sms]
+# "log" writes texts to the server log (testing only: the log shows the codes),
+# "twilio" sends via Twilio's Messages API or a compatible service,
+# "webhook" POSTs {"to", "body"} as JSON to webhook_url, "disabled" turns phones off.
+provider = "log"
+from = ""
+twilio_account_sid = ""
+twilio_auth_token = ""
+twilio_base_url = "https://api.twilio.com"
+webhook_url = ""
+webhook_token = ""
+code_ttl_secs = 600
+max_per_number_per_hour = 5
+allow_mfa = true

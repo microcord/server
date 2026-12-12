@@ -5276,10 +5276,6 @@ async fn forum_post_data_and_unsupported_features() {
     let (st, v) = s.post("/ai/translate", &a, json!({})).await;
     assert_eq!(st, 400);
     assert!(v["message"].as_str().unwrap().contains("AI"));
-    let (st, _) = s.post("/users/@me/phone", &a, json!({"phone": "+15555550100"})).await;
-    assert_eq!(st, 400);
-    let (st, _) = s.req(M::DELETE, "/users/@me/phone", Some(&a), None).await;
-    assert_eq!(st, 204);
     let (st, v) = s.get(&format!("/guilds/{gid}/powerups"), &b).await;
     assert_eq!((st.as_u16(), v), (200, json!([])));
     let (st, _) = s.get(&format!("/guilds/{gid}/powerups"), &c).await;
@@ -6071,4 +6067,108 @@ async fn lobby_voice_calls() {
     let left = gb.wait("LOBBY_VOICE_STATE_UPDATE").await;
     assert_eq!(left["channel_id"], Value::Null);
     gb.wait("LOBBY_DELETE").await;
+}
+
+/// Starts a listener that records the texts the server sends through the webhook provider.
+async fn sms_catcher() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let keep = seen.clone();
+    let app = axum::Router::new().route(
+        "/sms",
+        axum::routing::post(move |axum::Json(v): axum::Json<Value>| {
+            let keep = keep.clone();
+            async move {
+                keep.lock().unwrap().push(v);
+                "ok"
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sms", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, seen)
+}
+
+fn last_code(seen: &std::sync::Arc<std::sync::Mutex<Vec<Value>>>, to: &str) -> String {
+    let texts = seen.lock().unwrap();
+    let body = texts.iter().rev().find(|t| t["to"] == to).expect("a text to that number")["body"].as_str().unwrap().to_string();
+    body.split_whitespace().find(|w| w.trim_end_matches('.').len() == 6 && w.trim_end_matches('.').chars().all(|c| c.is_ascii_digit())).unwrap().trim_end_matches('.').to_string()
+}
+
+#[tokio::test]
+async fn phone_numbers_and_sms_two_factor() {
+    use reqwest::Method as M;
+    let (hook, seen) = sms_catcher().await;
+    let Some(s) = server_with(move |c| {
+        c.sms.provider = "webhook".into();
+        c.sms.webhook_url = hook;
+    })
+    .await
+    else {
+        return;
+    };
+    let pw = "correct horse battery";
+    let (a, _) = s.user("phone_a").await;
+    let (b, _) = s.user("phone_b").await;
+    let phone = format!("+1555{:07}", rand::random::<u32>() % 10_000_000);
+
+    // Add a number: code by text, code for a token, token and password for the number.
+    let (st, v) = s.post("/users/@me/phone", &a, json!({"phone": "12345"})).await;
+    assert_eq!(st, 400, "{v}");
+    let (st, v) = s.post("/users/@me/phone", &a, json!({"phone": phone, "change_phone_reason": "user_settings_update"})).await;
+    assert_eq!(st, 204, "{v}");
+    let code = last_code(&seen, &phone);
+    let verify = |body: Value| s.req(M::POST, "/phone-verifications/verify", None, Some(body));
+    let (st, _) = verify(json!({"phone": phone, "code": "000000"})).await;
+    assert_eq!(st, 400);
+    let (st, v) = verify(json!({"phone": phone, "code": code})).await;
+    assert_eq!(st, 200, "{v}");
+    let token = v["token"].as_str().unwrap().to_string();
+    let (st, _) = s.post("/users/@me/phone", &a, json!({"phone_token": token, "password": "wrong"})).await;
+    assert_eq!(st, 400);
+    let (_, v) = verify(json!({"phone": phone, "code": code})).await;
+    assert!(v["token"].is_null(), "a code works once");
+    let (st, v) = s.post("/users/@me/phone", &a, json!({"phone_token": token, "password": pw})).await;
+    assert_eq!(st, 204, "{v}");
+    let (_, me) = s.get("/users/@me", &a).await;
+    assert_eq!(me["phone"], json!(phone));
+
+    // The same number on another account moves it there.
+    s.post("/users/@me/phone", &b, json!({"phone": phone})).await;
+    let (_, v) = verify(json!({"phone": phone, "code": last_code(&seen, &phone)})).await;
+    let (st, _) = s.post("/users/@me/phone", &b, json!({"phone_token": v["token"], "password": pw})).await;
+    assert_eq!(st, 204);
+    let (_, me) = s.get("/users/@me", &a).await;
+    assert!(me["phone"].is_null(), "{me}");
+
+    // SMS two-factor needs TOTP first.
+    let (st, v) = s.post("/users/@me/mfa/sms/enable", &b, json!({"password": pw})).await;
+    assert_eq!(v["code"], 60002, "{st} {v}");
+    let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let (st, v) = s.post("/users/@me/mfa/totp/enable", &b, json!({"password": pw, "secret": secret, "code": totp_now(secret, 0)})).await;
+    assert_eq!(st, 200, "{v}");
+    let b = v["token"].as_str().unwrap().to_string();
+    let (st, v) = s.post("/users/@me/mfa/sms/enable", &b, json!({"password": pw})).await;
+    assert_eq!(st, 204, "{v}");
+    let (_, me) = s.get("/users/@me", &b).await;
+    assert_eq!(me["authenticator_types"], json!([2, 3]));
+    let email = me["email"].as_str().unwrap().to_string();
+    let (_, l) = s.req(M::POST, "/auth/login", None, Some(json!({"login": email, "password": pw}))).await;
+    assert_eq!(l["sms"], true, "{l}");
+    let (st, v) = s.req(M::POST, "/auth/mfa/sms/send", None, Some(json!({"ticket": l["ticket"]}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["phone"].as_str().unwrap().ends_with(&phone[phone.len() - 4..]));
+    let (st, v) = s.req(M::POST, "/auth/mfa/sms", None, Some(json!({"ticket": l["ticket"], "code": last_code(&seen, &phone)}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["token"].is_string());
+
+    // Removing the number needs a two-factor check and turns SMS two-factor off.
+    let (st, v) = s.req(M::DELETE, "/users/@me/phone", Some(&b), Some(json!({"password": pw}))).await;
+    assert_eq!(st, 401, "{v}");
+    let (st, f) = s.post("/mfa/finish", &b, json!({"ticket": v["mfa"]["ticket"], "mfa_type": "totp", "data": totp_now(secret, 1)})).await;
+    assert_eq!(st, 200, "{f}");
+    let r = s.http.delete(format!("{}/api/v9/users/@me/phone", s.api)).header("authorization", &b).header("x-discord-mfa-authorization", f["token"].as_str().unwrap()).json(&json!({"password": pw})).send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    let (_, me) = s.get("/users/@me", &b).await;
+    assert_eq!((me["phone"].clone(), me["authenticator_types"].clone()), (Value::Null, json!([2])));
 }

@@ -14,6 +14,7 @@ pub mod permissions;
 pub mod qbool;
 pub mod s3;
 pub mod ratelimit;
+pub mod sms;
 pub mod snowflake;
 pub mod single_port;
 pub mod mfa;

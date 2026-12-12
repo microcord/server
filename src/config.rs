@@ -40,6 +40,7 @@ pub struct Config {
     pub voice: VoiceConfig,
     pub applications: ApplicationsConfig,
     pub automod: AutomodConfig,
+    pub sms: SmsConfig,
 }
 
 impl Default for Config {
@@ -65,6 +66,7 @@ impl Default for Config {
             voice: VoiceConfig::default(),
             applications: ApplicationsConfig::default(),
             automod: AutomodConfig::default(),
+            sms: SmsConfig::default(),
         }
     }
 }
@@ -495,6 +497,50 @@ pub struct ApplicationsConfig {
 impl Default for ApplicationsConfig {
     fn default() -> Self {
         Self { enabled: true, max_per_user: 25, interaction_timeout_ms: 3000, allow_private_endpoints: false, verify_endpoints: true }
+    }
+}
+
+/// Text messages for phone verification and SMS two-factor codes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmsConfig {
+    /// "log" (default) writes each text to the server log instead of sending it,
+    /// which is fine for testing but means anyone who reads the log sees the codes.
+    /// "twilio" sends through Twilio's Messages API or any service with the same API.
+    /// "webhook" POSTs `{"to", "body"}` as JSON to `webhook_url`.
+    /// "disabled" turns phone numbers and SMS two-factor off.
+    pub provider: String,
+    /// Sender number or messaging service id (Twilio `From`).
+    pub from: String,
+    pub twilio_account_sid: String,
+    pub twilio_auth_token: String,
+    /// Base URL of the Twilio-compatible API.
+    pub twilio_base_url: String,
+    pub webhook_url: String,
+    /// Sent as `Authorization: Bearer ...` to the webhook when set.
+    pub webhook_token: String,
+    /// How long a code stays valid.
+    pub code_ttl_secs: i64,
+    /// Texts sent to one number per hour.
+    pub max_per_number_per_hour: i64,
+    /// Allow SMS as a two-factor method (needs a verified phone and TOTP or a security key).
+    pub allow_mfa: bool,
+}
+
+impl Default for SmsConfig {
+    fn default() -> Self {
+        Self {
+            provider: "log".into(),
+            from: String::new(),
+            twilio_account_sid: String::new(),
+            twilio_auth_token: String::new(),
+            twilio_base_url: "https://api.twilio.com".into(),
+            webhook_url: String::new(),
+            webhook_token: String::new(),
+            code_ttl_secs: 600,
+            max_per_number_per_hour: 5,
+            allow_mfa: true,
+        }
     }
 }
 

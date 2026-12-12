@@ -71,6 +71,9 @@ async fn main() -> anyhow::Result<()> {
         None
     };
     let state = Arc::new(AppState::new(cfg.clone(), db)?);
+    if state.cfg.sms.provider == "log" {
+        tracing::warn!("sms.provider is \"log\": verification codes are written to this log instead of being texted");
+    }
     let mut tasks = tokio::task::JoinSet::new();
 
     // Housekeeping: drop idle rate limit buckets and abandoned uploads.
@@ -104,6 +107,9 @@ async fn main() -> anyhow::Result<()> {
                 }
                 if let Err(e) = dcb::api::mfa::sweep(&state).await {
                     tracing::warn!("sweeping two-factor tickets failed: {e}");
+                }
+                if let Err(e) = dcb::sms::sweep(&state).await {
+                    tracing::warn!("sweeping text message codes failed: {e}");
                 }
                 if ticks % 10 == 0 {
                     match state.storage.sweep("pending", Duration::from_secs(2 * 3600)).await {
