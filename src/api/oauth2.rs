@@ -77,6 +77,31 @@ pub async fn grants_json(state: &State, user_id: i64) -> ApiResult<Vec<Value>> {
     Ok(out)
 }
 
+/// Drops grants that can no longer be used: the access token has expired and
+/// there is no refresh token, or the refresh token is too old as well.
+pub async fn sweep(state: &State) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "DELETE FROM oauth2_grants WHERE expires_at < now() AND (refresh_token IS NULL OR created_at < now() - make_interval(days => $1))",
+    )
+    .bind(state.cfg.applications.refresh_token_days as i32)
+    .execute(&state.db)
+    .await?
+    .rows_affected())
+}
+
+/// Ends every app's access to the user, as after a password reset: the account may
+/// have been in someone else's hands, and so may the apps they authorized.
+pub async fn revoke_all_grants(state: &State, user_id: i64) -> ApiResult<()> {
+    let apps: Vec<i64> = sqlx::query_scalar("DELETE FROM oauth2_grants WHERE user_id = $1 RETURNING application_id").bind(user_id).fetch_all(&state.db).await?;
+    let mut apps = apps;
+    apps.sort_unstable();
+    apps.dedup();
+    for app_id in apps {
+        state.dispatch_user(user_id, "OAUTH2_TOKEN_DELETE", json!({"id": app_id.to_string(), "application_id": app_id.to_string()}));
+    }
+    Ok(())
+}
+
 pub async fn revoke_grants(state: &State, user_id: i64, app_id: i64) -> ApiResult<()> {
     let r = sqlx::query("DELETE FROM oauth2_grants WHERE user_id = $1 AND application_id = $2").bind(user_id).bind(app_id).execute(&state.db).await?;
     if r.rows_affected() > 0 {
@@ -187,9 +212,13 @@ async fn token(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form
         }
         "refresh_token" => {
             let row: Option<(Option<i64>, Vec<String>)> =
-                sqlx::query_as("DELETE FROM oauth2_grants WHERE refresh_token = $1 AND application_id = $2 RETURNING user_id, scopes")
+                sqlx::query_as(
+                    "DELETE FROM oauth2_grants WHERE refresh_token = $1 AND application_id = $2 AND created_at > now() - make_interval(days => $3)
+                     RETURNING user_id, scopes",
+                )
                     .bind(f.refresh_token.as_deref().unwrap_or(""))
                     .bind(a.id)
+                    .bind(state.cfg.applications.refresh_token_days as i32)
                     .fetch_optional(&state.db)
                     .await?;
             let Some((uid, scopes)) = row else {

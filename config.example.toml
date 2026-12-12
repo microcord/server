@@ -262,6 +262,8 @@ interaction_timeout_ms = 3000
 allow_private_endpoints = false
 # Check a new endpoint with a PING and a bad signature, like Discord does.
 verify_endpoints = true
+# Days an OAuth2 refresh token works. Each refresh hands out a new one, so apps in use keep access.
+refresh_token_days = 30
 
 # Text messages for phone verification and SMS two-factor codes.
 [sms]

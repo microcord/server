@@ -294,6 +294,22 @@ async fn logout(AxState(state): AxState<State>, auth: Option<Auth>, headers: axu
     Ok(no_content())
 }
 
+/// Logs out every session of the user except `keep` (a session hash) and drops
+/// the gateway connections that used them. Used when the password changes, since
+/// moving `tokens_valid_after` alone leaves open gateway connections running.
+pub(crate) async fn revoke_other_sessions(state: &State, user_id: i64, keep: Option<&str>) -> ApiResult<()> {
+    let done: Vec<String> =
+        sqlx::query_scalar("UPDATE auth_sessions SET revoked = true WHERE user_id = $1 AND NOT revoked AND id_hash IS DISTINCT FROM $2 RETURNING id_hash")
+            .bind(user_id)
+            .bind(keep)
+            .fetch_all(&state.db)
+            .await?;
+    if !done.is_empty() {
+        state.dispatch_user(user_id, crate::gateway::AUTH_SESSIONS_REVOKED, json!({"hashes": done}));
+    }
+    Ok(())
+}
+
 /// Marks sessions logged out and drops gateway connections that used them.
 async fn revoke_sessions(state: &State, user_id: i64, hashes: &[String]) -> ApiResult<()> {
     let done: Vec<String> = sqlx::query_scalar("UPDATE auth_sessions SET revoked = true WHERE user_id = $1 AND id_hash = ANY($2) RETURNING id_hash")

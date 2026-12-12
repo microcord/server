@@ -77,7 +77,7 @@ pub mod double_option {
     }
 }
 
-async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Json<PatchMe>) -> ApiResult<Json<Value>> {
+async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, headers: axum::http::HeaderMap, Json(body): Json<PatchMe>) -> ApiResult<Json<Value>> {
     let cfg = &state.cfg;
     let mut errs = FormErrors::default();
     let needs_password = body.username.as_ref().is_some_and(|u| *u != me.username)
@@ -210,6 +210,11 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
         new_token = Some(crate::auth::create_token(&cfg.security.token_secret, me.id, now.timestamp_millis()));
     }
     tx.commit().await?;
+    if new_token.is_some() && !me.bot {
+        // Everywhere else is logged out; this client carries on with the new token.
+        let current = headers.get("authorization").and_then(|v| v.to_str().ok()).map(crate::auth::session_hash);
+        super::auth::revoke_other_sessions(&state, me.id, current.as_deref()).await?;
+    }
     if let Some(e) = &body.email {
         super::email::send_verification(&state, me.id, e).await?;
     }
@@ -247,11 +252,11 @@ struct ProfileQuery {
 
 /// The profile editor saves bio, pronouns, accent colour and banner here; they
 /// are the same fields PATCH /users/@me takes.
-async fn patch_profile(st: AxState<State>, auth: Auth, Path(user_id): Path<String>, body: Json<PatchMe>) -> ApiResult<Json<Value>> {
+async fn patch_profile(st: AxState<State>, auth: Auth, Path(user_id): Path<String>, headers: axum::http::HeaderMap, body: Json<PatchMe>) -> ApiResult<Json<Value>> {
     if user_id != "@me" {
         return Err(ApiError::missing_access());
     }
-    let user = patch_me(st, auth, body).await?;
+    let user = patch_me(st, auth, headers, body).await?;
     Ok(Json(json!({"bio": user.0.get("bio"), "accent_color": user.0.get("accent_color"), "banner": user.0.get("banner"), "pronouns": user.0.get("pronouns").cloned().unwrap_or(json!("")), "theme_colors": null, "popout_animation_particle_type": null, "emoji": null, "profile_effect": null})))
 }
 

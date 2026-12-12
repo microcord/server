@@ -104,6 +104,9 @@ async fn main() -> anyhow::Result<()> {
                 if let Err(e) = dcb::api::interactions::sweep(&state).await {
                     tracing::warn!("sweeping old interactions failed: {e:?}");
                 }
+                if let Err(e) = dcb::api::oauth2::sweep(&state).await {
+                    tracing::warn!("sweeping expired app grants failed: {e}");
+                }
                 if let Err(e) = dcb::api::mfa::sweep(&state).await {
                     tracing::warn!("sweeping two-factor tickets failed: {e}");
                 }

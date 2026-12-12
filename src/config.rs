@@ -492,11 +492,14 @@ pub struct ApplicationsConfig {
     pub allow_private_endpoints: bool,
     /// Check a new interactions_endpoint_url with a PING and a bad signature, like Discord.
     pub verify_endpoints: bool,
+    /// How many days an OAuth2 refresh token works after it was issued. Each use
+    /// replaces it with a new one, so an app that refreshes keeps its access.
+    pub refresh_token_days: i64,
 }
 
 impl Default for ApplicationsConfig {
     fn default() -> Self {
-        Self { enabled: true, max_per_user: 25, interaction_timeout_ms: 3000, allow_private_endpoints: false, verify_endpoints: true }
+        Self { enabled: true, max_per_user: 25, interaction_timeout_ms: 3000, allow_private_endpoints: false, verify_endpoints: true, refresh_token_days: 30 }
     }
 }
 

@@ -5774,6 +5774,12 @@ async fn app_widget_guild_png() {
 
 /// An OAuth2 access token for `user`, granted to `app_id` with these scopes ("a+b").
 async fn oauth_token(s: &Server, owner: &str, app_id: &str, user: &str, scope: &str) -> String {
+    let (v, _) = oauth_grant(s, owner, app_id, user, scope).await;
+    format!("Bearer {}", v["access_token"].as_str().unwrap_or_else(|| panic!("{}", v.to_string())))
+}
+
+/// The whole token response for `user` authorizing `app_id`, and the app's secret.
+async fn oauth_grant(s: &Server, owner: &str, app_id: &str, user: &str, scope: &str) -> (Value, String) {
     let redirect = "https://example.com/lobby-cb";
     s.req(reqwest::Method::PATCH, &format!("/applications/{app_id}"), Some(owner), Some(json!({"redirect_uris": [redirect]}))).await;
     let (_, sec) = s.post(&format!("/applications/{app_id}/reset"), owner, json!({})).await;
@@ -5784,7 +5790,7 @@ async fn oauth_token(s: &Server, owner: &str, app_id: &str, user: &str, scope: &
     let v: Value = s.http.post(format!("{}/api/v9/oauth2/token", s.api)).basic_auth(app_id, Some(&secret))
         .form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect)])
         .send().await.unwrap().json().await.unwrap();
-    format!("Bearer {}", v["access_token"].as_str().unwrap_or_else(|| panic!("{}", v.to_string())))
+    (v, secret)
 }
 
 #[tokio::test]
@@ -7103,4 +7109,92 @@ async fn app_skus_and_test_entitlements() {
     assert_eq!(v[0]["deleted"], true);
     let (st, _) = s.get(&format!("{base}/{eid}"), &c).await;
     assert!(st.is_client_error());
+}
+
+#[tokio::test]
+async fn refresh_tokens_rotate_and_expire() {
+    let Some(s) = server().await else { return };
+    let (dev, _) = s.user("rt_dev").await;
+    let (user, _) = s.user("rt_user").await;
+    let (_, app) = s.post("/applications", &dev, json!({"name": "Refresher"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let (v, secret) = oauth_grant(&s, &dev, &app_id, &user, "identify").await;
+    let first = v["refresh_token"].as_str().unwrap().to_string();
+    let refresh = |rt: String| {
+        let r = s.http.post(format!("{}/api/v9/oauth2/token", s.api)).basic_auth(&app_id, Some(&secret)).form(&[("grant_type", "refresh_token"), ("refresh_token", rt.as_str())]);
+        async move {
+            let r = r.send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        }
+    };
+    let (st, v) = refresh(first.clone()).await;
+    assert_eq!(st, 200, "{v}");
+    let second = v["refresh_token"].as_str().unwrap().to_string();
+    assert_ne!(first, second);
+    let (st, v) = refresh(first).await;
+    assert_eq!((st, v["error"].as_str()), (400, Some("invalid_grant")), "a used refresh token is spent");
+
+    // Past refresh_token_days the token no longer works, and the sweep drops the grant.
+    sqlx::query("UPDATE oauth2_grants SET created_at = now() - interval '31 days', expires_at = now() - interval '1 day' WHERE refresh_token = $1")
+        .bind(&second).execute(&s.state.db).await.unwrap();
+    let (st, v) = refresh(second.clone()).await;
+    assert_eq!((st, v["error"].as_str()), (400, Some("invalid_grant")), "{v}");
+    dcb::api::oauth2::sweep(&s.state).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM oauth2_grants WHERE refresh_token = $1").bind(&second).fetch_one(&s.state.db).await.unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn password_change_and_reset_end_other_sessions_and_reset_ends_app_grants() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (dev, _) = s.user("pwr_dev").await;
+    let (t1, _) = s.user("pwr_user").await;
+    let (_, me) = s.get("/users/@me", &t1).await;
+    let email = me["email"].as_str().unwrap().to_string();
+    let (_, app) = s.post("/applications", &dev, json!({"name": "Authorized App"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let bearer = oauth_token(&s, &dev, &app_id, &t1, "identify").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (st, l) = s.req(M::POST, "/auth/login", None, Some(json!({"login": email, "password": "correct horse battery"}))).await;
+    assert_eq!(st, 200, "{l}");
+    let t2 = l["token"].as_str().unwrap().to_string();
+    let mut g1 = Gw::connect(&s, "v=9").await;
+    g1.identify(&t1, 0).await;
+    let mut g2 = Gw::connect(&s, "v=9").await;
+    g2.identify(&t2, 0).await;
+
+    // Changing the password from the second session closes the first one's gateway,
+    // leaves the second one's alone, and keeps the apps the user authorized.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (st, v) = s.req(M::PATCH, "/users/@me", Some(&t2), Some(json!({"password": "correct horse battery", "new_password": "a changed password"}))).await;
+    assert_eq!(st, 200, "{v}");
+    let t3 = v["token"].as_str().unwrap().to_string();
+    loop {
+        let v = g1.recv().await;
+        if v["op"] == 9 {
+            break;
+        }
+    }
+    let (_, list) = s.get("/auth/sessions", &t3).await;
+    assert!(list["user_sessions"].as_array().unwrap().iter().all(|x| x["id_hash"] != json!(dcb::auth::session_hash(&t1))), "{list}");
+    let r = s.http.get(format!("{}/api/v9/users/@me", s.api)).header("authorization", &bearer).send().await.unwrap();
+    assert_eq!(r.status(), 200, "a password change keeps app grants");
+
+    // A reset by mail ends every session, the second gateway included, and every app grant.
+    s.req(M::POST, "/auth/forgot", None, Some(json!({"login": email}))).await;
+    let rtok = mailed(&s, &email, "/reset#token=");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (st, v) = s.req(M::POST, "/auth/reset", None, Some(json!({"token": rtok, "password": "a reset password here"}))).await;
+    assert_eq!(st, 200, "{v}");
+    loop {
+        let v = g2.recv().await;
+        if v["op"] == 9 {
+            break;
+        }
+    }
+    let r = s.http.get(format!("{}/api/v9/users/@me", s.api)).header("authorization", &bearer).send().await.unwrap();
+    assert_eq!(r.status(), 401, "a reset ends app grants");
+    let (st, _) = s.get("/users/@me", v["token"].as_str().unwrap()).await;
+    assert_eq!(st, 200, "the reset's own new token works");
 }

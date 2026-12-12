@@ -203,6 +203,8 @@ async fn reset(AxState(state): AxState<State>, Json(b): Json<Reset>) -> ApiResul
     sqlx::query("UPDATE users SET verified = true WHERE id = $1 AND email IS NOT DISTINCT FROM $2").bind(user_id).bind(&email).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM email_tokens WHERE user_id = $1 AND kind IN ('reset', 'one_time_login')").bind(user_id).execute(&mut *tx).await?;
     tx.commit().await?;
+    super::auth::revoke_other_sessions(&state, user_id, None).await?;
+    super::oauth2::revoke_all_grants(&state, user_id).await?;
     let user = crate::db::user(&state.db, user_id).await?.ok_or_else(|| bad_token("Invalid password reset token"))?;
     super::auth::finish_login(&state, &user, false).await
 }
