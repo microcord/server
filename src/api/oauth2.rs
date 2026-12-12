@@ -64,7 +64,10 @@ pub async fn grants_json(state: &State, user_id: i64) -> ApiResult<Vec<Value>> {
 }
 
 pub async fn revoke_grants(state: &State, user_id: i64, app_id: i64) -> ApiResult<()> {
-    sqlx::query("DELETE FROM oauth2_grants WHERE user_id = $1 AND application_id = $2").bind(user_id).bind(app_id).execute(&state.db).await?;
+    let r = sqlx::query("DELETE FROM oauth2_grants WHERE user_id = $1 AND application_id = $2").bind(user_id).bind(app_id).execute(&state.db).await?;
+    if r.rows_affected() > 0 {
+        state.dispatch_user(user_id, "OAUTH2_TOKEN_DELETE", json!({"id": app_id.to_string(), "application_id": app_id.to_string()}));
+    }
     Ok(())
 }
 
@@ -120,6 +123,9 @@ async fn grant(state: &State, a: &AppRow, user_id: Option<i64>, scopes: &[String
         .bind(Utc::now() + Duration::seconds(LIFETIME_SECS))
         .execute(&state.db)
         .await?;
+    if let Some(uid) = user_id.filter(|u| *u != a.owner_id || refresh) {
+        state.dispatch_user(uid, "OAUTH2_TOKEN_CREATE", json!({"id": a.id.to_string(), "scopes": scopes, "application": a.partial_json(None), "integration_type": 1}));
+    }
     let mut v = json!({"access_token": access, "token_type": "Bearer", "expires_in": LIFETIME_SECS, "scope": scopes.join(" ")});
     if let Some(r) = refresh_token {
         v["refresh_token"] = json!(r);
@@ -186,7 +192,16 @@ async fn revoke(AxState(state): AxState<State>, headers: HeaderMap, Form(f): For
     let Some(a) = client(&state, &headers, &tf).await? else {
         return Ok((StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid_client"}))).into_response());
     };
-    sqlx::query("DELETE FROM oauth2_grants WHERE application_id = $1 AND (access_token = $2 OR refresh_token = $2)").bind(a.id).bind(&f.token).execute(&state.db).await?;
+    let gone: Vec<(Option<i64>, String)> = sqlx::query_as("DELETE FROM oauth2_grants WHERE application_id = $1 AND (access_token = $2 OR refresh_token = $2) RETURNING user_id, access_token")
+        .bind(a.id)
+        .bind(&f.token)
+        .fetch_all(&state.db)
+        .await?;
+    for (uid, access) in gone {
+        if let Some(uid) = uid {
+            state.dispatch_user(uid, "OAUTH2_TOKEN_REVOKE", json!({"access_token": access, "application_id": a.id.to_string()}));
+        }
+    }
     Ok(Json(json!({})).into_response())
 }
 

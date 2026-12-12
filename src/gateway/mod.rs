@@ -123,6 +123,17 @@ pub struct Session {
     /// Set when another node took this session over: its presence lives on there.
     handed_off: AtomicBool,
     close_notify: Notify,
+    /// What SESSIONS_REPLACE shows for this session.
+    info: StdMutex<SessionInfo>,
+    /// When this session last asked for a guild's whole member list (opcode 8).
+    full_member_requests: StdMutex<HashMap<i64, Instant>>,
+}
+
+#[derive(Clone)]
+struct SessionInfo {
+    client_info: Value,
+    status: String,
+    activities: Value,
 }
 
 impl Session {
@@ -136,6 +147,8 @@ impl Session {
             closed: AtomicBool::new(false),
             handed_off: AtomicBool::new(false),
             close_notify: Notify::new(),
+            full_member_requests: StdMutex::new(HashMap::new()),
+            info: StdMutex::new(SessionInfo { client_info: json!({"client": "web", "os": "unknown", "version": 0}), status: "online".into(), activities: json!([]) }),
         }
     }
 
@@ -180,6 +193,15 @@ impl Session {
             i.out = None;
             i.detached_at = Some(Instant::now());
         }
+    }
+
+    fn set_info(&self, client_info: Option<Value>, status: &str, activities: Value) {
+        let mut i = self.info.lock().unwrap();
+        if let Some(c) = client_info {
+            i.client_info = c;
+        }
+        i.status = status.to_string();
+        i.activities = activities;
     }
 
     async fn expired(&self, timeout: Duration) -> bool {
@@ -363,9 +385,11 @@ impl Conn {
                 let s = self.session()?.clone();
                 let status = d.get("status").and_then(|v| v.as_str()).unwrap_or("online").to_string();
                 let activities = d.get("activities").cloned().filter(|a| a.is_array()).unwrap_or(json!([]));
+                s.set_info(None, &status, activities.clone());
                 self.state.gateway.presences.update(s.user_id, &status, activities);
                 cluster::publish_presence(&self.state, s.user_id);
                 broadcast_presence(&self.state, &s);
+                sessions_replace(&self.state, s.user_id);
             }
             op::VOICE_STATE_UPDATE => {
                 let s = self.session()?.clone();
@@ -469,6 +493,7 @@ impl Conn {
         // Subscribe before building READY so nothing that happens meanwhile is lost.
         let bus_rx = self.state.bus.subscribe();
         sess.attach(self.conn_id, self.tx.clone()).await;
+        sess.set_info(Some(client_info.clone()), &status, activities.clone());
         let built = ready::build(&self.state, &user, &session_id, caps, client_info, &status)
             .await
             .map_err(|e| {
@@ -494,6 +519,7 @@ impl Conn {
         self.state.gateway.presences.connect(user.id, &status, activities);
         cluster::publish_presence(&self.state, user.id);
         broadcast_presence(&self.state, &sess);
+        sessions_replace(&self.state, user.id);
         tokio::spawn(pump(self.state.clone(), sess.clone(), bus_rx));
         self.session = Some(sess);
         Ok(())
@@ -586,6 +612,7 @@ impl Conn {
             Some(p) => (p["status"].as_str().unwrap_or("online").to_string(), p["activities"].clone()),
             None => ("online".to_string(), json!([])),
         };
+        sess.set_info(st.get("client_info").filter(|c| c.is_object()).cloned(), &status, activities.clone());
         self.state.gateway.presences.connect(user_id, &status, activities);
         cluster::publish_presence(&self.state, user_id);
         tokio::spawn(pump(self.state.clone(), sess.clone(), bus_rx));
@@ -618,8 +645,9 @@ pub(crate) async fn hand_off(state: &State, sess: &Arc<Session>, client_seq: u64
         (s(&r.guilds), s(&r.friends), serde_json::to_value(&r.lists).unwrap_or(json!({})))
     };
     let presence = state.gateway.presences.local(sess.user_id).map(|(s, a)| json!({"status": s, "activities": a}));
+    let client_info = sess.info.lock().unwrap().client_info.clone();
     sess.close();
-    Some(json!({"seq": seq, "caps": sess.caps.0, "events": events, "guilds": guilds, "friends": friends, "lists": lists, "presence": presence}))
+    Some(json!({"seq": seq, "caps": sess.caps.0, "events": events, "guilds": guilds, "friends": friends, "lists": lists, "presence": presence, "client_info": client_info}))
 }
 
 fn id_of(v: &Value) -> Option<i64> {
@@ -700,6 +728,38 @@ async fn pump(state: State, sess: Arc<Session>, mut rx: broadcast::Receiver<Even
     if changed && !handed_off {
         broadcast_presence(&state, &sess);
     }
+    if !handed_off {
+        sessions_replace(&state, sess.user_id);
+    }
+}
+
+/// Every live session of a user on this node, as SESSIONS_REPLACE and READY show them.
+pub fn session_list(state: &State, user_id: i64) -> Vec<Value> {
+    let mut list: Vec<(String, SessionInfo)> = state
+        .gateway
+        .sessions
+        .iter()
+        .filter(|e| e.user_id == user_id && !e.closed.load(Ordering::SeqCst))
+        .map(|e| (e.id.clone(), e.info.lock().unwrap().clone()))
+        .collect();
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<Value> = list
+        .iter()
+        .map(|(id, i)| json!({"session_id": id, "client_info": i.client_info, "status": i.status, "activities": i.activities, "hidden_activities": [], "active": true}))
+        .collect();
+    if out.len() > 1 {
+        // With several sessions the client expects an "all" entry with the combined presence first.
+        let st = state.gateway.presences.raw_status(user_id).unwrap_or_else(|| "online".into());
+        let acts = list.iter().find(|(_, i)| i.activities.as_array().is_some_and(|a| !a.is_empty())).map(|(_, i)| i.activities.clone()).unwrap_or(json!([]));
+        out.insert(0, json!({"session_id": "all", "client_info": {"client": "unknown", "os": "unknown", "version": 0}, "status": st, "activities": acts, "hidden_activities": [], "active": true}));
+    }
+    out
+}
+
+/// Tells a user's sessions that their session list or one session's presence changed.
+fn sessions_replace(state: &State, user_id: i64) {
+    let list = session_list(state, user_id);
+    state.dispatch(Target::User(user_id), "SESSIONS_REPLACE", Value::Array(list));
 }
 
 async fn can_view(state: &State, sess: &Session, guild_id: i64, channel_id: i64) -> bool {
@@ -922,6 +982,29 @@ async fn request_members(state: &State, sess: &Session, d: &Value) {
         }
         let query = d.get("query").and_then(|v| v.as_str()).unwrap_or("");
         let limit = d.get("limit").and_then(|v| v.as_i64()).unwrap_or(0);
+        if query.is_empty() {
+            // Asking for a whole guild is costly: once per guild per window, then RATE_LIMITED.
+            let window = Duration::from_secs(state.cfg.gateway.full_member_request_secs);
+            let wait = {
+                let mut m = sess.full_member_requests.lock().unwrap();
+                match m.get(&gid) {
+                    Some(t) if t.elapsed() < window => Some(window - t.elapsed()),
+                    _ => {
+                        m.insert(gid, Instant::now());
+                        None
+                    }
+                }
+            };
+            if let Some(w) = wait {
+                let mut meta = json!({"guild_id": gid.to_string()});
+                if let Some(n) = nonce {
+                    meta["nonce"] = n.clone();
+                }
+                let payload = json!({"opcode": op::REQUEST_GUILD_MEMBERS, "retry_after": (w.as_secs_f64() * 1000.0).round() / 1000.0, "meta": meta});
+                sess.push("RATE_LIMITED", payload, state.cfg.gateway.resume_buffer).await;
+                continue;
+            }
+        }
         let limit = if limit <= 0 { if query.is_empty() { 1000 } else { 100 } } else { limit.min(1000) };
         let pattern = format!("{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         let members = sqlx::query_as::<_, crate::models::MemberRow>(&format!(

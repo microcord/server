@@ -2687,6 +2687,8 @@ async fn applications_commands_and_interactions() {
     let bot = format!("Bot {}", t["token"].as_str().unwrap());
     let mut gbot = Gw::connect(&s, "v=10").await;
     let ready = gbot.identify(&bot, 0).await;
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, 0).await;
     assert_eq!(ready["application"]["id"], json!(app_id));
     // Someone else can't see or change it.
     let (st, _) = s.get(&format!("/applications/{app_id}"), &b).await;
@@ -2703,6 +2705,8 @@ async fn applications_commands_and_interactions() {
     assert!(r["location"].as_str().unwrap().contains(&gid));
     let gc = gbot.wait("GUILD_CREATE").await;
     assert_eq!(gc["id"], json!(gid));
+    let ic = ga.wait("INTEGRATION_CREATE").await;
+    assert_eq!((ic["guild_id"].clone(), ic["application"]["id"].clone()), (json!(gid), json!(app_id)), "{ic}");
     let (_, roles) = s.get(&format!("/guilds/{gid}/roles"), &a).await;
     assert!(roles.as_array().unwrap().iter().any(|r| r["managed"] == true && r["tags"]["bot_id"] == json!(app["bot"]["id"])), "{roles}");
     let (_, ints) = s.get(&format!("/guilds/{gid}/integrations"), &a).await;
@@ -2844,6 +2848,8 @@ async fn applications_commands_and_interactions() {
         .await
         .unwrap();
     let bearer = format!("Bearer {}", tokres["access_token"].as_str().unwrap());
+    let tc = gb.wait("OAUTH2_TOKEN_CREATE").await;
+    assert_eq!(tc["application"]["id"], json!(app_id), "{tc}");
     let (st, me) = s.get("/users/@me", &bearer).await;
     assert_eq!((st, me["id"].clone()), (StatusCode::OK, json!(b_id)), "{me}");
     assert!(me.get("email").is_none());
@@ -2863,6 +2869,73 @@ async fn applications_commands_and_interactions() {
     assert_eq!(st, 204);
     let gone = gbot.wait("GUILD_DELETE").await;
     assert_eq!(gone["id"], json!(gid));
+    let id = ga.wait("INTEGRATION_DELETE").await;
+    assert_eq!((id["guild_id"].clone(), id["application_id"].clone()), (json!(gid), json!(app_id)));
     let (_, idx) = s.get(&format!("/guilds/{gid}/application-command-index"), &b).await;
     assert_eq!(idx["applications"], json!([]), "{idx}");
+}
+
+#[tokio::test]
+async fn session_list_and_gateway_rate_limits() {
+    let Some(s) = server_with(|c| {
+        c.gateway.full_member_request_secs = 60;
+        c.gateway.resume_timeout_secs = 1;
+    }).await else { return };
+    let (a, _) = s.user("sessions").await;
+    let (gid, _) = s.guild(&a).await;
+
+    let mut g1 = Gw::connect(&s, "v=9").await;
+    let r1 = g1.identify(&a, MODERN_CAPS).await;
+    let sid1 = r1["session_id"].as_str().unwrap().to_string();
+    let first = g1.wait("SESSIONS_REPLACE").await;
+    assert_eq!(first.as_array().unwrap().len(), 1, "{first}");
+    assert_eq!(first[0]["session_id"], json!(sid1));
+
+    // A second session: both see the list, with the combined "all" entry first.
+    let mut g2 = Gw::connect(&s, "v=9").await;
+    let r2 = g2.identify(&a, MODERN_CAPS).await;
+    let sid2 = r2["session_id"].as_str().unwrap().to_string();
+    let list = g1.wait("SESSIONS_REPLACE").await;
+    let ids: Vec<&str> = list.as_array().unwrap().iter().map(|x| x["session_id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), 3, "{list}");
+    assert_eq!(ids[0], "all");
+    assert!(ids.contains(&sid1.as_str()) && ids.contains(&sid2.as_str()));
+    assert_eq!(list[1]["client_info"]["os"], "linux");
+
+    // One session going idle shows on the other.
+    g2.send(json!({"op": 3, "d": {"status": "idle", "since": 0, "activities": [], "afk": true}})).await;
+    let list = loop {
+        let l = g1.wait("SESSIONS_REPLACE").await;
+        if l.as_array().unwrap().iter().any(|x| x["session_id"] == json!(sid2) && x["status"] == "idle") {
+            break l;
+        }
+    };
+    assert_eq!(list.as_array().unwrap().len(), 3);
+
+    // Closing it leaves one session.
+    g2.ws.close(None).await.ok();
+    drop(g2);
+    // Once it can no longer be resumed, the list shrinks back to one.
+    let list = loop {
+        let l = tokio::time::timeout(Duration::from_secs(15), g1.wait("SESSIONS_REPLACE")).await.expect("list after close");
+        if l.as_array().unwrap().len() == 1 {
+            break l;
+        }
+    };
+    assert_eq!(list[0]["session_id"], json!(sid1));
+
+    // Asking for the whole member list twice: the second is rate limited.
+    g1.send(json!({"op": 8, "d": {"guild_id": [gid], "query": "", "limit": 0, "nonce": "first"}})).await;
+    let chunk = g1.wait("GUILD_MEMBERS_CHUNK").await;
+    assert_eq!(chunk["nonce"], "first");
+    g1.send(json!({"op": 8, "d": {"guild_id": [gid], "query": "", "limit": 0, "nonce": "second"}})).await;
+    let rl = g1.wait("RATE_LIMITED").await;
+    assert_eq!(rl["opcode"], 8);
+    assert_eq!(rl["meta"]["guild_id"], json!(gid));
+    assert_eq!(rl["meta"]["nonce"], "second");
+    assert!(rl["retry_after"].as_f64().unwrap() > 50.0, "{rl}");
+    // Searching by name is not limited.
+    g1.send(json!({"op": 8, "d": {"guild_id": [gid], "query": "sess", "limit": 10, "nonce": "third"}})).await;
+    let chunk = g1.wait("GUILD_MEMBERS_CHUNK").await;
+    assert_eq!(chunk["nonce"], "third");
 }

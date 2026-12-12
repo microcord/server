@@ -30,6 +30,7 @@ heartbeat_interval_ms = 41250
 resume_buffer = 1024                   # events kept per session for RESUME
 resume_timeout_secs = 180              # how long a dropped session stays resumable
 identify_timeout_secs = 30
+full_member_request_secs = 30           # opcode 8 for a whole guild: once per this per session, else RATE_LIMITED
 
 [cdn]
 bind = "0.0.0.0:8082"

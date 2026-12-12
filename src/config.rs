@@ -128,6 +128,9 @@ pub struct GatewayConfig {
     pub max_large_threshold: u32,
     /// Seconds a connection may stay open without identifying.
     pub identify_timeout_secs: u64,
+    /// A session may ask for a guild's whole member list (opcode 8, empty query) once
+    /// per this many seconds; sooner requests get RATE_LIMITED.
+    pub full_member_request_secs: u64,
 }
 
 impl Default for GatewayConfig {
@@ -140,6 +143,7 @@ impl Default for GatewayConfig {
             resume_timeout_secs: 180,
             max_large_threshold: 250,
             identify_timeout_secs: 30,
+            full_member_request_secs: 30,
         }
     }
 }

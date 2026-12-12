@@ -571,17 +571,26 @@ async fn guild_integrations(AxState(state): AxState<State>, Auth(me): Auth, Path
     let mut out = vec![];
     for (aid, installer, scopes) in rows {
         let Some(a) = app(&state, aid).await? else { continue };
-        let bot = bot_of(&state, &a).await?;
-        let user = crate::db::user(&state.db, installer).await?;
-        out.push(json!({
-            "id": aid.to_string(), "name": a.name, "type": "discord", "enabled": true,
-            "account": {"id": a.bot_user_id.unwrap_or(a.id).to_string(), "name": a.name},
-            "application": a.partial_json(bot.as_ref()),
-            "scopes": scopes,
-            "user": user.map(|u| u.public_json()),
-        }));
+        out.push(integration_json(&state, &a, installer, &scopes).await?);
     }
     Ok(Json(Value::Array(out)))
+}
+
+/// An installed app as an integration object.
+async fn integration_json(state: &State, a: &AppRow, installer: i64, scopes: &[String]) -> ApiResult<Value> {
+    let bot = bot_of(state, a).await?;
+    let user = crate::db::user(&state.db, installer).await?;
+    Ok(json!({
+        "id": a.id.to_string(), "name": a.name, "type": "discord", "enabled": true,
+        "account": {"id": a.bot_user_id.unwrap_or(a.id).to_string(), "name": a.name},
+        "application": a.partial_json(bot.as_ref()),
+        "scopes": scopes,
+        "user": user.map(|u| u.public_json()),
+    }))
+}
+
+fn integration_deleted(state: &State, gid: i64, app_id: i64) {
+    state.dispatch_guild(gid, "INTEGRATION_DELETE", json!({"id": app_id.to_string(), "guild_id": gid.to_string(), "application_id": app_id.to_string()}));
 }
 
 async fn delete_integration(AxState(state): AxState<State>, Auth(me): Auth, Path((guild_id, integration_id)): Path<(String, String)>) -> ApiResult<Response> {
@@ -598,6 +607,7 @@ async fn delete_integration(AxState(state): AxState<State>, Auth(me): Auth, Path
         Some(bot) if crate::db::member(&state.db, g.id, bot.id).await?.is_some() => super::guilds::remove_member(&state, g.id, &bot).await?,
         _ => {
             sqlx::query("DELETE FROM application_installs WHERE application_id = $1 AND kind = 0 AND target_id = $2").bind(a.id).bind(g.id).execute(&state.db).await?;
+            integration_deleted(&state, g.id, a.id);
             state.dispatch_guild(g.id, "GUILD_INTEGRATIONS_UPDATE", json!({"guild_id": g.id.to_string()}));
             index_changed(&state, Some(g.id));
         }
@@ -648,6 +658,7 @@ pub async fn on_bot_removed(state: &State, gid: i64, bot_id: i64) -> ApiResult<(
         for r in roles {
             state.dispatch_guild(gid, "GUILD_ROLE_DELETE", json!({"guild_id": gid.to_string(), "role_id": r.to_string()}));
         }
+        integration_deleted(state, gid, a.id);
         state.dispatch_guild(gid, "GUILD_INTEGRATIONS_UPDATE", json!({"guild_id": gid.to_string()}));
         index_changed(state, Some(gid));
     }
@@ -825,6 +836,9 @@ async fn authorize(AxState(state): AxState<State>, Auth(me): Auth, Query(q): Que
         .await?;
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM application_installs WHERE application_id = $1 AND kind = 0").bind(a.id).fetch_one(&state.db).await?;
         sqlx::query("UPDATE applications SET settings = jsonb_set(settings, '{guild_count}', to_jsonb($2::bigint)) WHERE id = $1").bind(a.id).bind(count).execute(&state.db).await?;
+        let mut integ = integration_json(&state, &a, me.id, &scopes).await?;
+        integ["guild_id"] = json!(g.id.to_string());
+        state.dispatch_guild(g.id, "INTEGRATION_CREATE", integ);
         state.dispatch_guild(g.id, "GUILD_INTEGRATIONS_UPDATE", json!({"guild_id": g.id.to_string()}));
         index_changed(&state, Some(g.id));
         extra.push(("guild_id", g.id.to_string()));
