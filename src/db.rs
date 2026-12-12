@@ -1,0 +1,261 @@
+//! Data access. Plain runtime queries so the crate builds without a database.
+
+use std::collections::HashMap;
+
+use sqlx::PgPool;
+
+use crate::models::*;
+use crate::permissions::{self, RolePerm};
+
+pub async fn user(db: &PgPool, id: i64) -> sqlx::Result<Option<UserRow>> {
+    sqlx::query_as::<_, UserRow>(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn users(db: &PgPool, ids: &[i64]) -> sqlx::Result<HashMap<i64, UserRow>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query_as::<_, UserRow>(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = ANY($1)"))
+        .bind(ids)
+        .fetch_all(db)
+        .await?;
+    Ok(rows.into_iter().map(|u| (u.id, u)).collect())
+}
+
+/// Finds a user by email or username, with the password hash.
+pub async fn user_for_login(db: &PgPool, login: &str) -> sqlx::Result<Option<(UserRow, Option<String>)>> {
+    let row = sqlx::query_as::<_, UserRow>(&format!(
+        "SELECT {USER_COLUMNS} FROM users WHERE (lower(email) = lower($1) OR (lower(username) = lower($1) AND discriminator = 0)) AND NOT deleted LIMIT 1"
+    ))
+    .bind(login)
+    .fetch_optional(db)
+    .await?;
+    match row {
+        None => Ok(None),
+        Some(u) => {
+            let hash: Option<String> = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                .bind(u.id)
+                .fetch_one(db)
+                .await?;
+            Ok(Some((u, hash)))
+        }
+    }
+}
+
+pub async fn username_taken(db: &PgPool, username: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE lower(username) = lower($1) AND discriminator = 0)")
+        .bind(username)
+        .fetch_one(db)
+        .await
+}
+
+pub async fn email_taken(db: &PgPool, email: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE lower(email) = lower($1))")
+        .bind(email)
+        .fetch_one(db)
+        .await
+}
+
+pub async fn guild(db: &PgPool, id: i64) -> sqlx::Result<Option<GuildRow>> {
+    sqlx::query_as::<_, GuildRow>("SELECT * FROM guilds WHERE id = $1").bind(id).fetch_optional(db).await
+}
+
+pub async fn guild_ids_for_user(db: &PgPool, user_id: i64) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar("SELECT guild_id FROM members WHERE user_id = $1 ORDER BY joined_at")
+        .bind(user_id)
+        .fetch_all(db)
+        .await
+}
+
+pub async fn guilds_for_user(db: &PgPool, user_id: i64) -> sqlx::Result<Vec<GuildRow>> {
+    sqlx::query_as::<_, GuildRow>(
+        "SELECT g.* FROM guilds g JOIN members m ON m.guild_id = g.id WHERE m.user_id = $1 ORDER BY m.joined_at",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn guild_count_for_user(db: &PgPool, user_id: i64) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM members WHERE user_id = $1").bind(user_id).fetch_one(db).await
+}
+
+pub async fn roles(db: &PgPool, guild_id: i64) -> sqlx::Result<Vec<RoleRow>> {
+    sqlx::query_as::<_, RoleRow>("SELECT * FROM roles WHERE guild_id = $1 ORDER BY position, id")
+        .bind(guild_id)
+        .fetch_all(db)
+        .await
+}
+
+pub async fn role(db: &PgPool, guild_id: i64, role_id: i64) -> sqlx::Result<Option<RoleRow>> {
+    sqlx::query_as::<_, RoleRow>("SELECT * FROM roles WHERE guild_id = $1 AND id = $2")
+        .bind(guild_id)
+        .bind(role_id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn channels(db: &PgPool, guild_id: i64) -> sqlx::Result<Vec<ChannelRow>> {
+    sqlx::query_as::<_, ChannelRow>(&format!(
+        "SELECT {CHANNEL_COLUMNS} FROM channels WHERE guild_id = $1 ORDER BY position, id"
+    ))
+    .bind(guild_id)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn channel(db: &PgPool, id: i64) -> sqlx::Result<Option<ChannelRow>> {
+    sqlx::query_as::<_, ChannelRow>(&format!("SELECT {CHANNEL_COLUMNS} FROM channels WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn channel_count(db: &PgPool, guild_id: i64) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM channels WHERE guild_id = $1").bind(guild_id).fetch_one(db).await
+}
+
+pub async fn private_channels(db: &PgPool, user_id: i64) -> sqlx::Result<Vec<ChannelRow>> {
+    sqlx::query_as::<_, ChannelRow>(&format!(
+        "SELECT {CHANNEL_COLUMNS} FROM channels WHERE id IN (SELECT channel_id FROM channel_recipients WHERE user_id = $1) ORDER BY last_message_id DESC NULLS LAST"
+    ))
+    .bind(user_id)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn recipients(db: &PgPool, channel_id: i64) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar("SELECT user_id FROM channel_recipients WHERE channel_id = $1")
+        .bind(channel_id)
+        .fetch_all(db)
+        .await
+}
+
+pub async fn member(db: &PgPool, guild_id: i64, user_id: i64) -> sqlx::Result<Option<MemberRow>> {
+    sqlx::query_as::<_, MemberRow>(&format!(
+        "SELECT {MEMBER_COLUMNS} FROM members WHERE guild_id = $1 AND user_id = $2"
+    ))
+    .bind(guild_id)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn members(db: &PgPool, guild_id: i64, after: i64, limit: i64) -> sqlx::Result<Vec<MemberRow>> {
+    sqlx::query_as::<_, MemberRow>(&format!(
+        "SELECT {MEMBER_COLUMNS} FROM members WHERE guild_id = $1 AND user_id > $2 ORDER BY user_id LIMIT $3"
+    ))
+    .bind(guild_id)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn members_by_ids(db: &PgPool, guild_id: i64, user_ids: &[i64]) -> sqlx::Result<Vec<MemberRow>> {
+    sqlx::query_as::<_, MemberRow>(&format!(
+        "SELECT {MEMBER_COLUMNS} FROM members WHERE guild_id = $1 AND user_id = ANY($2)"
+    ))
+    .bind(guild_id)
+    .bind(user_ids)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn member_count(db: &PgPool, guild_id: i64) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM members WHERE guild_id = $1").bind(guild_id).fetch_one(db).await
+}
+
+pub async fn member_ids(db: &PgPool, guild_id: i64) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar("SELECT user_id FROM members WHERE guild_id = $1").bind(guild_id).fetch_all(db).await
+}
+
+pub async fn bump_guild_version(db: &PgPool, guild_id: i64) -> sqlx::Result<()> {
+    sqlx::query("UPDATE guilds SET version = version + 1 WHERE id = $1").bind(guild_id).execute(db).await?;
+    Ok(())
+}
+
+/// Everything needed to compute a member's permissions in a guild.
+pub struct PermContext {
+    pub guild_id: i64,
+    pub owner_id: i64,
+    pub user_id: i64,
+    pub roles: Vec<RolePerm>,
+    pub member_roles: Vec<i64>,
+}
+
+impl PermContext {
+    pub fn base(&self) -> u64 {
+        permissions::base_permissions(self.guild_id, self.owner_id, self.user_id, &self.roles, &self.member_roles)
+    }
+
+    pub fn channel(&self, ch: &ChannelRow) -> u64 {
+        permissions::channel_permissions(self.base(), self.guild_id, self.user_id, &self.member_roles, ch.overwrites())
+    }
+
+    pub fn has(&self, perm: u64) -> bool {
+        self.base() & perm == perm
+    }
+
+    /// Highest role position of the member (owner counts as above everything).
+    pub fn top_position(&self, all_roles: &[RoleRow]) -> i32 {
+        if self.user_id == self.owner_id {
+            return i32::MAX;
+        }
+        all_roles
+            .iter()
+            .filter(|r| self.member_roles.contains(&r.id))
+            .map(|r| r.position)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Returns `None` when the user is not a member of the guild.
+pub async fn perm_context(db: &PgPool, guild_id: i64, user_id: i64) -> sqlx::Result<Option<PermContext>> {
+    let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = $1")
+        .bind(guild_id)
+        .fetch_optional(db)
+        .await?;
+    let Some(owner_id) = owner else { return Ok(None) };
+    let member_roles: Option<Vec<i64>> =
+        sqlx::query_scalar("SELECT roles FROM members WHERE guild_id = $1 AND user_id = $2")
+            .bind(guild_id)
+            .bind(user_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(member_roles) = member_roles else { return Ok(None) };
+    let roles: Vec<(i64, i64)> = sqlx::query_as("SELECT id, permissions FROM roles WHERE guild_id = $1")
+        .bind(guild_id)
+        .fetch_all(db)
+        .await?;
+    Ok(Some(PermContext {
+        guild_id,
+        owner_id,
+        user_id,
+        roles: roles.into_iter().map(|(id, p)| RolePerm { id, permissions: p as u64 }).collect(),
+        member_roles,
+    }))
+}
+
+pub async fn invite(db: &PgPool, code: &str) -> sqlx::Result<Option<InviteRow>> {
+    sqlx::query_as::<_, InviteRow>("SELECT * FROM invites WHERE code = $1").bind(code).fetch_optional(db).await
+}
+
+pub async fn is_banned(db: &PgPool, guild_id: i64, user_id: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bans WHERE guild_id = $1 AND user_id = $2)")
+        .bind(guild_id)
+        .bind(user_id)
+        .fetch_one(db)
+        .await
+}
+
+pub async fn read_states(db: &PgPool, user_id: i64) -> sqlx::Result<Vec<(i64, i64, i32, Option<chrono::DateTime<chrono::Utc>>)>> {
+    sqlx::query_as("SELECT channel_id, last_message_id, mention_count, last_pin_timestamp FROM read_states WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_all(db)
+        .await
+}

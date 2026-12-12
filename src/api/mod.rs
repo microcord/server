@@ -1,0 +1,234 @@
+//! REST API.
+
+pub mod auth;
+pub mod channels;
+pub mod guilds;
+pub mod invites;
+pub mod misc;
+pub mod users;
+
+use std::time::Duration;
+
+use axum::extract::{FromRequestParts, MatchedPath, Request, State as AxState};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use serde_json::json;
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
+
+use crate::error::ApiError;
+use crate::models::UserRow;
+use crate::state::State;
+
+/// The logged-in user, from the `Authorization` header.
+pub struct Auth(pub UserRow);
+
+impl FromRequestParts<State> for Auth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &State) -> Result<Self, Self::Rejection> {
+        let header = parts
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .ok_or(ApiError::Unauthorized)?;
+        let user = authenticate(state, header).await?.ok_or(ApiError::Unauthorized)?;
+        Ok(Auth(user))
+    }
+}
+
+/// Resolves a token to an active user.
+pub async fn authenticate(state: &State, token: &str) -> Result<Option<UserRow>, ApiError> {
+    let Some(claims) = crate::auth::verify_token(&state.cfg.security.token_secret, token) else {
+        return Ok(None);
+    };
+    let Some(user) = crate::db::user(&state.db, claims.user_id).await? else {
+        return Ok(None);
+    };
+    if user.disabled || user.deleted || claims.issued_at < user.tokens_valid_after.timestamp() {
+        return Ok(None);
+    }
+    Ok(Some(user))
+}
+
+/// Parses a snowflake path or query value, mapping junk to a form error like Discord.
+pub fn parse_id(field: &str, s: &str) -> Result<i64, ApiError> {
+    s.parse::<i64>()
+        .ok()
+        .filter(|v| *v >= 0)
+        .ok_or_else(|| ApiError::field(field, "NUMBER_TYPE_COERCE", format!("Value \"{s}\" is not snowflake.")))
+}
+
+fn routes() -> Router<State> {
+    Router::new()
+        .merge(auth::routes())
+        .merge(users::routes())
+        .merge(guilds::routes())
+        .merge(channels::routes())
+        .merge(invites::routes())
+        .merge(misc::routes())
+}
+
+pub fn router(state: State) -> Router {
+    let cfg = &state.cfg.api;
+    let mut app: Router<State> = Router::new();
+    for v in &cfg.versions {
+        app = app.nest(&format!("/api/v{v}"), routes());
+    }
+    app = app.nest("/api", routes());
+
+    let cors = {
+        let origin = if cfg.cors_origins.iter().any(|o| o == "*") {
+            AllowOrigin::mirror_request()
+        } else {
+            AllowOrigin::list(cfg.cors_origins.iter().filter_map(|o| o.parse::<HeaderValue>().ok()))
+        };
+        CorsLayer::new()
+            .allow_origin(origin)
+            .allow_methods(AllowMethods::mirror_request())
+            .allow_headers(AllowHeaders::mirror_request())
+            .allow_credentials(true)
+            .max_age(Duration::from_secs(600))
+            .expose_headers([
+                "x-ratelimit-limit".parse().unwrap(),
+                "x-ratelimit-remaining".parse().unwrap(),
+                "x-ratelimit-reset".parse().unwrap(),
+                "x-ratelimit-reset-after".parse().unwrap(),
+                "x-ratelimit-bucket".parse().unwrap(),
+                "x-ratelimit-scope".parse().unwrap(),
+                "retry-after".parse().unwrap(),
+            ])
+    };
+
+    app.fallback(fallback)
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
+        .layer(middleware::from_fn_with_state(state.clone(), log_errors))
+        .layer(cors)
+        .with_state(state)
+}
+
+async fn fallback(AxState(state): AxState<State>, method: Method, uri: axum::http::Uri) -> Response {
+    let path = uri.path();
+    if let Some(rest) = path.strip_prefix("/api/v") {
+        let ver: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(v) = ver.parse::<u8>() {
+            if !state.cfg.api.versions.contains(&v) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"message": format!("Invalid API version: {v}"), "code": 50041})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    if state.cfg.api.stub_unknown_routes && path.starts_with("/api") {
+        return if method == Method::GET { Json(json!([])).into_response() } else { StatusCode::NO_CONTENT.into_response() };
+    }
+    ApiError::NotFound.into_response()
+}
+
+/// Strips `/api` and `/api/vN` so buckets are shared across versions.
+fn route_template(path: &str) -> &str {
+    let p = path.strip_prefix("/api").unwrap_or(path);
+    if let Some(rest) = p.strip_prefix("/v") {
+        if let Some(i) = rest.find('/') {
+            if rest[..i].chars().all(|c| c.is_ascii_digit()) {
+                return &rest[i..];
+            }
+        }
+    }
+    p
+}
+
+/// The "major parameter" Discord scopes buckets by (channel, guild or webhook ID).
+fn major_param(path: &str) -> &str {
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    while let Some(s) = segs.next() {
+        if s == "channels" || s == "guilds" || s == "webhooks" {
+            return segs.next().unwrap_or("");
+        }
+    }
+    ""
+}
+
+async fn rate_limit(AxState(state): AxState<State>, req: Request, next: Next) -> Response {
+    let rl = &state.cfg.rate_limits;
+    if !rl.enabled || req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    let template = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| route_template(m.as_str()).to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let key = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|t| crate::auth::verify_token(&state.cfg.security.token_secret, t))
+        .map(|c| c.user_id.to_string())
+        .or_else(|| {
+            req.headers()
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.split(',').next().unwrap_or("").trim().to_string())
+        })
+        .unwrap_or_else(|| "anon".into());
+
+    if let Err(retry) = state.ratelimit.check("global", &key, rl.global_per_second, Duration::from_secs(1)) {
+        return ApiError::RateLimited { retry_after: retry, global: true }.into_response();
+    }
+
+    let is_message_send = req.method() == Method::POST && template == "/channels/{channel_id}/messages";
+    let (limit, window) = if is_message_send {
+        (rl.message_limit, Duration::from_millis(rl.message_window_ms))
+    } else {
+        (rl.default_limit, Duration::from_millis(rl.default_window_ms))
+    };
+    let bucket = format!("{} {} {}", req.method(), template, major_param(req.uri().path()));
+    match state.ratelimit.check(&bucket, &key, limit, window) {
+        Err(retry) => ApiError::RateLimited { retry_after: retry, global: false }.into_response(),
+        Ok(info) => {
+            let mut res = next.run(req).await;
+            let h = res.headers_mut();
+            let reset = crate::ratelimit::unix_now_f64() + info.reset_after;
+            h.insert("x-ratelimit-limit", info.limit.into());
+            h.insert("x-ratelimit-remaining", info.remaining.into());
+            h.insert("x-ratelimit-reset", format!("{reset:.3}").parse().unwrap());
+            h.insert("x-ratelimit-reset-after", format!("{:.3}", info.reset_after).parse().unwrap());
+            h.insert("x-ratelimit-bucket", info.bucket.parse().unwrap());
+            res
+        }
+    }
+}
+
+async fn log_errors(AxState(state): AxState<State>, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let res = next.run(req).await;
+    let status = res.status();
+    if state.cfg.api.log_unhandled_routes && (status == StatusCode::NOT_FOUND || status.is_server_error()) {
+        tracing::warn!(target: "dcb::compat", %method, %path, status = status.as_u16(), "route answered with an error");
+    }
+    res
+}
+
+/// 204 No Content.
+pub fn no_content() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn templates_and_major() {
+        assert_eq!(route_template("/api/v9/channels/{channel_id}/messages"), "/channels/{channel_id}/messages");
+        assert_eq!(route_template("/api/users/@me"), "/users/@me");
+        assert_eq!(major_param("/api/v9/channels/123/messages"), "123");
+        assert_eq!(major_param("/api/v9/users/@me"), "");
+    }
+}

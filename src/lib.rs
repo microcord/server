@@ -1,0 +1,17 @@
+//! dcb: a scalable, configurable backend compatible with Discord clients.
+
+pub mod api;
+pub mod auth;
+pub mod bus;
+pub mod cdn;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod gateway;
+pub mod models;
+pub mod permissions;
+pub mod ratelimit;
+pub mod snowflake;
+pub mod state;
+pub mod store;
+pub mod views;

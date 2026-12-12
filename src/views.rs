@@ -1,0 +1,120 @@
+//! Builds composite objects shared by the REST API and the gateway.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{json, Value};
+
+use crate::error::ApiResult;
+use crate::models::{GuildRow, MessageRow, UserRow};
+use crate::state::State;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GuildView {
+    /// Client state v2: guild fields go in `properties`.
+    pub client_state_v2: bool,
+    /// Members carry `user_id`; user objects are collected separately.
+    pub dedupe_users: bool,
+}
+
+/// The guild object sent in READY and GUILD_CREATE for one viewer.
+/// Returns the guild, the viewer's members list (for `merged_members`) and the users referenced.
+pub async fn gateway_guild(
+    state: &State,
+    g: &GuildRow,
+    viewer: i64,
+    view: GuildView,
+) -> ApiResult<(Value, Vec<Value>, HashSet<i64>)> {
+    let db = &state.db;
+    let roles = crate::db::roles(db, g.id).await?;
+    let channels = crate::db::channels(db, g.id).await?;
+    let member_count = crate::db::member_count(db, g.id).await?;
+    let me = crate::db::member(db, g.id, viewer).await?;
+
+    let mut users = HashSet::new();
+    let mut members = Vec::new();
+    let joined_at = me.as_ref().map(|m| crate::models::ts(&m.joined_at));
+    if let Some(m) = &me {
+        users.insert(m.user_id);
+        if view.dedupe_users {
+            members.push(m.json(None));
+        } else {
+            let u = crate::db::user(db, viewer).await?;
+            members.push(m.json(u.as_ref()));
+        }
+    }
+
+    let channels_json: Vec<Value> = channels.iter().map(|c| c.json(false)).collect();
+    let roles_json: Vec<Value> = roles.iter().map(|r| r.json()).collect();
+    let props = g.properties_json(&state.cfg.features.guild_features);
+
+    let mut v = json!({
+        "id": g.id.to_string(),
+        "joined_at": joined_at,
+        "large": member_count > 250,
+        "lazy": true,
+        "member_count": member_count,
+        "premium_subscription_count": 0,
+        "channels": channels_json,
+        "threads": [],
+        "roles": roles_json,
+        "emojis": [],
+        "stickers": [],
+        "stage_instances": [],
+        "guild_scheduled_events": [],
+        "activity_instances": [],
+        "voice_states": [],
+        "presences": [],
+        "application_command_counts": {},
+        "data_mode": "full",
+        "version": g.version,
+    });
+    if view.client_state_v2 {
+        v["properties"] = props;
+    } else {
+        for (k, val) in props.as_object().unwrap() {
+            if k != "id" {
+                v[k] = val.clone();
+            }
+        }
+        v["soundboard_sounds"] = json!([]);
+    }
+    if !view.dedupe_users {
+        v["members"] = Value::Array(members.clone());
+    }
+    Ok((v, members, users))
+}
+
+/// Users needed to render a batch of messages.
+pub async fn message_users(state: &State, msgs: &[MessageRow]) -> ApiResult<HashMap<i64, UserRow>> {
+    let mut ids: Vec<i64> = msgs.iter().map(|m| m.author_id).collect();
+    for m in msgs {
+        ids.extend_from_slice(&m.mentions);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(crate::db::users(&state.db, &ids).await?)
+}
+
+/// Renders messages, adding `referenced_message` for replies.
+pub async fn messages_json(state: &State, msgs: &[MessageRow]) -> ApiResult<Vec<Value>> {
+    let users = message_users(state, msgs).await?;
+    let mut out = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        let mut v = m.json(&users);
+        if m.kind == 19 {
+            v["referenced_message"] = referenced(state, m).await?;
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+async fn referenced(state: &State, m: &MessageRow) -> ApiResult<Value> {
+    let Some(r) = &m.message_reference else { return Ok(Value::Null) };
+    let Some(mid) = r.0.get("message_id").and_then(|v| v.as_str()).and_then(|s| s.parse::<i64>().ok()) else {
+        return Ok(Value::Null);
+    };
+    let Some(refd) = state.messages.get(m.channel_id, mid).await? else { return Ok(Value::Null) };
+    let users = message_users(state, std::slice::from_ref(&refd)).await?;
+    Ok(refd.json(&users))
+}

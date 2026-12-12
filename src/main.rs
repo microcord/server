@@ -1,0 +1,107 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+
+use dcb::config::Config;
+use dcb::state::AppState;
+
+#[derive(Parser)]
+#[command(name = "dcb", version, about = "A scalable, configurable backend compatible with Discord clients")]
+struct Args {
+    /// Path to a TOML config file. Environment variables (DCB__SECTION__KEY) override it.
+    #[arg(short, long, env = "DCB_CONFIG")]
+    config: Option<PathBuf>,
+    /// Only run these roles (comma separated: api,gateway,cdn), overriding the config.
+    #[arg(long, value_delimiter = ',')]
+    roles: Option<Vec<String>>,
+    /// Print the effective config (secrets hidden) and exit.
+    #[arg(long)]
+    print_config: bool,
+    /// Run database migrations and exit.
+    #[arg(long)]
+    migrate_only: bool,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn")))
+        .init();
+    let args = Args::parse();
+    let mut cfg = Config::load(args.config.as_deref())?;
+    if let Some(r) = args.roles {
+        cfg.roles = r;
+        cfg.validate()?;
+    }
+    if args.print_config {
+        let mut shown = cfg.clone();
+        shown.security.token_secret = "<hidden>".into();
+        println!("{}", toml::to_string_pretty(&shown)?);
+        return Ok(());
+    }
+
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(cfg.database.max_connections)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&cfg.database.url)
+        .await
+        .with_context(|| "connecting to the database (database.url)")?;
+    if cfg.database.migrate || args.migrate_only {
+        sqlx::migrate!("./migrations").run(&db).await.context("running migrations")?;
+        tracing::info!("database migrations are up to date");
+    }
+    if args.migrate_only {
+        return Ok(());
+    }
+
+    let state = Arc::new(AppState::new(cfg.clone(), db)?);
+    let mut tasks = tokio::task::JoinSet::new();
+
+    // Housekeeping: drop idle rate limit buckets.
+    {
+        let state = state.clone();
+        tasks.spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                t.tick().await;
+                state.ratelimit.sweep(Duration::from_secs(600));
+            }
+        });
+    }
+
+    if cfg.has_role("api") {
+        let app = dcb::api::router(state.clone());
+        let listener = tokio::net::TcpListener::bind(&cfg.api.bind).await.with_context(|| format!("binding api to {}", cfg.api.bind))?;
+        tracing::info!("api listening on {} (public {})", cfg.api.bind, cfg.api.public_url);
+        tasks.spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        });
+    }
+    if cfg.has_role("gateway") {
+        let app = dcb::gateway::router(state.clone());
+        let listener =
+            tokio::net::TcpListener::bind(&cfg.gateway.bind).await.with_context(|| format!("binding gateway to {}", cfg.gateway.bind))?;
+        tracing::info!("gateway listening on {} (public {})", cfg.gateway.bind, cfg.gateway.public_url);
+        tasks.spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+    }
+    if cfg.has_role("cdn") {
+        let app = dcb::cdn::router(state.clone());
+        let listener = tokio::net::TcpListener::bind(&cfg.cdn.bind).await.with_context(|| format!("binding cdn to {}", cfg.cdn.bind))?;
+        tracing::info!("cdn listening on {} (public {})", cfg.cdn.bind, cfg.cdn.public_url);
+        tasks.spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+    }
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+        r = tasks.join_next() => if let Some(Err(e)) = r { anyhow::bail!("a server task failed: {e}") },
+    }
+    Ok(())
+}

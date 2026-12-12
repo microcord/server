@@ -1,0 +1,791 @@
+//! WebSocket gateway: hello, identify, READY, heartbeats, resume, event fan-out,
+//! presence, member requests and lazy member lists.
+
+pub mod compress;
+pub mod etf;
+pub mod memberlist;
+pub mod presence;
+pub mod ready;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State as AxState};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use dashmap::DashMap;
+use futures::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc, Notify};
+
+use crate::bus::{Event, Target};
+use crate::state::State;
+use compress::Compressor;
+use presence::Presences;
+use ready::Caps;
+
+pub mod op {
+    pub const DISPATCH: u64 = 0;
+    pub const HEARTBEAT: u64 = 1;
+    pub const IDENTIFY: u64 = 2;
+    pub const PRESENCE_UPDATE: u64 = 3;
+    pub const VOICE_STATE_UPDATE: u64 = 4;
+    pub const RESUME: u64 = 6;
+    pub const RECONNECT: u64 = 7;
+    pub const REQUEST_GUILD_MEMBERS: u64 = 8;
+    pub const INVALID_SESSION: u64 = 9;
+    pub const HELLO: u64 = 10;
+    pub const HEARTBEAT_ACK: u64 = 11;
+    pub const GUILD_SUBSCRIPTIONS: u64 = 14;
+    pub const GUILD_SUBSCRIPTIONS_BULK: u64 = 37;
+}
+
+pub mod close {
+    pub const UNKNOWN_ERROR: u16 = 4000;
+    pub const DECODE_ERROR: u16 = 4002;
+    pub const NOT_AUTHENTICATED: u16 = 4003;
+    pub const AUTHENTICATION_FAILED: u16 = 4004;
+    pub const ALREADY_AUTHENTICATED: u16 = 4005;
+    pub const SESSION_TIMED_OUT: u16 = 4009;
+    pub const INVALID_API_VERSION: u16 = 4012;
+}
+
+/// Gateway-wide state: live sessions and presences.
+#[derive(Default)]
+pub struct Hub {
+    pub sessions: DashMap<String, Arc<Session>>,
+    pub presences: Presences,
+}
+
+impl Hub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// What the writer task sends to the socket.
+enum Out {
+    Dispatch { seq: u64, t: Arc<str>, d: Arc<Value> },
+    Op(Value),
+    Close(u16, &'static str),
+}
+
+struct Buffered {
+    seq: u64,
+    t: Arc<str>,
+    d: Arc<Value>,
+}
+
+struct Inner {
+    seq: u64,
+    buffer: VecDeque<Buffered>,
+    out: Option<(u64, mpsc::UnboundedSender<Out>)>,
+    detached_at: Option<Instant>,
+}
+
+/// Per-session routing state, used by the event pump.
+struct Routing {
+    guilds: HashSet<i64>,
+    friends: HashSet<i64>,
+    visible: HashMap<i64, bool>,
+    /// guild -> channel -> requested ranges (lazy member list).
+    lists: HashMap<i64, HashMap<i64, Vec<(usize, usize)>>>,
+}
+
+pub struct Session {
+    pub id: String,
+    pub user_id: i64,
+    pub caps: Caps,
+    inner: tokio::sync::Mutex<Inner>,
+    routing: StdMutex<Routing>,
+    closed: AtomicBool,
+    close_notify: Notify,
+}
+
+impl Session {
+    fn new(id: String, user_id: i64, caps: Caps) -> Self {
+        Self {
+            id,
+            user_id,
+            caps,
+            inner: tokio::sync::Mutex::new(Inner { seq: 0, buffer: VecDeque::new(), out: None, detached_at: None }),
+            routing: StdMutex::new(Routing { guilds: HashSet::new(), friends: HashSet::new(), visible: HashMap::new(), lists: HashMap::new() }),
+            closed: AtomicBool::new(false),
+            close_notify: Notify::new(),
+        }
+    }
+
+    async fn attach(&self, conn: u64, tx: mpsc::UnboundedSender<Out>) {
+        let mut i = self.inner.lock().await;
+        if let Some((_, old)) = i.out.take() {
+            let _ = old.send(Out::Close(close::UNKNOWN_ERROR, "Session resumed elsewhere"));
+        }
+        i.out = Some((conn, tx));
+        i.detached_at = None;
+    }
+
+    async fn detach(&self, conn: u64) {
+        let mut i = self.inner.lock().await;
+        if i.out.as_ref().is_some_and(|(c, _)| *c == conn) {
+            i.out = None;
+            i.detached_at = Some(Instant::now());
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.close_notify.notify_waiters();
+    }
+
+    /// Assigns a sequence number, buffers the event for resume and sends it if attached.
+    async fn push(&self, t: &str, d: Value, buffer_cap: usize) {
+        let t: Arc<str> = Arc::from(t);
+        let d = Arc::new(d);
+        let mut i = self.inner.lock().await;
+        i.seq += 1;
+        let seq = i.seq;
+        i.buffer.push_back(Buffered { seq, t: t.clone(), d: d.clone() });
+        while i.buffer.len() > buffer_cap {
+            i.buffer.pop_front();
+        }
+        let failed = match &i.out {
+            Some((_, tx)) => tx.send(Out::Dispatch { seq, t, d }).is_err(),
+            None => false,
+        };
+        if failed {
+            i.out = None;
+            i.detached_at = Some(Instant::now());
+        }
+    }
+
+    async fn expired(&self, timeout: Duration) -> bool {
+        let i = self.inner.lock().await;
+        i.detached_at.is_some_and(|t| t.elapsed() > timeout)
+    }
+}
+
+pub fn router(state: State) -> Router {
+    Router::new().route("/", get(upgrade)).fallback(get(upgrade)).with_state(state)
+}
+
+#[derive(Deserialize)]
+struct ConnectQuery {
+    v: Option<u8>,
+    encoding: Option<String>,
+    compress: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Encoding {
+    Json,
+    Etf,
+}
+
+async fn upgrade(AxState(state): AxState<State>, Query(q): Query<ConnectQuery>, ws: WebSocketUpgrade) -> Response {
+    ws.max_message_size(4 * 1024 * 1024).on_upgrade(move |socket| handle(state, socket, q))
+}
+
+fn encode(enc: Encoding, out: &Out) -> Option<Vec<u8>> {
+    match out {
+        Out::Dispatch { seq, t, d } => Some(match enc {
+            Encoding::Json => {
+                let mut s = format!("{{\"t\":{},\"s\":{},\"op\":0,\"d\":", serde_json::to_string(&**t).ok()?, seq);
+                s.push_str(&serde_json::to_string(&**d).ok()?);
+                s.push('}');
+                s.into_bytes()
+            }
+            Encoding::Etf => etf::encode(&json!({"t": &**t, "s": seq, "op": 0, "d": &**d})),
+        }),
+        Out::Op(v) => Some(match enc {
+            Encoding::Json => serde_json::to_vec(v).ok()?,
+            Encoding::Etf => etf::encode(v),
+        }),
+        Out::Close(..) => None,
+    }
+}
+
+fn op_payload(op: u64, d: Value) -> Value {
+    json!({"op": op, "d": d, "s": null, "t": null})
+}
+
+async fn handle(state: State, socket: WebSocket, q: ConnectQuery) {
+    let (mut sink, mut stream) = socket.split();
+    let version = q.v.unwrap_or(state.cfg.api.default_version);
+    let encoding = match q.encoding.as_deref() {
+        None | Some("json") => Some(Encoding::Json),
+        Some("etf") => Some(Encoding::Etf),
+        _ => None,
+    };
+    let compressor = Compressor::from_query(q.compress.as_deref());
+    let (Some(encoding), Ok(mut compressor)) = (encoding, compressor) else {
+        let _ = sink.send(Message::Close(Some(CloseFrame { code: close::DECODE_ERROR, reason: "Invalid encoding or compression".into() }))).await;
+        return;
+    };
+    if !(6..=10).contains(&version) {
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame { code: close::INVALID_API_VERSION, reason: "Invalid API version".into() })))
+            .await;
+        return;
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
+    let writer = tokio::spawn(async move {
+        while let Some(out) = rx.recv().await {
+            if let Out::Close(code, reason) = out {
+                let _ = sink.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
+                break;
+            }
+            let Some(bytes) = encode(encoding, &out) else { continue };
+            let msg = if compressor.is_none() && encoding == Encoding::Json {
+                Message::Text(String::from_utf8(bytes).unwrap_or_default().into())
+            } else {
+                match compressor.compress(&bytes) {
+                    Ok(b) => Message::Binary(b.into()),
+                    Err(_) => break,
+                }
+            };
+            if sink.send(msg).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+
+    let hb = state.cfg.gateway.heartbeat_interval_ms;
+    let _ = tx.send(Out::Op(op_payload(op::HELLO, json!({"heartbeat_interval": hb, "_trace": [format!("[\"{}\",{{\"micros\":0}}]", state.cfg.instance.name)]}))));
+
+    let conn_id: u64 = rand::random();
+    let mut conn = Conn { state: state.clone(), tx: tx.clone(), conn_id, session: None };
+    let heartbeat_timeout = Duration::from_millis(hb + hb / 2 + 5000);
+    let identify_deadline = Instant::now() + Duration::from_secs(state.cfg.gateway.identify_timeout_secs);
+    let mut client_close: Option<u16> = None;
+
+    loop {
+        let wait = if conn.session.is_none() {
+            identify_deadline.saturating_duration_since(Instant::now()).min(heartbeat_timeout)
+        } else {
+            heartbeat_timeout
+        };
+        let msg = match tokio::time::timeout(wait, stream.next()).await {
+            Err(_) => {
+                let _ = tx.send(Out::Close(close::SESSION_TIMED_OUT, "Session timed out"));
+                break;
+            }
+            Ok(None) | Ok(Some(Err(_))) => break,
+            Ok(Some(Ok(m))) => m,
+        };
+        let payload = match msg {
+            Message::Text(t) => serde_json::from_str::<Value>(t.as_str()).ok(),
+            Message::Binary(b) => match encoding {
+                Encoding::Etf => etf::decode(&b).ok(),
+                Encoding::Json => serde_json::from_slice::<Value>(&b).ok(),
+            },
+            Message::Close(f) => {
+                client_close = Some(f.map(|f| f.code).unwrap_or(1005));
+                break;
+            }
+            _ => continue,
+        };
+        let Some(payload) = payload else {
+            let _ = tx.send(Out::Close(close::DECODE_ERROR, "Error while decoding payload."));
+            break;
+        };
+        match conn.on_payload(payload).await {
+            Ok(()) => {}
+            Err((code, reason)) => {
+                let _ = tx.send(Out::Close(code, reason));
+                break;
+            }
+        }
+    }
+
+    if let Some(sess) = conn.session.take() {
+        sess.detach(conn_id).await;
+        // A normal close ends the session; anything else leaves it resumable.
+        if matches!(client_close, Some(1000) | Some(1001)) {
+            sess.close();
+        }
+    }
+    drop(conn);
+    drop(tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+}
+
+struct Conn {
+    state: State,
+    tx: mpsc::UnboundedSender<Out>,
+    conn_id: u64,
+    session: Option<Arc<Session>>,
+}
+
+type CloseErr = (u16, &'static str);
+
+impl Conn {
+    fn session(&self) -> Result<&Arc<Session>, CloseErr> {
+        self.session.as_ref().ok_or((close::NOT_AUTHENTICATED, "Not authenticated."))
+    }
+
+    async fn on_payload(&mut self, p: Value) -> Result<(), CloseErr> {
+        let opcode = p.get("op").and_then(|v| v.as_u64()).ok_or((close::DECODE_ERROR, "Error while decoding payload."))?;
+        let d = p.get("d").cloned().unwrap_or(Value::Null);
+        match opcode {
+            op::HEARTBEAT => {
+                let _ = self.tx.send(Out::Op(op_payload(op::HEARTBEAT_ACK, Value::Null)));
+            }
+            op::IDENTIFY => self.identify(d).await?,
+            op::RESUME => self.resume(d).await?,
+            op::PRESENCE_UPDATE => {
+                let s = self.session()?.clone();
+                let status = d.get("status").and_then(|v| v.as_str()).unwrap_or("online").to_string();
+                let activities = d.get("activities").cloned().filter(|a| a.is_array()).unwrap_or(json!([]));
+                self.state.gateway.presences.update(s.user_id, &status, activities);
+                broadcast_presence(&self.state, &s);
+            }
+            op::VOICE_STATE_UPDATE => {
+                self.session()?;
+                // Voice arrives in a later stage; accepting the opcode keeps clients happy.
+            }
+            op::REQUEST_GUILD_MEMBERS => {
+                let s = self.session()?.clone();
+                request_members(&self.state, &s, &d).await;
+            }
+            op::GUILD_SUBSCRIPTIONS => {
+                let s = self.session()?.clone();
+                if let Some(gid) = d.get("guild_id").and_then(id_of) {
+                    subscribe(&self.state, &s, gid, &d).await;
+                }
+            }
+            op::GUILD_SUBSCRIPTIONS_BULK => {
+                let s = self.session()?.clone();
+                if let Some(subs) = d.get("subscriptions").and_then(|v| v.as_object()) {
+                    for (gid, sub) in subs {
+                        if let Ok(gid) = gid.parse::<i64>() {
+                            subscribe(&self.state, &s, gid, sub).await;
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Unknown or unimplemented client opcodes are ignored rather than fatal.
+                tracing::debug!(target: "dcb::compat", opcode, "unhandled gateway opcode");
+            }
+        }
+        Ok(())
+    }
+
+    async fn identify(&mut self, d: Value) -> Result<(), CloseErr> {
+        if self.session.is_some() {
+            return Err((close::ALREADY_AUTHENTICATED, "You're already authenticated."));
+        }
+        let token = d.get("token").and_then(|v| v.as_str()).unwrap_or_default();
+        let user = match crate::api::authenticate(&self.state, token).await {
+            Ok(Some(u)) => u,
+            _ => return Err((close::AUTHENTICATION_FAILED, "Authentication failed.")),
+        };
+        let caps = Caps(d.get("capabilities").and_then(|v| v.as_u64()).unwrap_or(0));
+        let presence = d.get("presence").cloned().unwrap_or(Value::Null);
+        let status = presence
+            .get("status")
+            .and_then(|v| v.as_str())
+            .filter(|s| ["online", "idle", "dnd", "invisible"].contains(s))
+            .unwrap_or("online")
+            .to_string();
+        let activities = presence.get("activities").cloned().filter(|a| a.is_array()).unwrap_or(json!([]));
+        let props = d.get("properties").cloned().unwrap_or(json!({}));
+        let client_info = json!({
+            "client": if props.get("browser").and_then(|b| b.as_str()) == Some("Discord Client") { "desktop" } else { "web" },
+            "os": props.get("os").and_then(|v| v.as_str()).unwrap_or("unknown").to_lowercase(),
+            "version": 0,
+        });
+
+        let session_id = format!("{:032x}", rand::random::<u128>());
+        let sess = Arc::new(Session::new(session_id.clone(), user.id, caps));
+        // Subscribe before building READY so nothing that happens meanwhile is lost.
+        let bus_rx = self.state.bus.subscribe();
+        sess.attach(self.conn_id, self.tx.clone()).await;
+        let built = ready::build(&self.state, &user, &session_id, caps, client_info, &status)
+            .await
+            .map_err(|e| {
+                tracing::error!("building READY failed: {e:?}");
+                (close::UNKNOWN_ERROR, "Unknown error.")
+            })?;
+        {
+            let mut r = sess.routing.lock().unwrap();
+            r.guilds = built.guild_ids;
+            r.friends = built.friend_ids.into_iter().collect();
+        }
+        let cap = self.state.cfg.gateway.resume_buffer;
+        sess.push("READY", built.ready, cap).await;
+        if let Some(s) = built.supplemental {
+            sess.push("READY_SUPPLEMENTAL", s, cap).await;
+        }
+        self.state.gateway.sessions.insert(session_id, sess.clone());
+        self.state.gateway.presences.connect(user.id, &status, activities);
+        broadcast_presence(&self.state, &sess);
+        tokio::spawn(pump(self.state.clone(), sess.clone(), bus_rx));
+        self.session = Some(sess);
+        Ok(())
+    }
+
+    async fn resume(&mut self, d: Value) -> Result<(), CloseErr> {
+        if self.session.is_some() {
+            return Err((close::ALREADY_AUTHENTICATED, "You're already authenticated."));
+        }
+        let invalid = |tx: &mpsc::UnboundedSender<Out>| {
+            let _ = tx.send(Out::Op(op_payload(op::INVALID_SESSION, json!(false))));
+        };
+        let token = d.get("token").and_then(|v| v.as_str()).unwrap_or_default();
+        let sid = d.get("session_id").and_then(|v| v.as_str()).unwrap_or_default();
+        let client_seq = d.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        let user = crate::api::authenticate(&self.state, token).await.ok().flatten();
+        let sess = self.state.gateway.sessions.get(sid).map(|s| s.clone());
+        let (Some(user), Some(sess)) = (user, sess) else {
+            invalid(&self.tx);
+            return Ok(());
+        };
+        if sess.user_id != user.id || sess.closed.load(Ordering::SeqCst) {
+            invalid(&self.tx);
+            return Ok(());
+        }
+        {
+            let mut i = sess.inner.lock().await;
+            let oldest = i.buffer.front().map(|b| b.seq).unwrap_or(i.seq + 1);
+            if client_seq > i.seq || client_seq + 1 < oldest {
+                drop(i);
+                invalid(&self.tx);
+                return Ok(());
+            }
+            if let Some((_, old)) = i.out.take() {
+                let _ = old.send(Out::Close(close::UNKNOWN_ERROR, "Session resumed elsewhere"));
+            }
+            for b in i.buffer.iter().filter(|b| b.seq > client_seq) {
+                let _ = self.tx.send(Out::Dispatch { seq: b.seq, t: b.t.clone(), d: b.d.clone() });
+            }
+            i.out = Some((self.conn_id, self.tx.clone()));
+            i.detached_at = None;
+        }
+        let trace = json!({"_trace": [format!("[\"{}\",{{\"micros\":0}}]", self.state.cfg.instance.name)]});
+        sess.push("RESUMED", trace, self.state.cfg.gateway.resume_buffer).await;
+        self.session = Some(sess);
+        Ok(())
+    }
+}
+
+fn id_of(v: &Value) -> Option<i64> {
+    match v {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_i64(),
+        _ => None,
+    }
+}
+
+/// Tells the user's guilds and friends about their current presence.
+fn broadcast_presence(state: &State, sess: &Session) {
+    let (guilds, friends): (Vec<i64>, Vec<i64>) = {
+        let r = sess.routing.lock().unwrap();
+        (r.guilds.iter().copied().collect(), r.friends.iter().copied().collect())
+    };
+    let p = &state.gateway.presences;
+    for g in guilds {
+        state.dispatch(Target::Guild { guild_id: g, channel_id: None }, "PRESENCE_UPDATE", p.json(sess.user_id, Some(g)));
+    }
+    if !friends.is_empty() {
+        state.dispatch(Target::Users(friends), "PRESENCE_UPDATE", p.json(sess.user_id, None));
+    }
+}
+
+/// Events that can change who sees which channel.
+const VISIBILITY_EVENTS: &[&str] =
+    &["GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE", "GUILD_ROLE_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE", "GUILD_MEMBER_UPDATE", "GUILD_UPDATE"];
+
+/// Events that change a lazy member list.
+const LIST_EVENTS: &[&str] = &[
+    "GUILD_MEMBER_ADD",
+    "GUILD_MEMBER_REMOVE",
+    "GUILD_MEMBER_UPDATE",
+    "PRESENCE_UPDATE",
+    "GUILD_ROLE_UPDATE",
+    "GUILD_ROLE_DELETE",
+    "CHANNEL_UPDATE",
+];
+
+async fn pump(state: State, sess: Arc<Session>, mut rx: broadcast::Receiver<Event>) {
+    let timeout = Duration::from_secs(state.cfg.gateway.resume_timeout_secs);
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Ok(ev) => route(&state, &sess, ev).await,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(session = %sess.id, lagged = n, "session fell behind the event bus; asking client to reconnect");
+                    let i = sess.inner.lock().await;
+                    if let Some((_, tx)) = &i.out {
+                        let _ = tx.send(Out::Op(op_payload(op::INVALID_SESSION, json!(false))));
+                    }
+                    drop(i);
+                    sess.close();
+                    break;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = tick.tick() => {
+                if sess.closed.load(Ordering::SeqCst) || sess.expired(timeout).await {
+                    break;
+                }
+            }
+            _ = sess.close_notify.notified() => break,
+        }
+    }
+    state.gateway.sessions.remove(&sess.id);
+    if state.gateway.presences.disconnect(sess.user_id) {
+        broadcast_presence(&state, &sess);
+    }
+}
+
+async fn can_view(state: &State, sess: &Session, guild_id: i64, channel_id: i64) -> bool {
+    if let Some(v) = sess.routing.lock().unwrap().visible.get(&channel_id) {
+        return *v;
+    }
+    let ch = crate::db::channel(&state.db, channel_id).await.ok().flatten();
+    let visible = match ch {
+        // Deleted channels: let the delete through.
+        None => true,
+        Some(ch) => match crate::db::perm_context(&state.db, guild_id, sess.user_id).await.ok().flatten() {
+            Some(ctx) => ctx.channel(&ch) & crate::permissions::VIEW_CHANNEL != 0,
+            None => false,
+        },
+    };
+    sess.routing.lock().unwrap().visible.insert(channel_id, visible);
+    visible
+}
+
+async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
+    let uid = sess.user_id;
+    let name = ev.name.as_str();
+    let mut deliver = match &ev.target {
+        Target::User(u) => *u == uid,
+        Target::Users(us) => us.contains(&uid),
+        Target::Guild { guild_id, .. } => sess.routing.lock().unwrap().guilds.contains(guild_id),
+    };
+
+    // Membership and friendship tracking.
+    if deliver {
+        let gid = ev.data.get("id").and_then(id_of);
+        let mut r = sess.routing.lock().unwrap();
+        match (name, &ev.target) {
+            ("GUILD_CREATE", Target::User(_)) => {
+                if let Some(g) = gid {
+                    r.guilds.insert(g);
+                }
+            }
+            ("GUILD_DELETE", Target::User(_)) | ("GUILD_DELETE", Target::Users(_)) => {
+                if let Some(g) = gid {
+                    r.guilds.remove(&g);
+                    r.lists.remove(&g);
+                }
+            }
+            ("RELATIONSHIP_ADD", _) => {
+                if let Some(f) = gid {
+                    if ev.data.get("type").and_then(|t| t.as_i64()) == Some(1) {
+                        r.friends.insert(f);
+                    } else {
+                        r.friends.remove(&f);
+                    }
+                }
+            }
+            ("RELATIONSHIP_REMOVE", _) => {
+                if let Some(f) = gid {
+                    r.friends.remove(&f);
+                }
+            }
+            _ => {}
+        }
+        if VISIBILITY_EVENTS.contains(&name) {
+            r.visible.clear();
+        }
+    }
+
+    if let Target::Guild { guild_id, channel_id: Some(cid) } = ev.target {
+        if deliver && !can_view(state, sess, guild_id, cid).await {
+            deliver = false;
+        }
+    }
+    if !deliver {
+        return;
+    }
+
+    let cap = state.cfg.gateway.resume_buffer;
+    let data = if name == "GUILD_CREATE" && sess.caps.has(Caps::CLIENT_STATE_V2) {
+        // Re-render for clients that expect `properties`.
+        match ev.data.get("id").and_then(id_of) {
+            Some(gid) => match crate::db::guild(&state.db, gid).await {
+                Ok(Some(g)) => {
+                    let view = crate::views::GuildView { client_state_v2: true, dedupe_users: false };
+                    match crate::views::gateway_guild(state, &g, uid, view).await {
+                        Ok((mut v, members, _)) => {
+                            v["members"] = Value::Array(members);
+                            v["presences"] = json!([]);
+                            v
+                        }
+                        Err(_) => (*ev.data).clone(),
+                    }
+                }
+                _ => (*ev.data).clone(),
+            },
+            None => (*ev.data).clone(),
+        }
+    } else {
+        (*ev.data).clone()
+    };
+    // Don't echo a user's own presence back as a guild presence update.
+    if !(name == "PRESENCE_UPDATE" && data["user"]["id"].as_str() == Some(&uid.to_string())) {
+        sess.push(name, data, cap).await;
+    }
+
+    if LIST_EVENTS.contains(&name) {
+        if let Some(gid) = match ev.target {
+            Target::Guild { guild_id, .. } => Some(guild_id),
+            _ => None,
+        } {
+            let subs = sess.routing.lock().unwrap().lists.get(&gid).cloned();
+            if let Some(subs) = subs {
+                for (cid, ranges) in subs {
+                    send_list(state, sess, gid, cid, &ranges).await;
+                }
+            }
+        }
+    }
+}
+
+async fn send_list(state: &State, sess: &Session, gid: i64, cid: i64, ranges: &[(usize, usize)]) {
+    let Ok(Some(ch)) = crate::db::channel(&state.db, cid).await else { return };
+    if ch.guild_id != Some(gid) || !can_view(state, sess, gid, cid).await {
+        return;
+    }
+    match memberlist::build(state, gid, &ch, ranges).await {
+        Ok(v) => sess.push("GUILD_MEMBER_LIST_UPDATE", v, state.cfg.gateway.resume_buffer).await,
+        Err(e) => tracing::warn!("member list failed: {e:?}"),
+    }
+}
+
+async fn subscribe(state: &State, sess: &Session, gid: i64, d: &Value) {
+    if !sess.routing.lock().unwrap().guilds.contains(&gid) {
+        return;
+    }
+    if let Some(chs) = d.get("channels") {
+        let parsed = memberlist::parse_channel_ranges(chs);
+        {
+            let mut r = sess.routing.lock().unwrap();
+            let entry = r.lists.entry(gid).or_default();
+            // Keep subscriptions small, like Discord: only the latest channels.
+            if entry.len() > 5 {
+                entry.clear();
+            }
+            for (cid, ranges) in &parsed {
+                entry.insert(*cid, ranges.clone());
+            }
+        }
+        for (cid, ranges) in parsed {
+            send_list(state, sess, gid, cid, &ranges).await;
+        }
+    }
+    if let Some(ids) = d.get("members").and_then(|v| v.as_array()) {
+        let ids: Vec<i64> = ids.iter().filter_map(id_of).take(100).collect();
+        if !ids.is_empty() {
+            send_chunk(state, sess, gid, &ids, None, true).await;
+        }
+    }
+}
+
+async fn send_chunk(state: &State, sess: &Session, gid: i64, ids: &[i64], nonce: Option<&Value>, presences: bool) {
+    let Ok(members) = crate::db::members_by_ids(&state.db, gid, ids).await else { return };
+    chunk_from(state, sess, gid, members, ids, nonce, presences).await;
+}
+
+async fn chunk_from(
+    state: &State,
+    sess: &Session,
+    gid: i64,
+    members: Vec<crate::models::MemberRow>,
+    requested: &[i64],
+    nonce: Option<&Value>,
+    presences: bool,
+) {
+    let mids: Vec<i64> = members.iter().map(|m| m.user_id).collect();
+    let Ok(users) = crate::db::users(&state.db, &mids).await else { return };
+    let not_found: Vec<String> = requested.iter().filter(|i| !mids.contains(i)).map(|i| i.to_string()).collect();
+    let mut v = json!({
+        "guild_id": gid.to_string(),
+        "members": members.iter().map(|m| m.json(users.get(&m.user_id))).collect::<Vec<_>>(),
+        "chunk_index": 0,
+        "chunk_count": 1,
+        "not_found": not_found,
+    });
+    if presences {
+        v["presences"] = Value::Array(mids.iter().map(|u| state.gateway.presences.json(*u, None)).collect());
+    }
+    if let Some(n) = nonce {
+        v["nonce"] = n.clone();
+    }
+    sess.push("GUILD_MEMBERS_CHUNK", v, state.cfg.gateway.resume_buffer).await;
+}
+
+async fn request_members(state: &State, sess: &Session, d: &Value) {
+    let gids: Vec<i64> = match d.get("guild_id") {
+        Some(Value::Array(a)) => a.iter().filter_map(id_of).collect(),
+        Some(v) => id_of(v).into_iter().collect(),
+        None => vec![],
+    };
+    let nonce = d.get("nonce");
+    let presences = d.get("presences").and_then(|v| v.as_bool()).unwrap_or(false);
+    for gid in gids {
+        if !sess.routing.lock().unwrap().guilds.contains(&gid) {
+            continue;
+        }
+        if let Some(ids) = d.get("user_ids") {
+            let ids: Vec<i64> = match ids {
+                Value::Array(a) => a.iter().filter_map(id_of).take(100).collect(),
+                v => id_of(v).into_iter().collect(),
+            };
+            send_chunk(state, sess, gid, &ids, nonce, presences).await;
+            continue;
+        }
+        let query = d.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let limit = d.get("limit").and_then(|v| v.as_i64()).unwrap_or(0);
+        let limit = if limit <= 0 { if query.is_empty() { 1000 } else { 100 } } else { limit.min(1000) };
+        let pattern = format!("{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let members = sqlx::query_as::<_, crate::models::MemberRow>(&format!(
+            "SELECT {} FROM members m JOIN users u ON u.id = m.user_id
+             WHERE m.guild_id = $1 AND (u.username ILIKE $2 OR m.nick ILIKE $2 OR u.global_name ILIKE $2)
+             ORDER BY m.user_id LIMIT $3",
+            crate::models::MEMBER_COLUMNS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ")
+        ))
+        .bind(gid)
+        .bind(&pattern)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        chunk_from(state, sess, gid, members, &[], nonce, presences).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_dispatch_encoding() {
+        let out = Out::Dispatch { seq: 3, t: Arc::from("READY"), d: Arc::new(json!({"a": 1})) };
+        let b = encode(Encoding::Json, &out).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v, json!({"t": "READY", "s": 3, "op": 0, "d": {"a": 1}}));
+        let e = encode(Encoding::Etf, &out).unwrap();
+        assert_eq!(etf::decode(&e).unwrap(), v);
+    }
+}

@@ -1,0 +1,48 @@
+//! Shared application state.
+
+use std::sync::Arc;
+
+use sqlx::PgPool;
+
+use crate::bus::{Event, EventBus, Target};
+use crate::config::Config;
+use crate::ratelimit::RateLimiter;
+use crate::snowflake::SnowflakeGen;
+use crate::store::MessageStore;
+
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub db: PgPool,
+    pub bus: Arc<dyn EventBus>,
+    pub ids: SnowflakeGen,
+    pub messages: Arc<dyn MessageStore>,
+    pub ratelimit: RateLimiter,
+    pub gateway: Arc<crate::gateway::Hub>,
+}
+
+pub type State = Arc<AppState>;
+
+impl AppState {
+    pub fn new(cfg: Config, db: PgPool) -> anyhow::Result<Self> {
+        let bus = crate::bus::from_config(&cfg.bus)?;
+        let ids = SnowflakeGen::new(cfg.snowflake.worker_id, cfg.snowflake.process_id);
+        let messages: Arc<dyn MessageStore> = Arc::new(crate::store::PgMessageStore::new(db.clone()));
+        Ok(Self { cfg: Arc::new(cfg), db, bus, ids, messages, ratelimit: RateLimiter::new(), gateway: Arc::new(crate::gateway::Hub::new()) })
+    }
+
+    pub fn next_id(&self) -> i64 {
+        self.ids.next()
+    }
+
+    pub fn dispatch(&self, target: Target, name: &str, data: serde_json::Value) {
+        self.bus.publish(Event::new(target, name, data));
+    }
+
+    pub fn dispatch_guild(&self, guild_id: i64, name: &str, data: serde_json::Value) {
+        self.dispatch(Target::Guild { guild_id, channel_id: None }, name, data);
+    }
+
+    pub fn dispatch_user(&self, user_id: i64, name: &str, data: serde_json::Value) {
+        self.dispatch(Target::User(user_id), name, data);
+    }
+}

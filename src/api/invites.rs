@@ -1,0 +1,175 @@
+//! Invite lookup, joining and deletion.
+
+use axum::extract::{Path, Query, State as AxState};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::Auth;
+use crate::error::{ApiError, ApiResult};
+use crate::models::*;
+use crate::permissions as perm;
+use crate::state::State;
+
+pub fn routes() -> Router<State> {
+    Router::new().route("/invites/{code}", get(get_invite).post(accept_invite).delete(delete_invite))
+}
+
+/// Invite object. `meta` adds uses/max_uses/created_at, `counts` adds approximate counts.
+pub async fn invite_json(state: &State, inv: &InviteRow, meta: bool, counts: bool) -> ApiResult<Value> {
+    let ch = crate::db::channel(&state.db, inv.channel_id).await?;
+    let mut v = json!({
+        "type": 0,
+        "code": inv.code,
+        "expires_at": opt_ts(&inv.expires_at),
+        "channel": ch.as_ref().map(|c| json!({"id": c.id.to_string(), "type": c.kind, "name": c.name})),
+    });
+    if let Some(gid) = inv.guild_id {
+        if let Some(g) = crate::db::guild(&state.db, gid).await? {
+            let props = g.properties_json(&state.cfg.features.guild_features);
+            v["guild_id"] = json!(gid.to_string());
+            v["guild"] = json!({
+                "id": gid.to_string(),
+                "name": props["name"],
+                "icon": props["icon"],
+                "splash": props["splash"],
+                "banner": props["banner"],
+                "description": props["description"],
+                "features": props["features"],
+                "verification_level": props["verification_level"],
+                "vanity_url_code": props["vanity_url_code"],
+                "nsfw_level": props["nsfw_level"],
+                "nsfw": props["nsfw"],
+                "premium_subscription_count": props["premium_subscription_count"],
+            });
+            if counts {
+                v["approximate_member_count"] = json!(crate::db::member_count(&state.db, gid).await?);
+                v["approximate_presence_count"] = json!(0);
+            }
+        }
+    }
+    if let Some(uid) = inv.inviter_id {
+        if let Some(u) = crate::db::user(&state.db, uid).await? {
+            v["inviter"] = u.public_json();
+        }
+    }
+    if meta {
+        v["uses"] = json!(inv.uses);
+        v["max_uses"] = json!(inv.max_uses);
+        v["max_age"] = json!(inv.max_age);
+        v["temporary"] = json!(inv.temporary);
+        v["created_at"] = json!(ts(&inv.created_at));
+    }
+    Ok(v)
+}
+
+async fn valid_invite(state: &State, code: &str) -> ApiResult<InviteRow> {
+    let inv = crate::db::invite(&state.db, code).await?.ok_or_else(ApiError::unknown_invite)?;
+    if inv.expired() {
+        return Err(ApiError::unknown_invite());
+    }
+    Ok(inv)
+}
+
+#[derive(Deserialize)]
+struct InviteQuery {
+    with_counts: Option<String>,
+}
+
+async fn get_invite(AxState(state): AxState<State>, Path(code): Path<String>, Query(q): Query<InviteQuery>) -> ApiResult<Json<Value>> {
+    let inv = valid_invite(&state, &code).await?;
+    let counts = q.with_counts.as_deref() != Some("false");
+    Ok(Json(invite_json(&state, &inv, false, counts).await?))
+}
+
+/// Adds the user to the invite's guild. Returns whether they were newly added.
+pub async fn join_with_invite(state: &State, user_id: i64, inv: &InviteRow) -> ApiResult<bool> {
+    let Some(gid) = inv.guild_id else { return Ok(false) };
+    if crate::db::is_banned(&state.db, gid, user_id).await? {
+        return Err(ApiError::coded(StatusCode::FORBIDDEN, 40007, "The user is banned from this guild."));
+    }
+    if crate::db::member(&state.db, gid, user_id).await?.is_some() {
+        return Ok(false);
+    }
+    if crate::db::guild_count_for_user(&state.db, user_id).await? >= state.cfg.limits.guilds_per_user {
+        return Err(ApiError::max_guilds(state.cfg.limits.guilds_per_user));
+    }
+    let user = crate::db::user(&state.db, user_id).await?.ok_or_else(ApiError::unknown_user)?;
+    let added = super::guilds::add_member(state, gid, &user).await?;
+    if added {
+        sqlx::query("UPDATE invites SET uses = uses + 1 WHERE code = $1").bind(&inv.code).execute(&state.db).await?;
+        // Single-use invites disappear once used up.
+        if inv.max_uses > 0 && inv.uses + 1 >= inv.max_uses {
+            sqlx::query("DELETE FROM invites WHERE code = $1").bind(&inv.code).execute(&state.db).await?;
+            state.dispatch(
+                crate::bus::Target::Guild { guild_id: gid, channel_id: Some(inv.channel_id) },
+                "INVITE_DELETE",
+                json!({"code": inv.code, "guild_id": gid.to_string(), "channel_id": inv.channel_id.to_string()}),
+            );
+        }
+        // System join message.
+        if let Some(g) = crate::db::guild(&state.db, gid).await? {
+            if let Some(sys) = g.system_channel_id.filter(|_| g.system_channel_flags & 1 == 0) {
+                let row = state
+                    .messages
+                    .insert(crate::store::NewMessage {
+                        id: state.next_id(),
+                        channel_id: sys,
+                        guild_id: Some(gid),
+                        author_id: user_id,
+                        content: String::new(),
+                        tts: false,
+                        mention_everyone: false,
+                        mentions: vec![],
+                        mention_roles: vec![],
+                        kind: 7,
+                        flags: 0,
+                        nonce: None,
+                        embeds: json!([]),
+                        message_reference: None,
+                    })
+                    .await;
+                if let Ok(row) = row {
+                    let mut v = crate::views::messages_json(state, std::slice::from_ref(&row)).await?.remove(0);
+                    v["guild_id"] = json!(gid.to_string());
+                    let mut member = crate::db::member(&state.db, gid, user_id).await?.map(|m| m.json(None)).unwrap_or(Value::Null);
+                    if let Some(o) = member.as_object_mut() {
+                        o.remove("user_id");
+                    }
+                    v["member"] = member;
+                    state.dispatch(crate::bus::Target::Guild { guild_id: gid, channel_id: Some(sys) }, "MESSAGE_CREATE", v);
+                }
+            }
+        }
+    }
+    Ok(added)
+}
+
+async fn accept_invite(AxState(state): AxState<State>, Auth(me): Auth, Path(code): Path<String>) -> ApiResult<Json<Value>> {
+    let inv = valid_invite(&state, &code).await?;
+    let new_member = join_with_invite(&state, me.id, &inv).await?;
+    let mut v = invite_json(&state, &inv, false, true).await?;
+    v["new_member"] = json!(new_member);
+    Ok(Json(v))
+}
+
+async fn delete_invite(AxState(state): AxState<State>, Auth(me): Auth, Path(code): Path<String>) -> ApiResult<Json<Value>> {
+    let inv = crate::db::invite(&state.db, &code).await?.ok_or_else(ApiError::unknown_invite)?;
+    let Some(gid) = inv.guild_id else { return Err(ApiError::unknown_invite()) };
+    let ctx = crate::db::perm_context(&state.db, gid, me.id).await?.ok_or_else(ApiError::unknown_invite)?;
+    let ch = crate::db::channel(&state.db, inv.channel_id).await?;
+    let can = ctx.has(perm::MANAGE_GUILD) || ch.as_ref().is_some_and(|c| ctx.channel(c) & perm::MANAGE_CHANNELS != 0);
+    if !can {
+        return Err(ApiError::missing_permissions());
+    }
+    let v = invite_json(&state, &inv, true, false).await?;
+    sqlx::query("DELETE FROM invites WHERE code = $1").bind(&code).execute(&state.db).await?;
+    state.dispatch(
+        crate::bus::Target::Guild { guild_id: gid, channel_id: Some(inv.channel_id) },
+        "INVITE_DELETE",
+        json!({"code": inv.code, "guild_id": gid.to_string(), "channel_id": inv.channel_id.to_string()}),
+    );
+    Ok(Json(v))
+}

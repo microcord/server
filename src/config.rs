@@ -1,0 +1,352 @@
+//! Instance configuration.
+//!
+//! Values come from (lowest to highest priority): built-in defaults, a TOML
+//! file, then environment variables prefixed with `DCB__` where `__`
+//! separates nested keys (for example `DCB__LIMITS__MESSAGE_LENGTH=4000`).
+
+use figment::{
+    providers::{Env, Format, Serialized, Toml},
+    Figment,
+};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub instance: InstanceConfig,
+    /// Which roles this process runs: any of "api", "gateway", "cdn".
+    pub roles: Vec<String>,
+    pub api: ApiConfig,
+    pub gateway: GatewayConfig,
+    pub cdn: CdnConfig,
+    pub database: DatabaseConfig,
+    pub bus: BusConfig,
+    pub snowflake: SnowflakeConfig,
+    pub security: SecurityConfig,
+    pub registration: RegistrationConfig,
+    pub limits: LimitsConfig,
+    pub rate_limits: RateLimitConfig,
+    pub features: FeaturesConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            instance: InstanceConfig::default(),
+            roles: vec!["api".into(), "gateway".into(), "cdn".into()],
+            api: ApiConfig::default(),
+            gateway: GatewayConfig::default(),
+            cdn: CdnConfig::default(),
+            database: DatabaseConfig::default(),
+            bus: BusConfig::default(),
+            snowflake: SnowflakeConfig::default(),
+            security: SecurityConfig::default(),
+            registration: RegistrationConfig::default(),
+            limits: LimitsConfig::default(),
+            rate_limits: RateLimitConfig::default(),
+            features: FeaturesConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstanceConfig {
+    pub name: String,
+    pub description: String,
+    /// ISO 3166-1 alpha-2 code reported to clients as their country.
+    pub country_code: String,
+}
+
+impl Default for InstanceConfig {
+    fn default() -> Self {
+        Self {
+            name: "dcb".into(),
+            description: "A self-hosted Discord-compatible server".into(),
+            country_code: "US".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiConfig {
+    pub bind: String,
+    /// Public base URL of the API, without `/api` (e.g. `https://chat.example.com`).
+    pub public_url: String,
+    /// API versions that are answered. Others return 400 like Discord does.
+    pub versions: Vec<u8>,
+    /// Version used when the path has no `/v{n}`.
+    pub default_version: u8,
+    /// Allowed CORS origins; `["*"]` allows any.
+    pub cors_origins: Vec<String>,
+    /// Answer unknown routes with an empty 200 instead of 404 (keeps clients quiet).
+    pub stub_unknown_routes: bool,
+    /// Log every route that returned an error, to find gaps in compatibility.
+    pub log_unhandled_routes: bool,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0:8080".into(),
+            public_url: "http://localhost:8080".into(),
+            versions: vec![6, 7, 8, 9, 10],
+            default_version: 9,
+            cors_origins: vec!["*".into()],
+            stub_unknown_routes: false,
+            log_unhandled_routes: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GatewayConfig {
+    pub bind: String,
+    /// Public WebSocket URL handed to clients (e.g. `wss://gateway.example.com`).
+    pub public_url: String,
+    pub heartbeat_interval_ms: u64,
+    /// How many dispatches are kept per session for resuming.
+    pub resume_buffer: usize,
+    /// How long a disconnected session can still be resumed.
+    pub resume_timeout_secs: u64,
+    /// Maximum `large_threshold` a client may request.
+    pub max_large_threshold: u32,
+    /// Seconds a connection may stay open without identifying.
+    pub identify_timeout_secs: u64,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0:8081".into(),
+            public_url: "ws://localhost:8081".into(),
+            heartbeat_interval_ms: 41_250,
+            resume_buffer: 1024,
+            resume_timeout_secs: 180,
+            max_large_threshold: 250,
+            identify_timeout_secs: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CdnConfig {
+    pub bind: String,
+    pub public_url: String,
+    /// "local" (files on disk) for now; "s3" comes in a later stage.
+    pub storage: String,
+    pub local_path: String,
+}
+
+impl Default for CdnConfig {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0:8082".into(),
+            public_url: "http://localhost:8082".into(),
+            storage: "local".into(),
+            local_path: "./data/files".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DatabaseConfig {
+    pub url: String,
+    pub max_connections: u32,
+    /// Run migrations on start.
+    pub migrate: bool,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            url: "postgres://dcb@localhost/dcb".into(),
+            max_connections: 20,
+            migrate: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BusConfig {
+    /// "memory" (single process). "nats" comes with the scaling stage.
+    pub kind: String,
+    pub capacity: usize,
+}
+
+impl Default for BusConfig {
+    fn default() -> Self {
+        Self { kind: "memory".into(), capacity: 65_536 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnowflakeConfig {
+    /// 0..=31, unique per machine.
+    pub worker_id: u8,
+    /// 0..=31, unique per process on a machine.
+    pub process_id: u8,
+}
+
+impl Default for SnowflakeConfig {
+    fn default() -> Self {
+        Self { worker_id: 0, process_id: 0 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Secret used to sign tokens. Must be the same on every node.
+    /// Empty means a random one per start (all tokens break on restart).
+    pub token_secret: String,
+    pub min_password_length: usize,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self { token_secret: String::new(), min_password_length: 8 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegistrationConfig {
+    /// "open", "invite" (needs a guild invite code) or "closed".
+    pub mode: String,
+    pub require_date_of_birth: bool,
+    pub minimum_age: u32,
+}
+
+impl Default for RegistrationConfig {
+    fn default() -> Self {
+        Self { mode: "open".into(), require_date_of_birth: false, minimum_age: 13 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitsConfig {
+    pub message_length: usize,
+    pub guilds_per_user: i64,
+    pub channels_per_guild: i64,
+    pub roles_per_guild: i64,
+    pub messages_fetch_max: i64,
+    pub guild_name_max: usize,
+    pub channel_name_max: usize,
+    pub username_min: usize,
+    pub username_max: usize,
+    pub invite_max_age_secs: i64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            message_length: 2000,
+            guilds_per_user: 100,
+            channels_per_guild: 500,
+            roles_per_guild: 250,
+            messages_fetch_max: 100,
+            guild_name_max: 100,
+            channel_name_max: 100,
+            username_min: 2,
+            username_max: 32,
+            invite_max_age_secs: 604_800,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RateLimitConfig {
+    pub enabled: bool,
+    /// Requests per second per user (or IP when not logged in).
+    pub global_per_second: u32,
+    /// Default bucket for any route.
+    pub default_limit: u32,
+    pub default_window_ms: u64,
+    /// Bucket for sending messages, per channel.
+    pub message_limit: u32,
+    pub message_window_ms: u64,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            global_per_second: 50,
+            default_limit: 50,
+            default_window_ms: 1_000,
+            message_limit: 5,
+            message_window_ms: 5_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeaturesConfig {
+    /// Report every user as having this premium type (0 none, 1 Classic, 2 Nitro, 3 Basic).
+    pub premium_type: u8,
+    /// Guild feature strings added to every guild (e.g. "COMMUNITY", "BANNER").
+    pub guild_features: Vec<String>,
+}
+
+impl Default for FeaturesConfig {
+    fn default() -> Self {
+        Self { premium_type: 0, guild_features: vec![] }
+    }
+}
+
+impl Config {
+    /// Load from defaults, an optional TOML file, then `DCB__` env vars.
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        let mut fig = Figment::from(Serialized::defaults(Config::default()));
+        if let Some(p) = path {
+            if p.exists() {
+                fig = fig.merge(Toml::file(p));
+            } else {
+                anyhow::bail!("config file {} not found", p.display());
+            }
+        }
+        fig = fig.merge(Env::prefixed("DCB__").split("__"));
+        let mut cfg: Config = fig.extract()?;
+        cfg.validate()?;
+        if cfg.security.token_secret.is_empty() {
+            tracing::warn!("security.token_secret is empty; generating a random one, tokens will not survive a restart");
+            use rand::Rng;
+            let bytes: [u8; 32] = rand::thread_rng().gen();
+            cfg.security.token_secret = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.snowflake.worker_id > 31 || self.snowflake.process_id > 31 {
+            anyhow::bail!("snowflake.worker_id and snowflake.process_id must be 0..=31");
+        }
+        for r in &self.roles {
+            if !["api", "gateway", "cdn"].contains(&r.as_str()) {
+                anyhow::bail!("unknown role {r:?}; use api, gateway or cdn");
+            }
+        }
+        if !["open", "invite", "closed"].contains(&self.registration.mode.as_str()) {
+            anyhow::bail!("registration.mode must be open, invite or closed");
+        }
+        if !self.api.versions.contains(&self.api.default_version) {
+            anyhow::bail!("api.default_version must be one of api.versions");
+        }
+        Ok(())
+    }
+
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.iter().any(|r| r == role)
+    }
+}
