@@ -129,6 +129,9 @@ Every setting is in [`config.example.toml`](config.example.toml), with comments.
 be overridden by an environment variable: `DCB__SECTION__KEY`, for example
 `DCB__REGISTRATION__MODE=invite`.
 
+Before putting an instance on the internet, read [`SECURITY.md`](SECURITY.md): it lists
+the settings that keep it safe and how to report a security problem.
+
 The default `bus.kind = "memory"` is for one process. For several, see "Run several
 processes" below.
 
