@@ -5120,3 +5120,154 @@ async fn forum_post_data_and_unsupported_features() {
     let (st, _) = s.req(M::GET, "/updates/distributions/app/manifests/latest", None, None).await;
     assert_eq!(st, 204);
 }
+
+#[tokio::test]
+async fn reports_all_versions() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("rpa").await;
+    let (b, bid) = s.user("rpb").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let (_, m) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": "buy cheap stuff"})).await;
+    let mid = m["id"].as_str().unwrap().to_string();
+    let email = format!("dsa{mid}@example.com");
+
+    // v1
+    let (st, r) = s.get("/report", &a).await;
+    assert_eq!((st, r[2]["reason"].clone()), (StatusCode::OK, json!(2)));
+    let (st, r) = s.post("/report", &a, json!({"channel_id": general, "message_id": mid, "reason": 2})).await;
+    assert_eq!(st, 200, "{r}");
+    assert!(r["id"].is_string());
+    let (st, _) = s.post("/report", &a, json!({"user_id": bid, "reason": 9})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // v2: staged reports need MANAGE_MESSAGES in a guild channel.
+    let (st, opts) = s.get("/report/options", &a).await;
+    assert_eq!((st, opts[2]["value"].clone()), (StatusCode::OK, json!("spamming")));
+    let (st, t) = s.post(&format!("/reports/channels/{general}/messages/{mid}"), &b, json!({})).await;
+    assert_eq!(st, 200);
+    let staged = json!({"token": t["token"], "report_type": "spamming", "report_subtype": "sub_spam", "subject": "spam", "description": "it's spam"});
+    let (st, _) = s.post("/reports", &b, staged.clone()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, t) = s.post(&format!("/reports/channels/{general}/messages/{mid}"), &a, json!({})).await;
+    assert_eq!(st, 200);
+    let mut staged = staged;
+    staged["token"] = t["token"].clone();
+    let (st, _) = s.post("/reports", &a, staged.clone()).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = s.post("/reports", &a, staged).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "tokens are single use");
+
+    // v3 menus
+    let (st, menu) = s.get("/reporting/menu/message", &a).await;
+    assert_eq!((st, menu["postback_url"].clone()), (StatusCode::OK, json!("/api/reporting/message")));
+    let root = menu["root_node_id"].to_string();
+    let first_child = menu["nodes"][&root]["children"][0][1].clone();
+    let (st, _) = s.get("/reporting/menu/nope", &a).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let body = json!({"version": "1.0", "variant": "1", "name": "message", "language": "en", "breadcrumbs": [1, first_child],
+        "elements": {"details": ["spam bot"]}, "channel_id": general, "message_id": mid});
+    let (st, r) = s.post("/reporting/message", &a, body).await;
+    assert_eq!(st, 200, "{r}");
+    assert!(r["report_id"].is_string());
+    let (st, _) = s.post("/reporting/user", &a, json!({"name": "user", "breadcrumbs": [1, 10]})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "user reports need reported_user_id");
+    let (st, _) = s.post("/reporting/guild", &b, json!({"name": "guild", "breadcrumbs": [1, 11], "guild_id": gid})).await;
+    assert_eq!(st, 200);
+
+    // Without an account: email code, verify, submit.
+    let (st, caps) = s.req(M::GET, "/reporting/unauthenticated/capabilities", None, None).await;
+    assert_eq!(st, 200);
+    assert!(caps["capabilities"].as_array().unwrap().contains(&json!("user")));
+    let (st, _) = s.req(M::GET, "/reporting/unauthenticated/menu/user", None, None).await;
+    assert_eq!(st, 200);
+    let (st, _) = s.req(M::POST, "/reporting/unauthenticated/user/code", None, Some(json!({"name": "user", "email": email.as_str()}))).await;
+    assert_eq!(st, 200);
+    let code: String = sqlx::query_scalar("SELECT code FROM report_email_codes WHERE email = $1").bind(&email).fetch_one(&s.state.db).await.unwrap();
+    let (st, _) = s.req(M::POST, "/reporting/unauthenticated/user/verify", None, Some(json!({"email": email.as_str(), "code": "x"}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, v) = s.req(M::POST, "/reporting/unauthenticated/user/verify", None, Some(json!({"email": email.as_str(), "code": code}))).await;
+    assert_eq!(st, 200, "{v}");
+    let sub = json!({"name": "user", "breadcrumbs": [1, 12], "email_token": v["token"], "reported_user_id": bid});
+    let (st, r) = s.req(M::POST, "/reporting/unauthenticated/user", None, Some(sub.clone())).await;
+    assert_eq!(st, 200, "{r}");
+    let (st, _) = s.req(M::POST, "/reporting/unauthenticated/user", None, Some(sub)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "email tokens are single use");
+    let (st, _) = s.req(M::POST, "/reporting/review", None, Some(json!({"token": "abc"}))).await;
+    assert_eq!(st, 200);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM reports WHERE reporter_id = $1 OR reporter_email = $2")
+        .bind(aid.parse::<i64>().unwrap())
+        .bind(&email)
+        .fetch_one(&s.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 4);
+}
+
+#[tokio::test]
+async fn discovery_listing_metadata_and_profile() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("dsa").await;
+    let (b, _) = s.user("dsb").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let name = format!("Zebra Club {gid}");
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}"), Some(&a), Some(json!({"name": name, "description": "stripes and more"}))).await;
+    assert_eq!(st, 200);
+
+    let (st, cats) = s.req(M::GET, "/discovery/categories?primary_only=true", None, None).await;
+    assert_eq!(st, 200);
+    assert!(cats.as_array().unwrap().iter().all(|c| c["is_primary"] == true));
+    let (_, v) = s.get("/discovery/valid-term?term=zebras", &a).await;
+    assert_eq!(v["valid"], true);
+
+    // Settings need MANAGE_GUILD.
+    let (st, _) = s.get(&format!("/guilds/{gid}/discovery-metadata"), &b).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, m) = s.req(M::PATCH, &format!("/guilds/{gid}/discovery-metadata"), Some(&a),
+        Some(json!({"primary_category_id": 1, "keywords": ["zebra", "stripes"], "is_published": true, "about": "All about zebras",
+                    "reasons_to_join": [{"reason": "Zebras", "emoji_name": "🦓"}]}))).await;
+    assert_eq!(st, 200, "{m}");
+    assert_eq!((m["guild_id"].clone(), m["primary_category_id"].clone()), (json!(gid), json!(1)));
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/discovery-metadata"), Some(&a), Some(json!({"primary_category_id": 22}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "22 isn't a primary category");
+    let (st, _) = s.req(M::PUT, &format!("/guilds/{gid}/discovery-categories/22"), Some(&a), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, m) = s.get(&format!("/guilds/{gid}/discovery-metadata"), &a).await;
+    assert_eq!(m["category_ids"], json!([22]));
+    let (st, req) = s.get(&format!("/guilds/{gid}/discovery-requirements"), &a).await;
+    assert_eq!((st, req["valid_rules_channel"].clone()), (StatusCode::OK, json!(false)));
+
+    // Not discoverable yet: no landing page and not in search.
+    let (st, _) = s.req(M::GET, &format!("/discovery/{gid}"), None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE guilds SET features = array_append(features, 'DISCOVERABLE') WHERE id = $1").bind(gid.parse::<i64>().unwrap()).execute(&s.state.db).await.unwrap();
+    let (st, page) = s.req(M::GET, &format!("/discovery/{gid}"), None, None).await;
+    assert_eq!(st, 200, "{page}");
+    assert_eq!((page["guild"]["about"].clone(), page["guild"]["approximate_member_count"].clone()), (json!("All about zebras"), json!(2)));
+    let (_, found) = s.get("/discoverable-guilds/search?query=zebra%20stripes", &b).await;
+    let hit = found["guilds"].as_array().unwrap().iter().find(|g| g["id"] == gid.as_str()).cloned().expect("found by keyword");
+    assert_eq!(hit["primary_category"]["name"], "Gaming");
+    let (_, found) = s.req(M::GET, "/discovery/search?query=zebra", None, None).await;
+    assert!(found["guilds"].as_array().unwrap().iter().any(|g| g["id"] == gid.as_str()));
+    let (_, listed) = s.get(&format!("/discoverable-guilds?guild_ids={gid}"), &b).await;
+    assert_eq!(listed["guilds"][0]["name"], name.as_str());
+    let (_, listed) = s.get("/discoverable-guilds?categories=22", &b).await;
+    assert!(listed["guilds"].as_array().unwrap().iter().any(|g| g["id"] == gid.as_str()));
+
+    // Guild profile: discoverable guilds are visible to anyone; tags need GUILD_TAGS.
+    let (st, p) = s.get(&format!("/guilds/{gid}/profile"), &b).await;
+    assert_eq!((st, p["name"].clone()), (StatusCode::OK, json!(name)));
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/profile"), Some(&a), Some(json!({"tag": "ZEB"}))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+    let (st, p) = s.req(M::PATCH, &format!("/guilds/{gid}/profile"), Some(&a),
+        Some(json!({"description": "new stripes", "brand_color_primary": "#AABBCC", "visibility": 1,
+                    "traits": [{"label": "Friendly", "emoji_name": "😀"}], "game_application_ids": ["123"]}))).await;
+    assert_eq!(st, 200, "{p}");
+    assert_eq!((p["description"].clone(), p["brand_color_primary"].clone(), p["traits"][0]["position"].clone()), (json!("new stripes"), json!("#aabbcc"), json!(0)));
+    assert_eq!(ga.wait("GUILD_UPDATE").await["description"], "new stripes");
+}

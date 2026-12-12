@@ -47,6 +47,8 @@ pub mod audit;
 pub mod uploads;
 pub mod users;
 pub mod account;
+pub mod reports;
+pub mod discovery;
 
 use std::time::Duration;
 
@@ -212,6 +214,8 @@ fn routes() -> Router<State> {
         .merge(announce::routes())
         .merge(webhooks::routes())
         .merge(audit::routes())
+        .merge(reports::routes())
+        .merge(discovery::routes())
 }
 
 pub fn router(state: State) -> Router {
