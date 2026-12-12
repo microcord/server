@@ -2939,3 +2939,53 @@ async fn session_list_and_gateway_rate_limits() {
     let chunk = g1.wait("GUILD_MEMBERS_CHUNK").await;
     assert_eq!(chunk["nonce"], "third");
 }
+
+#[tokio::test]
+async fn feature_read_states() {
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("readstates").await;
+    let (b, _) = s.user("outsider").await;
+    let (gid, _) = s.guild(&a).await;
+    let mut g = Gw::connect(&s, "v=9").await;
+    g.identify(&a, MODERN_CAPS).await;
+
+    // Notification center: a user feature.
+    let (st, r) = s.post(&format!("/users/@me/2/{a_id}/ack"), &a, json!({"token": null})).await;
+    assert_eq!(st, 200, "{r}");
+    let ev = g.wait("USER_NON_CHANNEL_ACK").await;
+    assert_eq!((ev["ack_type"].clone(), ev["entity_id"].clone(), ev["resource_id"].clone()), (json!(2), json!(a_id), json!(a_id)));
+    // A guild type on the user route is refused.
+    let (st, _) = s.post(&format!("/users/@me/1/{a_id}/ack"), &a, json!({})).await;
+    assert_eq!(st, 400);
+
+    // Scheduled events: a guild feature, only for members.
+    let (st, _) = s.post(&format!("/guilds/{gid}/ack/1/1234567890"), &a, json!({})).await;
+    assert_eq!(st, 200);
+    let ev = g.wait("GUILD_FEATURE_ACK").await;
+    assert_eq!((ev["ack_type"].clone(), ev["resource_id"].clone(), ev["entity_id"].clone()), (json!(1), json!(gid), json!("1234567890")));
+    let (st, _) = s.post(&format!("/guilds/{gid}/ack/1/1234567890"), &b, json!({})).await;
+    assert_eq!(st, 404);
+
+    // Bulk acks take feature types too, and acks never move backwards.
+    let (st, _) = s.post("/read-states/ack-bulk", &a, json!({"read_states": [
+        {"read_state_type": 1, "channel_id": gid, "message_id": "999"},
+        {"read_state_type": 3, "channel_id": gid, "message_id": "555"},
+    ]})).await;
+    assert_eq!(st, 204);
+
+    // A new session sees them in READY.
+    let mut g2 = Gw::connect(&s, "v=9").await;
+    let ready = g2.identify(&a, MODERN_CAPS).await;
+    let entries = ready["read_state"]["entries"].as_array().unwrap();
+    let find = |t: i64, id: &str| entries.iter().find(|e| e["read_state_type"] == json!(t) && e["id"] == json!(id)).cloned();
+    assert_eq!(find(1, &gid).unwrap()["last_acked_id"], "1234567890");
+    assert_eq!(find(3, &gid).unwrap()["last_acked_id"], "555");
+    assert_eq!(find(2, &a_id).unwrap()["last_acked_id"], json!(a_id));
+
+    // Deleting one.
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{gid}/messages/ack"), Some(&a), Some(json!({"read_state_type": 3, "version": 2}))).await;
+    assert_eq!(st, 204);
+    let mut g3 = Gw::connect(&s, "v=9").await;
+    let ready = g3.identify(&a, MODERN_CAPS).await;
+    assert!(!ready["read_state"]["entries"].as_array().unwrap().iter().any(|e| e["read_state_type"] == json!(3)));
+}

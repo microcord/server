@@ -53,8 +53,6 @@ pub fn routes() -> Router<State> {
         .route("/tutorial", get(tutorial))
         .route("/tutorial/indicators/suppress", post(accepted))
         .route("/tutorial/indicators/{indicator}", put(accepted))
-        .route("/users/@me/{kind}/{entity}/ack", post(accepted))
-        .route("/guilds/{guild_id}/ack/{kind}/{entity}", post(accepted))
         .route("/users/@me/meaningfully-online", post(accepted))
         .route("/users/@me/survey/{survey_id}/seen", post(accepted))
 }

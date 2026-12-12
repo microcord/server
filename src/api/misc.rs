@@ -149,11 +149,21 @@ struct AckBulk {
 
 async fn ack_bulk(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<AckBulk>) -> ApiResult<Response> {
     for it in b.read_states.iter().take(100) {
-        if it.read_state_type.unwrap_or(0) != 0 {
-            continue;
-        }
         let Ok(cid) = parse_id("channel_id", &it.channel_id) else { continue };
         let Ok(mid) = parse_id("message_id", &it.message_id) else { continue };
+        let kind = it.read_state_type.unwrap_or(0);
+        if kind != 0 {
+            // Guild features need membership; user features are the user's own.
+            let ok = match kind as i16 {
+                super::read_states::NOTIFICATION_CENTER | super::read_states::MESSAGE_REQUESTS => cid == me.id,
+                1..=4 => crate::db::member(&state.db, cid, me.id).await?.is_some(),
+                _ => false,
+            };
+            if ok {
+                super::read_states::store(&state, me.id, kind as i16, cid, mid).await?;
+            }
+            continue;
+        }
         // Skip channels the user cannot see instead of failing the whole batch.
         if super::channels::channel_access(&state, &it.channel_id, me.id).await.is_err() {
             continue;

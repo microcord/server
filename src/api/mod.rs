@@ -13,6 +13,7 @@ pub mod voice;
 pub mod calls;
 pub mod streams;
 pub mod extras;
+pub mod read_states;
 pub mod polls;
 pub mod soundboard;
 pub mod stage;
@@ -124,6 +125,7 @@ fn routes() -> Router<State> {
         .merge(calls::routes())
         .merge(streams::routes())
         .merge(extras::routes())
+        .merge(read_states::routes())
         .merge(polls::routes())
         .merge(soundboard::routes())
         .merge(stage::routes())

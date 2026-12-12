@@ -155,6 +155,8 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
             })
         })
         .collect();
+    let mut read_entries = read_entries;
+    read_entries.extend(crate::api::read_states::ready_entries(state, me.id).await?);
 
     let premium = cfg.features.premium_type;
     let mut ready = json!({
