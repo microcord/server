@@ -22,7 +22,7 @@ pub fn routes() -> Router<State> {
         .route("/oauth2/applications/@me", get(own_application))
         .route("/applications/@me", get(own_application))
         .route("/users/@me/relationships", get(list_relationships).post(send_request))
-        .route("/users/@me/relationships/{user_id}", put(put_relationship).delete(delete_relationship))
+        .route("/users/@me/relationships/{user_id}", put(put_relationship).delete(delete_relationship).patch(patch_relationship))
         .route("/read-states/ack-bulk", post(ack_bulk))
         .route("/voice/regions", get(voice_regions))
         .route("/guilds/{guild_id}/regions", get(voice_regions))
@@ -297,6 +297,29 @@ async fn put_relationship(
     } else {
         befriend(&state, me.id, target).await?;
     }
+    Ok(no_content())
+}
+
+#[derive(Deserialize)]
+struct PatchRelationship {
+    nickname: Option<String>,
+}
+
+/// Sets the private nickname shown for a friend.
+async fn patch_relationship(AxState(state): AxState<State>, Auth(me): Auth, Path(user_id): Path<String>, Json(b): Json<PatchRelationship>) -> ApiResult<Response> {
+    let target = parse_id("user_id", &user_id)?;
+    let nick = b.nickname.filter(|n| !n.is_empty());
+    if nick.as_ref().is_some_and(|n| n.chars().count() > 32) {
+        return Err(ApiError::field("nickname", "BASE_TYPE_MAX_LENGTH", "Must be 32 or fewer in length."));
+    }
+    let kind: Option<i16> = sqlx::query_scalar("UPDATE relationships SET nickname = $3 WHERE user_id = $1 AND target_id = $2 RETURNING type")
+        .bind(me.id)
+        .bind(target)
+        .bind(&nick)
+        .fetch_optional(&state.db)
+        .await?;
+    let kind = kind.ok_or_else(|| ApiError::coded(axum::http::StatusCode::NOT_FOUND, 10070, "Unknown Relationship"))?;
+    state.dispatch_user(me.id, "RELATIONSHIP_UPDATE", json!({"id": target.to_string(), "type": kind, "nickname": nick}));
     Ok(no_content())
 }
 

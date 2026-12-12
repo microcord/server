@@ -1872,3 +1872,100 @@ async fn go_live_streams() {
     assert_eq!(gb.wait("STREAM_DELETE").await["reason"], "parse_failed");
     drop((va, vb));
 }
+
+#[tokio::test]
+async fn settings_pages_and_tools() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("sa").await;
+    let (b, bid) = s.user("sb").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+
+    // Notification settings: stored, sent back, and in the next READY.
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+    let (st, v) = s.req(M::PATCH, &format!("/users/@me/guilds/{gid}/settings"), Some(&a), Some(json!({"muted": true, "channel_overrides": {general.clone(): {"muted": true}}}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["muted"].clone(), v["channel_overrides"][0]["channel_id"].clone(), v["guild_id"].clone()), (json!(true), json!(general), json!(gid)));
+    assert_eq!(ga.wait("USER_GUILD_SETTINGS_UPDATE").await["muted"], true);
+    let (st, v) = s.req(M::PATCH, "/users/@me/guilds/settings", Some(&a), Some(json!({"guilds": {"@me": {"message_notifications": 2}}}))).await;
+    assert_eq!((st, v[0]["guild_id"].clone(), v[0]["message_notifications"].clone()), (StatusCode::OK, Value::Null, json!(2)));
+    let mut ga2 = Gw::connect(&s, "v=9&encoding=json").await;
+    let ready = ga2.identify(&a, MODERN_CAPS).await;
+    let entries = ready["user_guild_settings"]["entries"].as_array().cloned().unwrap_or_default();
+    assert!(entries.iter().any(|e| e["guild_id"] == gid.as_str() && e["muted"] == true), "{entries:?}");
+
+    // Welcome screen and onboarding need Manage Server to change.
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/welcome-screen"), Some(&b), Some(json!({"description": "hi"}))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = s.req(M::PATCH, &format!("/guilds/{gid}/welcome-screen"), Some(&a), Some(json!({"description": "Welcome!", "welcome_channels": [{"channel_id": general, "description": "Say hi"}]}))).await;
+    assert_eq!((st, v["description"].clone()), (StatusCode::OK, json!("Welcome!")));
+    let (_, v) = s.get(&format!("/guilds/{gid}/welcome-screen"), &b).await;
+    assert_eq!(v["welcome_channels"][0]["description"], "Say hi");
+    let (_, v) = s.get(&format!("/guilds/{gid}/onboarding"), &b).await;
+    assert_eq!(v["enabled"], false);
+
+    // Widget is off until turned on.
+    let (st, _) = s.req(M::GET, &format!("/guilds/{gid}/widget.json"), None, None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    s.req(M::PATCH, &format!("/guilds/{gid}/widget"), Some(&a), Some(json!({"enabled": true}))).await;
+    let (st, v) = s.req(M::GET, &format!("/guilds/{gid}/widget.json"), None, None).await;
+    assert_eq!((st, v["id"].clone()), (StatusCode::OK, json!(gid)));
+
+    // Roles: add a member in bulk, count and list.
+    let (_, role) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "helper"})).await;
+    let rid = role["id"].as_str().unwrap().to_string();
+    let (st, v) = s.req(M::PATCH, &format!("/guilds/{gid}/roles/{rid}/members"), Some(&a), Some(json!({"member_ids": [bid]}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v[bid.as_str()]["roles"].as_array().unwrap().contains(&json!(rid)));
+    let (_, v) = s.get(&format!("/guilds/{gid}/roles/member-counts"), &a).await;
+    assert_eq!(v[rid.as_str()], 1);
+    let (_, v) = s.get(&format!("/guilds/{gid}/roles/{rid}/member-ids"), &a).await;
+    assert_eq!(v, json!([bid]));
+    let (_, v) = s.get(&format!("/users/@me/guilds/{gid}/member"), &b).await;
+    assert_eq!(v["user"]["id"], bid.as_str());
+
+    // Forum tags.
+    let (_, forum) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "forum", "type": 15})).await;
+    let fid = forum["id"].as_str().unwrap().to_string();
+    let (st, v) = s.post(&format!("/channels/{fid}/tags"), &a, json!({"name": "bug"})).await;
+    assert_eq!(st, 200, "{v}");
+    let tag = v["available_tags"][0]["id"].as_str().unwrap().to_string();
+    let (_, v) = s.req(M::PUT, &format!("/channels/{fid}/tags/{tag}"), Some(&a), Some(json!({"name": "bugs", "moderated": true}))).await;
+    assert_eq!((v["available_tags"][0]["name"].clone(), v["available_tags"][0]["moderated"].clone()), (json!("bugs"), json!(true)));
+    let (st, _) = s.post(&format!("/channels/{fid}/tags"), &b, json!({"name": "nope"})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (_, v) = s.req(M::DELETE, &format!("/channels/{fid}/tags/{tag}"), Some(&a), None).await;
+    assert_eq!(v["available_tags"], json!([]));
+
+    // Saved messages.
+    let (_, m) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": "remember me"})).await;
+    let mid = m["id"].as_str().unwrap().to_string();
+    let (st, _) = s.req(M::PUT, &format!("/users/@me/saved-messages/{general}/{mid}"), Some(&a), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, v) = s.get("/users/@me/saved-messages", &a).await;
+    assert_eq!(v["saved_messages"][0]["message"]["content"], "remember me");
+    s.req(M::DELETE, &format!("/users/@me/saved-messages/{general}/{mid}"), Some(&a), None).await;
+    let (_, v) = s.get("/users/@me/saved-messages", &a).await;
+    assert_eq!(v["saved_messages"], json!([]));
+
+    // Friend nickname and the DM lookup.
+    s.req(M::PUT, &format!("/users/@me/relationships/{bid}"), Some(&a), Some(json!({}))).await;
+    s.req(M::PUT, &format!("/users/@me/relationships/{aid}"), Some(&b), Some(json!({}))).await;
+    let (st, _) = s.req(M::PATCH, &format!("/users/@me/relationships/{bid}"), Some(&a), Some(json!({"nickname": "Bee"}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, rels) = s.get("/users/@me/relationships", &a).await;
+    assert_eq!(rels.as_array().unwrap().iter().find(|r| r["id"] == bid.as_str()).unwrap()["nickname"], "Bee");
+    let (st, _) = s.get(&format!("/users/@me/dms/{bid}"), &a).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (_, dm) = s.post("/users/@me/channels", &a, json!({"recipient_id": bid})).await;
+    let (_, v) = s.get(&format!("/users/@me/dms/{bid}"), &a).await;
+    assert_eq!(v["id"], dm["id"]);
+
+    // Prune counts offline members without roles; B has a role and just joined.
+    let (_, v) = s.get(&format!("/guilds/{gid}/prune?days=1"), &a).await;
+    assert_eq!(v["pruned"], 0);
+    let (_, v) = s.get(&format!("/guilds/{gid}/preview"), &b).await;
+    assert_eq!(v["approximate_member_count"], 2);
+}

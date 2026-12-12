@@ -25,7 +25,7 @@ pub fn routes() -> Router<State> {
         .route("/users/@me/settings", get(get_settings).patch(patch_settings))
         .route("/users/@me/settings-proto/{kind}", get(get_settings_proto).patch(patch_settings_proto))
         .route("/users/{user_id}", get(get_user))
-        .route("/users/{user_id}/profile", get(get_profile))
+        .route("/users/{user_id}/profile", get(get_profile).patch(patch_profile))
 }
 
 async fn get_me(AxState(state): AxState<State>, Auth(me): Auth) -> Json<Value> {
@@ -178,6 +178,16 @@ async fn get_user(AxState(state): AxState<State>, Auth(_me): Auth, Path(user_id)
 #[derive(Deserialize)]
 struct ProfileQuery {
     guild_id: Option<String>,
+}
+
+/// The profile editor saves bio, pronouns, accent colour and banner here; they
+/// are the same fields PATCH /users/@me takes.
+async fn patch_profile(st: AxState<State>, auth: Auth, Path(user_id): Path<String>, body: Json<PatchMe>) -> ApiResult<Json<Value>> {
+    if user_id != "@me" {
+        return Err(ApiError::missing_access());
+    }
+    let user = patch_me(st, auth, body).await?;
+    Ok(Json(json!({"bio": user.0.get("bio"), "accent_color": user.0.get("accent_color"), "banner": user.0.get("banner"), "pronouns": user.0.get("pronouns").cloned().unwrap_or(json!("")), "theme_colors": null, "popout_animation_particle_type": null, "emoji": null, "profile_effect": null})))
 }
 
 async fn get_profile(

@@ -138,6 +138,8 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
         .map(|f| state.gateway.presences.json(*f, None))
         .collect();
 
+    let ugs = crate::api::extras::ready_entries(state, me.id).await?;
+
     // Read states.
     let rs = crate::db::read_states(db, me.id).await?;
     let read_entries: Vec<Value> = rs
@@ -159,7 +161,7 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
         "_trace": [format!("[\"{}\",{{\"micros\":0}}]", cfg.instance.name)],
         "v": 9,
         "user": me.private_json(premium),
-        "user_guild_settings": versioned(caps, Caps::VERSIONED_USER_GUILD_SETTINGS, vec![]),
+        "user_guild_settings": versioned(caps, Caps::VERSIONED_USER_GUILD_SETTINGS, ugs),
         "read_state": versioned(caps, Caps::VERSIONED_READ_STATES, read_entries),
         "guilds": guilds,
         "guild_join_requests": [],
