@@ -13,6 +13,11 @@ What works, roughly in the order it was built:
   messages, replies, mentions, pins, typing, read states, DMs and group DMs, friends and
   blocks, notes on users, presence, the lazy member list, RESUME, JSON/ETF with
   zlib-stream or zstd-stream compression.
+- **Accounts:** two-factor login with an authenticator app, security keys (WebAuthn, ES256)
+  and backup codes, the two-factor prompt before sensitive changes (`60003` and
+  `/mfa/finish`), and disabling or deleting your own account (restored by logging in again
+  until `security.account_deletion_days` runs out, then erased). SMS codes aren't
+  supported, and with no mail server, viewing backup codes asks only for the password.
 - **Files:** avatars, banners, guild and group DM icons, attachments (upload slots and
   multipart), custom emojis, stickers, reactions (normal and burst), member avatars, link
   previews (with a guard against fetching private addresses).

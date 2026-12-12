@@ -773,6 +773,16 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
     if !deliver {
         return;
     }
+    // The account was disabled or deleted: drop the connection like a bad token.
+    if name == "__LOGOUT" {
+        let i = sess.inner.lock().await;
+        if let Some((_, tx)) = &i.out {
+            let _ = tx.send(Out::Close(close::AUTHENTICATION_FAILED, "Authentication failed."));
+        }
+        drop(i);
+        sess.close();
+        return;
+    }
 
     let cap = state.cfg.gateway.resume_buffer;
     let data = if name == "GUILD_CREATE" && sess.caps.has(Caps::CLIENT_STATE_V2) {

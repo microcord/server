@@ -191,6 +191,8 @@ fn suggest_username(global: &str) -> String {
 struct LoginBody {
     login: String,
     password: String,
+    #[serde(default)]
+    undelete: bool,
 }
 
 async fn login(AxState(state): AxState<State>, Json(body): Json<LoginBody>) -> ApiResult<Json<Value>> {
@@ -210,9 +212,38 @@ async fn login(AxState(state): AxState<State>, Json(body): Json<LoginBody>) -> A
         return Err(invalid());
     }
     if user.disabled {
-        return Err(ApiError::field("login", "ACCOUNT_DISABLED", "This account is disabled."));
+        if !user.self_disabled {
+            return Err(ApiError::field("login", "ACCOUNT_DISABLED", "This account is disabled."));
+        }
+        // The client offers to restore it, then logs in again with `undelete`.
+        if !body.undelete {
+            return Err(match user.deletion_scheduled_at {
+                Some(_) => ApiError::coded(axum::http::StatusCode::BAD_REQUEST, 20011, "This account is scheduled for deletion."),
+                None => ApiError::coded(axum::http::StatusCode::BAD_REQUEST, 20013, "This account is disabled."),
+            });
+        }
     }
-    let token = crate::auth::create_token(&state.cfg.security.token_secret, user.id, Utc::now().timestamp());
+    if user.mfa_enabled {
+        return Ok(Json(super::mfa::login_challenge(&state, &user, body.undelete && user.self_disabled).await?));
+    }
+    finish_login(&state, &user, body.undelete && user.self_disabled).await
+}
+
+/// Issues the token once every check has passed, restoring a self-disabled account if asked.
+pub async fn finish_login(state: &State, user: &crate::models::UserRow, undelete: bool) -> ApiResult<Json<Value>> {
+    let now = Utc::now();
+    if user.disabled {
+        if !(undelete && user.self_disabled) {
+            return Err(ApiError::coded(axum::http::StatusCode::BAD_REQUEST, 20013, "This account is disabled."));
+        }
+        let cutoff = chrono::DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now);
+        sqlx::query("UPDATE users SET disabled = false, self_disabled = false, deletion_scheduled_at = NULL, tokens_valid_after = $2 WHERE id = $1")
+            .bind(user.id)
+            .bind(cutoff)
+            .execute(&state.db)
+            .await?;
+    }
+    let token = crate::auth::create_token(&state.cfg.security.token_secret, user.id, now.timestamp());
     Ok(Json(json!({
         "user_id": user.id.to_string(),
         "token": token,

@@ -19,6 +19,7 @@ struct Server {
     cdn: String,
     voice: String,
     http: Client,
+    state: Arc<dcb::state::AppState>,
 }
 
 async fn server() -> Option<Server> {
@@ -73,7 +74,7 @@ async fn server_with(tweak: impl FnOnce(&mut dcb::config::Config)) -> Option<Ser
     tokio::spawn(async move { axum::serve(cdn_l, cdn_app).await.unwrap() });
     let (voice_app, _) = dcb::voice::start(state.clone()).await.unwrap();
     tokio::spawn(async move { axum::serve(voice_l, voice_app).await.unwrap() });
-    Some(Server { api, gw, cdn, voice, http: Client::new() })
+    Some(Server { api, gw, cdn, voice, http: Client::new(), state })
 }
 
 fn unique(prefix: &str) -> String {
@@ -219,6 +220,17 @@ impl Gw {
                 self.seq = s;
             }
             return v;
+        }
+    }
+
+    /// Reads until the server closes the connection and returns the close code.
+    async fn close_code(&mut self) -> u16 {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), self.ws.next()).await.expect("gateway timed out") {
+                Some(Ok(Message::Close(Some(f)))) => return u16::from(f.code),
+                Some(Ok(_)) => continue,
+                other => panic!("expected a close frame, got {other:?}"),
+            }
         }
     }
 
@@ -2368,4 +2380,177 @@ async fn user_notes_round_trip() {
     s.req(M::PUT, &format!("/users/@me/notes/{bid}"), Some(&a), Some(json!({"note": ""}))).await;
     let (st, _) = s.get(&format!("/users/@me/notes/{bid}"), &a).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+fn totp_now(secret: &str, ahead: i64) -> String {
+    let key = dcb::mfa::base32_decode(secret).unwrap();
+    let step = (chrono::Utc::now().timestamp() / 30 + ahead) as u64;
+    format!("{:06}", dcb::mfa::totp_at(&key, step))
+}
+
+#[tokio::test]
+async fn two_factor_login_and_reprompts() {
+    use reqwest::Method as M;
+    let Some(s) = server_with(|c| c.security.webauthn_origins = vec!["https://chat.test".into()]).await else { return };
+    let (a, aid) = s.user("mfa").await;
+    let (_, me) = s.get("/users/@me", &a).await;
+    let email = me["email"].as_str().unwrap().to_string();
+    let pw = "correct horse battery";
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+
+    // Turning TOTP on: password first, then the secret and a code.
+    let (st, v) = s.post("/users/@me/mfa/totp/enable", &a, json!({"password": "nope"})).await;
+    assert_eq!((st, v["code"].as_u64()), (StatusCode::BAD_REQUEST, Some(50035)), "{v}");
+    let (st, v) = s.post("/users/@me/mfa/totp/enable", &a, json!({"password": pw})).await;
+    assert_eq!(v["code"], 60005, "{st} {v}");
+    let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let (st, v) = s.post("/users/@me/mfa/totp/enable", &a, json!({"password": pw, "secret": secret, "code": "000000"})).await;
+    assert_eq!(v["code"], 60008, "{st} {v}");
+    let (st, v) = s.post("/users/@me/mfa/totp/enable", &a, json!({"password": pw, "secret": secret, "code": totp_now(secret, 0)})).await;
+    assert_eq!(st, 200, "{v}");
+    let codes: Vec<String> = v["backup_codes"].as_array().unwrap().iter().map(|c| c["code"].as_str().unwrap().to_string()).collect();
+    assert_eq!(codes.len(), 10);
+    let upd = ga.wait("USER_UPDATE").await;
+    assert_eq!((upd["mfa_enabled"].as_bool(), upd["authenticator_types"].clone()), (Some(true), json!([2])));
+    let (st, _) = s.get("/users/@me", &a).await;
+    assert_eq!(st, 401, "turning two-factor on replaces the token");
+    let a = v["token"].as_str().unwrap().to_string();
+
+    // Logging in now takes a second step.
+    let login = |body: Value| s.req(M::POST, "/auth/login", None, Some(body));
+    let (_, l) = login(json!({"login": email, "password": pw})).await;
+    assert_eq!((l["mfa"].as_bool(), l["totp"].as_bool(), l["token"].is_null()), (Some(true), Some(true), true), "{l}");
+    let ticket = l["ticket"].as_str().unwrap();
+    let (_, v) = s.req(M::POST, "/auth/mfa/totp", None, Some(json!({"ticket": ticket, "code": "123456"}))).await;
+    assert_eq!(v["code"], 60008);
+    let dashed = format!("{}-{}", &codes[0][..4], &codes[0][4..]);
+    let (st, v) = s.req(M::POST, "/auth/mfa/totp", None, Some(json!({"ticket": ticket, "code": dashed}))).await;
+    assert_eq!(st, 200, "a backup code works in the TOTP box: {v}");
+    let (st, _) = s.get("/users/@me", v["token"].as_str().unwrap()).await;
+    assert_eq!(st, 200);
+    let (_, v) = s.req(M::POST, "/auth/mfa/totp", None, Some(json!({"ticket": ticket, "code": codes[1]}))).await;
+    assert_eq!(v["code"], 60006, "a ticket works once");
+
+    // Sensitive routes ask again, and a passed check opens them for a few minutes.
+    let (st, v) = s.post("/users/@me/mfa/webauthn/credentials", &a, json!({})).await;
+    assert_eq!((st, v["code"].as_u64()), (StatusCode::UNAUTHORIZED, Some(60003)), "{v}");
+    let types: Vec<&str> = v["mfa"]["methods"].as_array().unwrap().iter().map(|m| m["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["totp", "backup"]);
+    let (st, f) = s.post("/mfa/finish", &a, json!({"ticket": v["mfa"]["ticket"], "mfa_type": "backup", "data": codes[0]})).await;
+    assert_eq!(f["code"], 60008, "a used backup code is spent: {st} {f}");
+    let (st, f) = s.post("/mfa/finish", &a, json!({"ticket": v["mfa"]["ticket"], "mfa_type": "backup", "data": codes[1]})).await;
+    assert_eq!(st, 200, "{f}");
+    let elevated = f["token"].as_str().unwrap().to_string();
+    let with_mfa = |m: M, path: &str, body: Value| {
+        s.http.request(m, format!("{}/api/v9{path}", s.api)).header("authorization", &a).header("x-discord-mfa-authorization", &elevated).json(&body).send()
+    };
+
+    // A security key, through a software authenticator.
+    let r: Value = with_mfa(M::POST, "/users/@me/mfa/webauthn/credentials", json!({})).await.unwrap().json().await.unwrap();
+    let mut key = dcb::mfa::soft::Authenticator::new("https://chat.test");
+    let cred = key.create(r["challenge"].as_str().unwrap());
+    let (st, k) = s.post("/users/@me/mfa/webauthn/credentials", &a, json!({"name": "Desk key", "ticket": r["ticket"], "credential": cred})).await;
+    assert_eq!(st, 200, "{k}");
+    assert_eq!((k["type"].as_i64(), k["name"].as_str()), (Some(1), Some("Desk key")));
+    assert_eq!(ga.wait("AUTHENTICATOR_CREATE").await["name"], "Desk key");
+    let (_, list) = s.get("/users/@me/mfa/webauthn/credentials", &a).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    let (_, l) = login(json!({"login": email, "password": pw})).await;
+    let assertion = key.get(l["webauthn"].as_str().expect("a webauthn challenge"));
+    let (st, v) = s.req(M::POST, "/auth/mfa/webauthn", None, Some(json!({"ticket": l["ticket"], "code": assertion}))).await;
+    assert_eq!(st, 200, "{v}");
+    let (_, l2) = login(json!({"login": email, "password": pw})).await;
+    let (_, v) = s.req(M::POST, "/auth/mfa/webauthn", None, Some(json!({"ticket": l2["ticket"], "code": assertion}))).await;
+    assert_eq!(v["code"], 60008, "an assertion for another ticket fails");
+
+    let r = with_mfa(M::PATCH, &format!("/users/@me/mfa/webauthn/credentials/{}", k["id"].as_str().unwrap()), json!({"name": "Spare key"})).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(ga.wait("AUTHENTICATOR_UPDATE").await["name"], "Spare key");
+
+    // Backup codes: view, then regenerate.
+    let (_, n) = s.post("/auth/verify/view-backup-codes-challenge", &a, json!({"password": pw})).await;
+    let (st, b) = s.post("/users/@me/mfa/codes-verification", &a, json!({"key": "ignored", "nonce": n["nonce"], "regenerate": false})).await;
+    assert_eq!(st, 200, "{b}");
+    let used = b["backup_codes"].as_array().unwrap().iter().filter(|c| c["consumed"] == true).count();
+    assert_eq!(used, 2);
+    let (_, b) = s.post("/users/@me/mfa/codes-verification", &a, json!({"key": "ignored", "nonce": n["regenerate_nonce"], "regenerate": true})).await;
+    let fresh: Vec<String> = b["backup_codes"].as_array().unwrap().iter().map(|c| c["code"].as_str().unwrap().to_string()).collect();
+    assert_eq!(fresh.len(), 10);
+    assert!(!fresh.contains(&codes[2]));
+    let (st, _) = s.post("/users/@me/mfa/codes-verification", &a, json!({"key": "ignored", "nonce": n["nonce"]})).await;
+    assert_eq!(st, 400, "a nonce works once");
+
+    // Removing both factors turns two-factor off.
+    let r = with_mfa(M::DELETE, &format!("/users/@me/mfa/webauthn/credentials/{}", k["id"].as_str().unwrap()), json!({})).await.unwrap();
+    assert_eq!(r.status(), 204);
+    let r: Value = with_mfa(M::POST, "/users/@me/mfa/totp/disable", json!({})).await.unwrap().json().await.unwrap();
+    let a = r["token"].as_str().expect("a new token").to_string();
+    let (_, me) = s.get("/users/@me", &a).await;
+    assert_eq!((me["mfa_enabled"].as_bool(), me["authenticator_types"].clone()), (Some(false), json!([])), "{me}");
+    let (_, l) = login(json!({"login": email, "password": pw})).await;
+    assert!(l["token"].is_string(), "{l}");
+    let _ = aid;
+}
+
+#[tokio::test]
+async fn disable_and_delete_accounts() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let pw = "correct horse battery";
+    let (a, _) = s.user("dis").await;
+    let (_, me) = s.get("/users/@me", &a).await;
+    let email = me["email"].as_str().unwrap().to_string();
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+
+    let (st, _) = s.post("/users/@me/disable", &a, json!({"password": "wrong"})).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.post("/users/@me/disable", &a, json!({"password": pw})).await;
+    assert_eq!(st, 204);
+    assert_eq!(ga.close_code().await, 4004);
+    let (st, _) = s.get("/users/@me", &a).await;
+    assert_eq!(st, 401);
+    let login = |body: Value| s.req(M::POST, "/auth/login", None, Some(body));
+    let (_, v) = login(json!({"login": email, "password": pw})).await;
+    assert_eq!(v["code"], 20013, "{v}");
+    let (_, v) = login(json!({"login": email, "password": pw, "undelete": true})).await;
+    let a = v["token"].as_str().expect("restored").to_string();
+    let (st, _) = s.get("/users/@me", &a).await;
+    assert_eq!(st, 200);
+
+    // Owners must hand their servers over first.
+    let (gid, _) = s.guild(&a).await;
+    let (_, v) = s.post("/users/@me/delete", &a, json!({"password": pw})).await;
+    assert_eq!(v["code"], 40011);
+    let (st, _) = s.req(M::POST, &format!("/guilds/{gid}/delete"), Some(&a), Some(json!({}))).await;
+    assert_eq!(st, 204);
+
+    // A friend, to see the friendship go when the account is erased.
+    let (b, bid) = s.user("disf").await;
+    let (_, me) = s.get("/users/@me", &a).await;
+    let aid = me["id"].as_str().unwrap().to_string();
+    s.req(M::PUT, &format!("/users/@me/relationships/{bid}"), Some(&a), Some(json!({}))).await;
+    s.req(M::PUT, &format!("/users/@me/relationships/{aid}"), Some(&b), Some(json!({}))).await;
+    let mut gb = Gw::connect(&s, "v=9&encoding=json").await;
+    gb.identify(&b, MODERN_CAPS).await;
+
+    let (st, _) = s.post("/users/@me/delete", &a, json!({"password": pw})).await;
+    assert_eq!(st, 204);
+    let (_, v) = login(json!({"login": email, "password": pw})).await;
+    assert_eq!(v["code"], 20011, "{v}");
+
+    // Once the grace period is over the account is erased.
+    sqlx::query("UPDATE users SET deletion_scheduled_at = now() - interval '1 day' WHERE id = $1")
+        .bind(aid.parse::<i64>().unwrap())
+        .execute(&s.state.db)
+        .await
+        .unwrap();
+    assert!(dcb::api::mfa::purge_deleted(&s.state).await.unwrap() >= 1);
+    assert_eq!(gb.wait("RELATIONSHIP_REMOVE").await["id"], aid.as_str());
+    let (_, u) = s.get(&format!("/users/{aid}"), &b).await;
+    assert!(u["username"].as_str().unwrap().starts_with("deleted_user_"), "{u}");
+    let (_, v) = login(json!({"login": email, "password": pw})).await;
+    assert_eq!(v["code"], 50035, "the login is gone: {v}");
 }

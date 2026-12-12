@@ -256,11 +256,33 @@ pub struct SecurityConfig {
     /// Empty means a random one per start (all tokens break on restart).
     pub token_secret: String,
     pub min_password_length: usize,
+    /// WebAuthn relying party id: the domain security keys are bound to.
+    /// Empty means the host of `api.public_url`.
+    pub webauthn_rp_id: String,
+    /// Extra page origins allowed to use security keys, besides https pages on the rp id's domain.
+    pub webauthn_origins: Vec<String>,
+    /// How long a self-deleted account can still be restored by logging in.
+    pub account_deletion_days: u32,
 }
 
 impl Default for SecurityConfig {
     fn default() -> Self {
-        Self { token_secret: String::new(), min_password_length: 8 }
+        Self {
+            token_secret: String::new(),
+            min_password_length: 8,
+            webauthn_rp_id: String::new(),
+            webauthn_origins: Vec::new(),
+            account_deletion_days: 14,
+        }
+    }
+}
+
+impl Config {
+    pub fn webauthn_rp_id(&self) -> String {
+        if !self.security.webauthn_rp_id.is_empty() {
+            return self.security.webauthn_rp_id.clone();
+        }
+        url::Url::parse(&self.api.public_url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "localhost".into())
     }
 }
 

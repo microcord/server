@@ -163,9 +163,12 @@ pub struct UserRow {
     pub disabled: bool,
     pub deleted: bool,
     pub tokens_valid_after: DateTime<Utc>,
+    pub authenticator_types: Vec<i16>,
+    pub deletion_scheduled_at: Option<DateTime<Utc>>,
+    pub self_disabled: bool,
 }
 
-pub const USER_COLUMNS: &str = "id, username, discriminator, global_name, avatar, banner, accent_color, bio, pronouns, email, phone, verified, mfa_enabled, flags, premium_type, bot, system, locale, disabled, deleted, tokens_valid_after";
+pub const USER_COLUMNS: &str = "id, username, discriminator, global_name, avatar, banner, accent_color, bio, pronouns, email, phone, verified, mfa_enabled, flags, premium_type, bot, system, locale, disabled, deleted, tokens_valid_after, authenticator_types, deletion_scheduled_at, self_disabled";
 
 impl UserRow {
     pub fn discriminator_str(&self) -> String {
@@ -218,7 +221,7 @@ impl UserRow {
             "premium_usage_flags": 0,
             "mobile": false,
             "desktop": false,
-            "authenticator_types": [],
+            "authenticator_types": self.authenticator_types,
             "age_verification_status": 1,
         });
         for (k, val) in extra.as_object().unwrap() {

@@ -1,6 +1,7 @@
 //! REST API.
 
 pub mod auth;
+pub mod mfa;
 pub mod channels;
 pub mod emojis;
 pub mod events;
@@ -84,6 +85,7 @@ pub fn parse_id(field: &str, s: &str) -> Result<i64, ApiError> {
 fn routes() -> Router<State> {
     Router::new()
         .merge(auth::routes())
+        .merge(mfa::routes())
         .merge(users::routes())
         .merge(guilds::routes())
         .merge(channels::routes())

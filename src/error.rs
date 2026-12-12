@@ -15,6 +15,8 @@ pub enum ApiError {
     /// Invalid Form Body (50035) with field errors.
     Form(FormErrors),
     RateLimited { retry_after: f64, global: bool },
+    /// 60003: the action needs a fresh two-factor check (see `/mfa/finish`).
+    MfaRequired { ticket: String, methods: serde_json::Value },
     Internal(String),
 }
 
@@ -108,6 +110,15 @@ impl IntoResponse for ApiError {
                 }
                 res
             }
+            ApiError::MfaRequired { ticket, methods } => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "message": "Two factor is required for this operation",
+                    "code": 60003,
+                    "mfa": {"ticket": ticket, "methods": methods},
+                })),
+            )
+                .into_response(),
             ApiError::Internal(e) => {
                 tracing::error!("internal error: {e}");
                 (

@@ -89,6 +89,9 @@ process_id = 0
 # Generate one with:  openssl rand -hex 32
 token_secret = ""
 min_password_length = 8
+webauthn_rp_id = ""                    # domain security keys are bound to; empty = host of api.public_url
+webauthn_origins = []                  # extra page origins allowed to use security keys
+account_deletion_days = 14             # a self-deleted account can be restored by logging in until then
 
 [registration]
 mode = "open"                          # "open", "invite" (needs an invite code) or "closed"

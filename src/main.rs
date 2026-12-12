@@ -94,6 +94,14 @@ async fn main() -> anyhow::Result<()> {
                 if let Err(e) = dcb::api::events::finish_due(&state).await {
                     tracing::warn!("ending scheduled events failed: {e}");
                 }
+                match dcb::api::mfa::purge_deleted(&state).await {
+                    Ok(n) if n > 0 => tracing::info!("erased {n} deleted accounts"),
+                    Err(e) => tracing::warn!("erasing deleted accounts failed: {e:?}"),
+                    _ => {}
+                }
+                if let Err(e) = dcb::api::mfa::sweep(&state).await {
+                    tracing::warn!("sweeping two-factor tickets failed: {e}");
+                }
                 if ticks % 10 == 0 {
                     match state.storage.sweep("pending", Duration::from_secs(2 * 3600)).await {
                         Ok(n) if n > 0 => tracing::info!("removed {n} abandoned uploads"),

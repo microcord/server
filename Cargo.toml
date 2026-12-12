@@ -45,6 +45,8 @@ url = "2"
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
 p256 = { version = "0.13", features = ["ecdsa"] }
+sha1 = "0.10"
+ciborium = "0.2"
 tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]

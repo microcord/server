@@ -15,6 +15,7 @@ pub mod s3;
 pub mod ratelimit;
 pub mod snowflake;
 pub mod single_port;
+pub mod mfa;
 pub mod state;
 pub mod storage;
 pub mod unfurl;
