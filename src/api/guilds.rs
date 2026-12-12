@@ -506,6 +506,15 @@ async fn create_channel(
             .unwrap_or(0),
     };
     let overwrites = b.permission_overwrites.clone().unwrap_or_default();
+    if !overwrites.is_empty() {
+        require(&ctx, perm::MANAGE_ROLES)?;
+        if !crate::permissions::overwrites_valid(&overwrites) {
+            return Err(ApiError::field("permission_overwrites", "BASE_TYPE_BAD_LENGTH", "Invalid permission overwrites."));
+        }
+        if !ctx.has(perm::ADMINISTRATOR) && crate::permissions::overwrite_changes(&[], &overwrites) & !ctx.base() != 0 {
+            return Err(ApiError::missing_permissions());
+        }
+    }
     let id = state.next_id();
     let voice = channel_type::is_voice(kind);
     let ch = sqlx::query_as::<_, ChannelRow>(&format!(

@@ -100,6 +100,31 @@ pub struct Overwrite {
     pub deny: u64,
 }
 
+/// Most overwrites a channel may carry.
+pub const MAX_OVERWRITES: usize = 500;
+
+/// Every permission bit that changes between two overwrite lists: allowed,
+/// denied or cleared, for any role or member. Someone editing overwrites may
+/// only touch bits they hold themselves.
+pub fn overwrite_changes(old: &[Overwrite], new: &[Overwrite]) -> u64 {
+    let find = |list: &[Overwrite], id: i64| list.iter().find(|o| o.id == id).map(|o| (o.allow, o.deny)).unwrap_or((0, 0));
+    let mut changed = 0;
+    for o in old.iter().chain(new) {
+        let (oa, od) = find(old, o.id);
+        let (na, nd) = find(new, o.id);
+        changed |= (oa ^ na) | (od ^ nd);
+    }
+    changed
+}
+
+/// Checks the shape of a new overwrite list: role or member kinds only, no
+/// repeated ids, and not too many.
+pub fn overwrites_valid(list: &[Overwrite]) -> bool {
+    list.len() <= MAX_OVERWRITES
+        && list.iter().all(|o| matches!(o.kind, 0 | 1))
+        && list.iter().enumerate().all(|(i, o)| !list[..i].iter().any(|p| p.id == o.id))
+}
+
 /// A role's id and permissions, enough to compute.
 #[derive(Debug, Clone, Copy)]
 pub struct RolePerm {
@@ -171,6 +196,20 @@ pub fn channel_permissions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overwrite_edits_count_every_touched_bit() {
+        let old = vec![Overwrite { id: 1, kind: 0, allow: SEND_MESSAGES, deny: 0 }];
+        let same = old.clone();
+        assert_eq!(overwrite_changes(&old, &same), 0);
+        let grant = vec![Overwrite { id: 1, kind: 0, allow: SEND_MESSAGES | ADMINISTRATOR, deny: 0 }];
+        assert_eq!(overwrite_changes(&old, &grant), ADMINISTRATOR);
+        assert_eq!(overwrite_changes(&old, &[]), SEND_MESSAGES);
+        let other = vec![old[0].clone(), Overwrite { id: 2, kind: 1, allow: 0, deny: VIEW_CHANNEL }];
+        assert_eq!(overwrite_changes(&old, &other), VIEW_CHANNEL);
+        assert!(!overwrites_valid(&[old[0].clone(), old[0].clone()]));
+        assert!(!overwrites_valid(&[Overwrite { id: 3, kind: 7, allow: 0, deny: 0 }]));
+    }
 
     #[test]
     fn owner_has_all() {

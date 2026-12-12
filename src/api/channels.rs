@@ -187,8 +187,9 @@ async fn patch_channel(
     let gid = a.ch.guild_id.unwrap();
     let editing_overwrites = b.permission_overwrites.is_some();
     a.require(perm::MANAGE_CHANNELS)?;
-    if editing_overwrites {
+    if let Some(ow) = &b.permission_overwrites {
         a.require(perm::MANAGE_ROLES)?;
+        check_overwrite_edit(&a, a.ch.overwrites(), ow)?;
     }
     let mut errs = FormErrors::default();
     let name = b.name.as_deref().map(|n| validate_channel_name(n, a.ch.kind, state.cfg.limits.channel_name_max, &mut errs));
@@ -1304,14 +1305,10 @@ async fn put_overwrite(
     };
     a.require(perm::MANAGE_ROLES)?;
     let oid = parse_id("overwrite_id", &overwrite_id)?;
-    // Cannot grant or deny what you do not have (admins excepted).
-    let ctx = a.ctx.as_ref().unwrap();
-    if !ctx.has(perm::ADMINISTRATOR) && (b.allow | b.deny) & !a.perms != 0 {
-        return Err(ApiError::missing_permissions());
-    }
     let mut ows: Vec<Overwrite> = a.ch.overwrites().to_vec();
     ows.retain(|o| o.id != oid);
     ows.push(Overwrite { id: oid, kind: b.kind, allow: b.allow, deny: b.deny });
+    check_overwrite_edit(&a, a.ch.overwrites(), &ows)?;
     save_overwrites(&state, gid, a.ch.id, &ows).await?;
     Ok(no_content())
 }
@@ -1329,8 +1326,22 @@ async fn delete_overwrite(
     let oid = parse_id("overwrite_id", &overwrite_id)?;
     let mut ows: Vec<Overwrite> = a.ch.overwrites().to_vec();
     ows.retain(|o| o.id != oid);
+    check_overwrite_edit(&a, a.ch.overwrites(), &ows)?;
     save_overwrites(&state, gid, a.ch.id, &ows).await?;
     Ok(no_content())
+}
+
+/// Overwrites may only allow, deny or clear permissions the editor holds in
+/// the channel, as on Discord. Administrators may change anything.
+fn check_overwrite_edit(a: &Access, old: &[Overwrite], new: &[Overwrite]) -> ApiResult<()> {
+    if !crate::permissions::overwrites_valid(new) {
+        return Err(ApiError::field("permission_overwrites", "BASE_TYPE_BAD_LENGTH", "Invalid permission overwrites."));
+    }
+    let admin = a.ctx.as_ref().is_some_and(|c| c.has(perm::ADMINISTRATOR));
+    if !admin && crate::permissions::overwrite_changes(old, new) & !a.perms != 0 {
+        return Err(ApiError::missing_permissions());
+    }
+    Ok(())
 }
 
 async fn save_overwrites(state: &State, gid: i64, cid: i64, ows: &[Overwrite]) -> ApiResult<()> {

@@ -4462,6 +4462,40 @@ async fn guild_settings_only_point_at_own_channels() {
 }
 
 #[tokio::test]
+async fn overwrites_only_touch_permissions_the_editor_holds() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("ow_owner").await;
+    let (b, b_id) = s.user("ow_mod").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    // Manage Channels and Manage Roles, but not Manage Server or Administrator.
+    let (_, role) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "chanmod", "permissions": ((1u64 << 28) | 16).to_string()})).await;
+    let rid = role["id"].as_str().unwrap().to_string();
+    let (st, _) = s.req(M::PUT, &format!("/guilds/{gid}/members/{b_id}/roles/{rid}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+
+    let grant = |bits: u64| json!([{"id": gid, "type": 0, "allow": bits.to_string(), "deny": "0"}]);
+    let (st, _) = s.post(&format!("/guilds/{gid}/channels"), &b, json!({"name": "sneaky", "permission_overwrites": grant(32)})).await;
+    assert_eq!(st, 403, "can't create a channel that hands out Manage Server");
+    let (st, v) = s.post(&format!("/guilds/{gid}/channels"), &b, json!({"name": "quiet", "permission_overwrites": [{"id": gid, "type": 0, "allow": "0", "deny": "2048"}]})).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, _) = s.req(M::PATCH, &format!("/channels/{general}"), Some(&b), Some(json!({"permission_overwrites": grant(8)}))).await;
+    assert_eq!(st, 403, "can't patch in Administrator");
+    let (st, _) = s.req(M::PUT, &format!("/channels/{general}/permissions/{gid}"), Some(&b), Some(json!({"type": 0, "allow": "32", "deny": "0"}))).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.req(M::PATCH, &format!("/channels/{general}"), Some(&b), Some(json!({"permission_overwrites": [{"id": gid, "type": 0}, {"id": gid, "type": 0}]}))).await;
+    assert_eq!(st, 400, "repeated ids");
+    // The owner denies Manage Server here; the moderator can't lift that.
+    let (st, _) = s.req(M::PUT, &format!("/channels/{general}/permissions/{rid}"), Some(&a), Some(json!({"type": 0, "allow": "0", "deny": "32"}))).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.req(M::DELETE, &format!("/channels/{general}/permissions/{rid}"), Some(&b), None).await;
+    assert_eq!(st, 403);
+    let (st, v) = s.req(M::PATCH, &format!("/channels/{general}"), Some(&b), Some(json!({"permission_overwrites": [{"id": rid, "type": 0, "allow": "0", "deny": "1056"}]}))).await;
+    assert_eq!(st, 200, "editing bits it holds is fine: {v}");
+}
+
+#[tokio::test]
 async fn member_profile_onboarding_and_server_guide() {
     use reqwest::Method as M;
     let Some(s) = server().await else { return };
