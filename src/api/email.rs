@@ -133,7 +133,7 @@ struct Forgot {
 async fn forgot(AxState(state): AxState<State>, Json(b): Json<Forgot>) -> ApiResult<Json<Value>> {
     let login = b.login.trim();
     if !login.contains('@') {
-        return Err(ApiError::field("login", "PHONE_NUMBER_UNSUPPORTED", "Phone numbers are not supported on this server. Use your email address."));
+        return super::recovery::forgot_phone(&state, login).await;
     }
     let cfg = &state.cfg.mail;
     if let Some(user) = user_by_email(&state, login).await? {
@@ -170,7 +170,10 @@ async fn reset(AxState(state): AxState<State>, Json(b): Json<Reset>) -> ApiResul
     if len < min || len > 72 {
         return Err(ApiError::field("password", "BASE_TYPE_BAD_LENGTH", format!("Must be between {min} and 72 in length.")));
     }
-    let (user_id, email) = peek(&state, &b.token, RESET).await?.ok_or_else(|| bad_token("Invalid password reset token"))?;
+    let Some((user_id, email)) = peek(&state, &b.token, RESET).await? else {
+        // Not a mailed link: a token from verifying a phone number.
+        return super::recovery::reset_phone(&state, &b.token, b.password, b.method.as_deref(), b.ticket.as_deref(), b.code.as_deref()).await;
+    };
     let user = crate::db::user(&state.db, user_id).await?.ok_or_else(|| bad_token("Invalid password reset token"))?;
     if user.mfa_enabled {
         match (&b.ticket, &b.code) {

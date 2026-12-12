@@ -119,7 +119,7 @@ async fn set_phone(state: &State, me: &crate::models::UserRow, b: AddBody, rever
     if !password_ok(state, me.id, b.password).await? {
         return Err(wrong_password());
     }
-    let (phone, purpose) = sms::take_token(state, &token).await?.ok_or_else(|| ApiError::field("phone_token", "TOKEN_INVALID", "Invalid phone verification token."))?;
+    let (phone, purpose, _) = sms::take_token(state, &token).await?.ok_or_else(|| ApiError::field("phone_token", "TOKEN_INVALID", "Invalid phone verification token."))?;
     if purpose != "verify" {
         return Err(ApiError::field("phone_token", "TOKEN_INVALID", "Invalid phone verification token."));
     }

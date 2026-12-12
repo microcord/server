@@ -77,7 +77,7 @@ struct SmsSend {
 
 /// POST /auth/mfa/sms/send: texts a code for a login or a reprompt ticket.
 async fn sms_send(AxState(state): AxState<State>, Json(body): Json<SmsSend>) -> ApiResult<Json<Value>> {
-    let t = ["login", "login-undelete", "reprompt"]
+    let t = ["login", "login-undelete", "reprompt", "password-reset"]
         .iter()
         .find_map(|p| mfa::read_ticket(secret(&state), &body.ticket, p, now()))
         .ok_or_else(bad_ticket)?;
@@ -198,6 +198,11 @@ fn has_totp(user: &UserRow) -> bool {
 /// The body `/auth/login` answers with when the account has two-factor on.
 pub async fn login_challenge(state: &State, user: &UserRow, undelete: bool) -> ApiResult<Value> {
     let purpose = if undelete { "login-undelete" } else { "login" };
+    challenge(state, user, purpose).await
+}
+
+/// A two-factor challenge whose ticket is good for `purpose` only.
+pub(crate) async fn challenge(state: &State, user: &UserRow, purpose: &str) -> ApiResult<Value> {
     let ticket = mfa::make_ticket(secret(state), user.id, purpose, LOGIN_TTL, now());
     Ok(json!({
         "user_id": user.id.to_string(),
@@ -325,6 +330,16 @@ async fn check_key(state: &State, user_id: i64, assertion: &str, ticket: &str) -
         .execute(&state.db)
         .await?;
     Ok(())
+}
+
+/// Checks a code against a ticket made by [`challenge`] for `purpose`, uses the ticket up
+/// and returns the user it was made for.
+pub(crate) async fn redeem(state: &State, ticket: &str, purpose: &str, kind: &str, code: &str) -> ApiResult<i64> {
+    let t = mfa::read_ticket(secret(state), ticket, purpose, now()).ok_or_else(bad_ticket)?;
+    attempt(state, ticket, t.expires).await?;
+    check_factor(state, t.user_id, kind, code, ticket).await?;
+    consume(state, ticket, t.expires).await?;
+    Ok(t.user_id)
 }
 
 #[derive(Deserialize)]

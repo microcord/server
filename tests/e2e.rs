@@ -6233,7 +6233,7 @@ async fn mail_verify_reset_one_time_login_and_email_change() {
     let (st, _) = s.req(M::POST, "/auth/verify/resend", Some(&a), None).await;
     assert_eq!(st, 400, "nothing left to verify");
 
-    // Forgot password: same answer for unknown addresses, a phone number is refused.
+    // Forgot password: same answer for unknown addresses, a phone number answers 70007 (codes go by text).
     let (st, v) = s.req(M::POST, "/auth/forgot", None, Some(json!({"login": "nobody-here@example.com"}))).await;
     assert_eq!((st.as_u16(), v["method"].as_str()), (200, Some("one_time_login")), "{v}");
     let (st, _) = s.req(M::POST, "/auth/forgot", None, Some(json!({"login": "+15555550100"}))).await;
@@ -6427,4 +6427,80 @@ async fn mail_over_smtp_and_backup_codes_key() {
     let (st, r) = s.post("/users/@me/mfa/codes-verification", &a, json!({"nonce": v["regenerate_nonce"], "regenerate": true, "key": key})).await;
     assert_eq!(st, 200, "{r}");
     assert_eq!(r["backup_codes"].as_array().unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn phone_password_reset_and_phone_sign_up() {
+    use reqwest::Method as M;
+    let (hook, seen) = sms_catcher().await;
+    let Some(s) = server_with(move |c| {
+        c.sms.provider = "webhook".into();
+        c.sms.webhook_url = hook;
+    })
+    .await
+    else {
+        return;
+    };
+    let pw = "correct horse battery";
+    let call = |path: &'static str, body: Value| s.req(M::POST, path, None, Some(body));
+
+    // Sign up with a number instead of an email.
+    let phone = format!("+1555{:07}", rand::random::<u32>() % 10_000_000);
+    let (st, v) = call("/auth/register/phone", json!({"phone": phone})).await;
+    assert_eq!(st, 204, "{v}");
+    let (_, v) = call("/phone-verifications/verify", json!({"phone": phone, "code": last_code(&seen, &phone)})).await;
+    let ptoken = v["token"].as_str().unwrap().to_string();
+    let username = unique("phone_signup");
+    let (st, v) = call("/auth/register", json!({"username": username, "password": pw, "phone_token": ptoken, "date_of_birth": "1999-01-01", "consent": true})).await;
+    assert_eq!(st, 200, "{v}");
+    let a = v["token"].as_str().unwrap().to_string();
+    let (_, me) = s.get("/users/@me", &a).await;
+    assert_eq!(me["phone"], json!(phone));
+    let (st, _) = call("/auth/register", json!({"username": unique("phone_again"), "password": pw, "phone_token": ptoken, "date_of_birth": "1999-01-01"})).await;
+    assert_eq!(st, 400, "a phone token works once");
+
+    // Forgot password by phone: 70007 whether or not the number is known, a text only if it is.
+    let (st, v) = call("/auth/forgot", json!({"login": "+15550000000"})).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (400, json!(70007)));
+    let (_, v) = call("/auth/forgot", json!({"login": phone})).await;
+    assert_eq!(v["code"], 70007);
+    let (_, v) = call("/phone-verifications/verify", json!({"phone": phone, "code": last_code(&seen, &phone)})).await;
+    let rtoken = v["token"].as_str().unwrap().to_string();
+    // Token cutoffs are whole seconds.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (st, _) = call("/auth/reset", json!({"token": rtoken, "password": "short"})).await;
+    assert_eq!(st, 400);
+    let (st, v) = call("/auth/reset", json!({"token": rtoken, "password": "a brand new password"})).await;
+    assert_eq!(st, 200, "{v}");
+    let fresh = v["token"].as_str().unwrap().to_string();
+    let (st, _) = s.req(M::GET, "/users/@me", Some(&a), None).await;
+    assert_eq!(st, 401, "the reset ends other sessions");
+    let (st, _) = s.req(M::GET, "/users/@me", Some(&fresh), None).await;
+    assert_eq!(st, 200);
+    let (st, _) = call("/auth/reset", json!({"token": rtoken, "password": "another new password"})).await;
+    assert_eq!(st, 400, "a reset token works once");
+    let (st, v) = call("/auth/login", json!({"login": username, "password": "a brand new password"})).await;
+    assert_eq!(st, 200, "{v}");
+
+    // With two-factor on, the reset asks for a code first, and a text isn't accepted as one.
+    let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let (st, v) = s.post("/users/@me/mfa/totp/enable", &fresh, json!({"password": "a brand new password", "secret": secret, "code": totp_now(secret, 0)})).await;
+    assert_eq!(st, 200, "{v}");
+    call("/auth/forgot", json!({"login": phone})).await;
+    let (_, v) = call("/phone-verifications/verify", json!({"phone": phone, "code": last_code(&seen, &phone)})).await;
+    let ptok = v["token"].clone();
+    let (st, c) = call("/auth/reset", json!({"token": ptok, "password": "third password here"})).await;
+    assert_eq!((st.as_u16(), c["mfa"].clone(), c["sms"].clone()), (200, json!(true), json!(false)), "{c}");
+    assert!(c["token"].is_null());
+    let (st, _) = call("/auth/reset", json!({"token": ptok, "ticket": c["ticket"], "method": "sms", "code": "123456", "password": "third password here"})).await;
+    assert_eq!(st, 400);
+    let (st, v) = call("/auth/reset", json!({"token": ptok, "ticket": c["ticket"], "method": "totp", "code": totp_now(secret, 1), "password": "third password here"})).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["token"].is_string());
+    let (st, _) = call("/auth/login", json!({"login": username, "password": "third password here"})).await;
+    assert_eq!(st, 200);
+
+    // Email addresses still go to the mail side.
+    let (st, v) = call("/auth/forgot", json!({"login": "someone@example.com"})).await;
+    assert_eq!(st, 200, "{v}");
 }

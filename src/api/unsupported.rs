@@ -39,7 +39,6 @@ pub fn routes() -> Router<State> {
         .route("/auth/authorize-ip", post(||  async move { refuse("This server has no mail service, so this step is not available. Ask the server administrator for help") }))
         .route("/auth/conditional/finish", post(||  async move { refuse("Passwordless login is not available on this server") }))
         .route("/auth/passwordless/start", post(||  async move { refuse("Passwordless login is not available on this server") }))
-        .route("/auth/register/phone", post(||  async move { refuse("Phone numbers are not supported on this server") }))
         .route("/auth/revert", post(||  async move { refuse("Invalid revert token") }))
         .route("/channels/{channel_id}/add-safety-warning", post(|Auth(_me): Auth| async move { refuse("Safety warnings are added by the server only") }))
         .route("/channels/{channel_id}/linked-accounts", get(|Auth(_me): Auth| async move { Json(json!({"linked_accounts": {}})) }))

@@ -38,6 +38,8 @@ pub struct RegisterBody {
     pub email: Option<String>,
     pub date_of_birth: Option<String>,
     pub invite: Option<String>,
+    /// From /phone-verifications/verify after POST /auth/register/phone.
+    pub phone_token: Option<String>,
     #[serde(default)]
     pub consent: Option<bool>,
 }
@@ -142,10 +144,31 @@ async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>
     }
     errs.into_result()?;
 
+    // A verified number from POST /auth/register/phone. Like adding one later,
+    // the number moves off any account that had it.
+    let phone = match &body.phone_token {
+        Some(t) => {
+            let bad = || ApiError::field("phone_token", "TOKEN_INVALID", "Invalid phone verification token.");
+            let (phone, purpose, _) = crate::sms::take_token(&state, t).await?.ok_or_else(bad)?;
+            if purpose != "register" {
+                return Err(bad());
+            }
+            let others: Vec<i64> = sqlx::query_scalar("UPDATE users SET phone = NULL, sms_mfa = FALSE WHERE phone = $1 RETURNING id")
+                .bind(&phone)
+                .fetch_all(&state.db)
+                .await?;
+            for uid in others {
+                super::mfa::refresh_types(&state, uid).await?;
+            }
+            Some(phone)
+        }
+        None => None,
+    };
+
     let id = state.next_id();
     let hash = crate::auth::hash_password(password).await?;
     let res = sqlx::query(
-        "INSERT INTO users (id, username, global_name, email, password_hash, date_of_birth, premium_type) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        "INSERT INTO users (id, username, global_name, email, password_hash, date_of_birth, premium_type, phone) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
     )
     .bind(id)
     .bind(&username)
@@ -154,6 +177,7 @@ async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>
     .bind(&hash)
     .bind(dob)
     .bind(cfg.features.premium_type as i16)
+    .bind(&phone)
     .execute(&state.db)
     .await;
     if let Err(sqlx::Error::Database(e)) = &res {

@@ -166,9 +166,9 @@ pub async fn issue_token(state: &State, id: i64) -> ApiResult<String> {
     Ok(token)
 }
 
-/// Uses up a phone token and returns (phone, purpose).
-pub async fn take_token(state: &State, token: &str) -> ApiResult<Option<(String, String)>> {
-    Ok(sqlx::query_as("UPDATE sms_codes SET token_hash = NULL WHERE token_hash = $1 AND expires_at > now() RETURNING phone, purpose")
+/// Uses up a phone token and returns (phone, purpose, user the code was sent for).
+pub async fn take_token(state: &State, token: &str) -> ApiResult<Option<(String, String, Option<i64>)>> {
+    Ok(sqlx::query_as("UPDATE sms_codes SET token_hash = NULL WHERE token_hash = $1 AND expires_at > now() RETURNING phone, purpose, user_id")
         .bind(digest(state, "token", token.trim(), ""))
         .fetch_optional(&state.db)
         .await?)
