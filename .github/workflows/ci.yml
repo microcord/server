@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: dcb
+          POSTGRES_PASSWORD: dcb
+          POSTGRES_DB: dcb_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dcb -d dcb_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      DCB_TEST_DATABASE_URL: postgres://dcb:dcb@127.0.0.1:5432/dcb_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --all-targets
+      - name: Unit tests
+        run: cargo test --locked --lib
+      - name: End-to-end tests (Postgres)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --test e2e -- --nocapture 2>&1 | tee e2e.log
+          # The e2e tests skip themselves when they can't reach the database; here that's a failure.
+          if grep -q "skipping: no test database" e2e.log; then
+            echo "::error::end-to-end tests were skipped: no test database"
+            exit 1
+          fi

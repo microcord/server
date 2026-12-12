@@ -1,0 +1,8 @@
+# HTTPS in front of dcb, used by `docker compose --profile tls up -d`.
+# Needs api.single_port = true (DCB__API__SINGLE_PORT=true): then one port serves the API,
+# the gateway, the CDN and the voice WebSocket, and Caddy only has to forward to it.
+# Caddy gets and renews a Let's Encrypt certificate for DCB_DOMAIN by itself.
+{$DCB_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy dcb:8080
+}

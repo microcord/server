@@ -55,6 +55,68 @@ Useful flags:
 Set `RUST_LOG=dcb=debug` for more logging. Routes that clients call but dcb doesn't
 implement yet are logged under `dcb::compat`, which is the quickest way to find gaps.
 
+## Run it with Docker
+
+No Rust needed. Every push to `main` publishes an image for linux/amd64 and linux/arm64 to
+`ghcr.io/microcord/server` (tags `latest`, `main`, `sha-<commit>`, and `1.2.3` / `1.2` for
+release tags).
+
+```sh
+cp .env.example .env     # set POSTGRES_PASSWORD and DCB__SECURITY__TOKEN_SECRET (openssl rand -hex 32)
+docker compose up -d     # Postgres + dcb; migrations run at startup
+docker compose logs -f dcb
+```
+
+This starts the API on :8080, the gateway on :8081, the CDN on :8082, the voice WebSocket
+on :8083 and voice audio on UDP :50000. Uploaded files live in the `dcb-data` volume, the
+database in `db-data`. Settings come from [`docker/dcb.toml`](docker/dcb.toml), which is
+mounted into the container (edit it, then `docker compose restart dcb`), and every
+`DCB__SECTION__KEY` line in `.env` overrides it. Set `DCB__VOICE__UDP_PUBLIC_IP` to the
+address clients reach this host at, or voice won't carry audio.
+
+To build the image from this checkout instead of pulling it: `docker compose up -d --build`.
+To build it by hand: `docker build -t dcb .` (or `docker buildx build --platform
+linux/amd64,linux/arm64 ...`; the Dockerfile cross-compiles, so no emulation is needed).
+`docker buildx build --target binary --output dist .` writes just the `dcb` executable.
+
+The image runs as a non-root user (uid 65532) on a distroless base with no shell. It
+reads its config from `DCB_CONFIG` (`/etc/dcb/dcb.toml`) and takes the usual flags, for
+example `docker compose run --rm dcb --print-config`.
+
+### With HTTPS
+
+The official app needs HTTPS and WSS. With a domain pointed at the host and ports 80/443
+(TCP) and 50000 (UDP) open, uncomment the `tls` block in `.env` (it turns on
+`api.single_port` and sets the public URLs to your domain), then:
+
+```sh
+docker compose --profile tls up -d
+```
+
+Caddy gets a Let's Encrypt certificate for `DCB_DOMAIN` and forwards everything to dcb's
+single port: the API, the gateway, the CDN and the voice WebSocket.
+
+### Deploy from GitHub
+
+`.github/workflows/docker.yml` builds and publishes the image. To have each push to `main`
+also update a server, set up the server once (a checkout or copy of `docker-compose.yml`,
+`docker/` and `.env` in one directory, with Docker installed), then in the repository's
+settings add:
+
+- variable `DEPLOY_HOST` (and optionally `DEPLOY_USER`, default `root`; `DEPLOY_PATH`,
+  default `~/dcb`; `DEPLOY_KNOWN_HOSTS`, the server's `ssh-keyscan` line)
+- secret `DEPLOY_SSH_KEY`, a private key that may log in there
+
+The deploy job then runs `docker compose pull dcb && docker compose up -d` over SSH. It
+runs in the `production` environment, so you can require approval for it there. Without
+`DEPLOY_HOST` it never runs.
+
+New GHCR packages start out private; make it public in the package's settings if servers
+should pull without logging in.
+
+Tagging `v1.2.3` also attaches `dcb` binaries for x86_64 and aarch64 Linux (glibc 2.36 or
+newer, so Debian 12 / Ubuntu 22.04 and later) to the GitHub release.
+
 ## Configure it
 
 Every setting is in [`config.example.toml`](config.example.toml), with comments. Any key can
@@ -171,6 +233,8 @@ cargo test --test e2e                   # real HTTP + WebSocket against Postgres
 
 The end-to-end tests use `DCB_TEST_DATABASE_URL`
 (default `postgres://dcb@127.0.0.1/dcb_test`) and skip themselves if it can't be reached.
+CI (`.github/workflows/ci.yml`) runs both against a Postgres service on every pull request
+and push to `main`, and fails if the end-to-end tests skip.
 
 ## Layout
 
@@ -185,6 +249,8 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 - `src/storage.rs`: where files live (local disk), image checks; `src/s3.rs`: S3-compatible storage
 - `migrations/`: the Postgres schema (never edit an applied migration; add a new file)
 - `scripts/cloudflare-tunnel.sh`: runs dcb on one port behind a Cloudflare quick tunnel
+- `Dockerfile`, `docker-compose.yml`, `docker/`: the image, a Postgres + dcb setup, its config and Caddyfile
+- `.github/workflows/`: tests (`ci.yml`) and image, release and deploy (`docker.yml`)
 - `scripts/compat/route_coverage.py`: rebuilds `COVERAGE.md` from a Userdoccers checkout
 
 ## Roadmap

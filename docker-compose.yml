@@ -1,0 +1,71 @@
+# dcb with Postgres.
+#
+#   cp .env.example .env        # set POSTGRES_PASSWORD and DCB__SECURITY__TOKEN_SECRET
+#   docker compose up -d        # pulls the published image
+#   docker compose up -d --build   # or builds it from this checkout
+#
+# With a domain and HTTPS (needed by the official Discord app), see the tls lines in
+# .env.example and run:  docker compose --profile tls up -d
+
+name: dcb
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: dcb
+      POSTGRES_DB: dcb
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dcb}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dcb -d dcb"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  dcb:
+    image: ${DCB_IMAGE:-ghcr.io/microcord/server:latest}
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DCB__DATABASE__URL: postgres://dcb:${POSTGRES_PASSWORD:-dcb}@db/dcb
+      DCB__SECURITY__TOKEN_SECRET: ${DCB__SECURITY__TOKEN_SECRET:?set DCB__SECURITY__TOKEN_SECRET in .env (openssl rand -hex 32)}
+    volumes:
+      - dcb-data:/var/lib/dcb                    # uploaded files
+      - ./docker/dcb.toml:/etc/dcb/dcb.toml:ro   # edit this, then: docker compose restart dcb
+    ports:
+      - "${DCB_BIND:-0.0.0.0}:8080:8080"           # API (and everything, with single_port)
+      - "${DCB_BIND:-0.0.0.0}:8081:8081"           # gateway
+      - "${DCB_BIND:-0.0.0.0}:8082:8082"           # CDN
+      - "${DCB_BIND:-0.0.0.0}:8083:8083"           # voice WebSocket
+      - "50000:50000/udp"                          # voice audio
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: [tls]
+    restart: unless-stopped
+    depends_on: [dcb]
+    environment:
+      DCB_DOMAIN: ${DCB_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  db-data:
+  dcb-data:
+  caddy-data:
+  caddy-config:
