@@ -202,5 +202,5 @@ pub fn routes() -> Router<State> {
         .route("/family-center/@me/link-code", get(|Auth(_me): Auth| async move { not_found(0, "404: Not Found") }))
         .route("/users/@me/linked-users", get(|Auth(_me): Auth| async move { Json(json!({"linked_users": [], "users": []})) }).post(|Auth(_me): Auth| async move { unavailable().await }).patch(|Auth(_me): Auth| async move { unavailable().await }).delete(|Auth(_me): Auth| async move { not_found(0, "404: Not Found") }))
         .route("/downloads/distributions/app/installers/latest", get(||  async move { not_found(0, "404: Not Found") }))
-        .route("/updates/distributions/app/manifests/latest", get(||  async move { not_found(0, "404: Not Found") }))
+        .route("/updates/distributions/app/manifests/latest", get(|| async move { no_content() }))
 }

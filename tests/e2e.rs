@@ -5020,3 +5020,48 @@ async fn voice_webrtc_browser_client() {
     assert_eq!(fb[1], 206);
     assert_eq!(u32::from_be_bytes(fb[8..12].try_into().unwrap()), 888);
 }
+
+#[tokio::test]
+async fn forum_post_data_and_unsupported_features() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("post_owner").await;
+    let (b, _) = s.user("post_reader").await;
+    let (c, _) = s.user("post_outsider").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let (_, forum) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "forum", "type": 15})).await;
+    let fid = forum["id"].as_str().unwrap().to_string();
+    let (st, post) = s.post(&format!("/channels/{fid}/threads"), &a, json!({"name": "first post", "message": {"content": "hello forum"}})).await;
+    assert!(st.is_success(), "{post}");
+    let tid = post["id"].as_str().unwrap().to_string();
+    let (st, v) = s.post(&format!("/channels/{fid}/post-data"), &b, json!({"thread_ids": [tid.clone(), "123"]})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["threads"][&tid]["first_message"]["content"], json!("hello forum"));
+    assert_eq!(v["threads"][&tid]["owner"]["user"]["id"], json!(a_id));
+    assert!(v["threads"].get("123").is_none());
+    let (st, _) = s.post(&format!("/channels/{fid}/post-data"), &c, json!({"thread_ids": [tid.clone()]})).await;
+    assert!(st.is_client_error());
+    let (st, _) = s.post(&format!("/channels/{ch}/post-data"), &a, json!({"thread_ids": []})).await;
+    assert_eq!(st, 400);
+    // Unsupported features answer with an empty list or a clear refusal.
+    let (st, v) = s.get("/games/detectable", &a).await;
+    assert_eq!((st.as_u16(), v), (200, json!([])));
+    let (st, v) = s.post("/ai/translate", &a, json!({})).await;
+    assert_eq!(st, 400);
+    assert!(v["message"].as_str().unwrap().contains("AI"));
+    let (st, _) = s.post("/users/@me/phone", &a, json!({"phone": "+15555550100"})).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.req(M::DELETE, "/users/@me/phone", Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, v) = s.get(&format!("/guilds/{gid}/powerups"), &b).await;
+    assert_eq!((st.as_u16(), v), (200, json!([])));
+    let (st, _) = s.get(&format!("/guilds/{gid}/powerups"), &c).await;
+    assert!(st.is_client_error());
+    let (st, v) = s.req(M::PATCH, "/users/@me/connections/github/1", Some(&a), Some(json!({}))).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10017)));
+    let (st, _) = s.req(M::POST, "/auth/forgot", None, Some(json!({"login": "x@example.com"}))).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.req(M::GET, "/updates/distributions/app/manifests/latest", None, None).await;
+    assert_eq!(st, 204);
+}
