@@ -277,6 +277,9 @@ and push to `main`, and fails if the end-to-end tests skip.
 
 ## Layout
 
+[`ARCHITECTURE.md`](ARCHITECTURE.md) explains how the parts fit together and the
+conventions API code follows.
+
 - `src/api/`: REST routes, one file per area (`auth`, `users`, `guilds`, `channels`,
   `threads`, `webhooks`, `announce`, `search`, `lookups`, `templates`, `automod`, `polls`,
   `calls`, `streams`, `stage`, `soundboard`, ...)
