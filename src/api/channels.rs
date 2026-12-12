@@ -378,7 +378,7 @@ pub async fn ack(state: &State, user_id: i64, channel_id: i64, message_id: i64, 
     let mut ev = json!({
         "channel_id": channel_id.to_string(),
         "message_id": message_id.to_string(),
-        "version": chrono::Utc::now().timestamp_millis(),
+        "version": chrono::Utc::now().timestamp(), // seconds: clients read it as an int32
         "ack_type": 0,
     });
     if manual {

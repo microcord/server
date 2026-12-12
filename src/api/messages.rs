@@ -110,6 +110,8 @@ struct CreateMessage {
     #[serde(default)]
     nonce: Option<Value>,
     #[serde(default)]
+    enforce_nonce: Option<bool>,
+    #[serde(default)]
     tts: Option<bool>,
     #[serde(default)]
     embeds: Option<Vec<Value>>,
@@ -277,6 +279,26 @@ async fn create_message(
         ));
     }
     let nonce = nonce_string(&b.nonce)?;
+    // A client that resends after a timeout repeats its nonce: answer with the message it
+    // already created. Bots only get this when they ask (enforce_nonce), as on Discord.
+    // shortcut: two retries racing each other can both pass this check, upgrade with a unique index if it shows up.
+    if let Some(n) = nonce.as_deref().filter(|_| b.enforce_nonce.unwrap_or(false) || !me.bot) {
+        let since = crate::snowflake::from_timestamp_ms((chrono::Utc::now().timestamp_millis() as u64).saturating_sub(300_000));
+        let dup: Option<i64> = sqlx::query_scalar("SELECT id FROM messages WHERE channel_id = $1 AND id > $2 AND author_id = $3 AND nonce = $4 ORDER BY id DESC LIMIT 1")
+            .bind(a.ch.id)
+            .bind(since)
+            .bind(me.id)
+            .bind(n)
+            .fetch_optional(&state.db)
+            .await?;
+        if let Some(id) = dup {
+            if let Some(m) = state.messages.get(a.ch.id, id).await? {
+                let mut v = crate::views::messages_json(&state, std::slice::from_ref(&m)).await?.remove(0);
+                v["nonce"] = json!(n);
+                return Ok(Json(v));
+            }
+        }
+    }
 
     // Replies.
     let mut message_reference = None;

@@ -53,7 +53,7 @@ pub async fn store(state: &State, user_id: i64, kind: i16, resource_id: i64, ent
     .bind(entity_id)
     .execute(&state.db)
     .await?;
-    Ok(chrono::Utc::now().timestamp_millis())
+    Ok(chrono::Utc::now().timestamp())
 }
 
 async fn ack_user_feature(

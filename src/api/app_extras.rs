@@ -771,6 +771,6 @@ async fn dir_search(AxState(state): AxState<State>, Auth(_me): Auth, Query(q): Q
     let results: Vec<Value> = hits.iter().skip((page - 1) * size).take(size).map(|a| json!({"type": 1, "data": dir_json(a, None)})).collect();
     Ok(Json(json!({
         "result_count": results.len(), "num_pages": total.div_ceil(size).max(1), "total_count": total,
-        "type": "application", "results": results, "load_id": state.next_id().to_string(), "counts_by_category": {},
+        "type": 1, "results": results, "load_id": state.next_id().to_string(), "counts_by_category": {},
     })))
 }

@@ -227,7 +227,8 @@ async fn list_saved(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult
             "message": msg,
         }));
     }
-    Ok(Json(json!({"saved_messages": out})))
+    // `results` is what the client reads; `saved_messages` stays for anything built on the docs.
+    Ok(Json(json!({"saved_messages": out, "results": out})))
 }
 
 async fn save(AxState(state): AxState<State>, Auth(me): Auth, Path((cid, mid)): Path<(String, String)>) -> ApiResult<Response> {
