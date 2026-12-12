@@ -6930,7 +6930,7 @@ async fn role_connection_delete_and_sku_subscriptions() {
     assert_eq!(st, 200, "{v}");
     let (st, _) = s.req(M::DELETE, &path, Some(&b), None).await;
     assert_eq!(st, 401, "only the app removes it");
-    let (st, _) = s.req(M::GET, &format!("/users/@me/applications/1/role-connection"), Some(&tok), None).await;
+    let (st, _) = s.req(M::GET, "/users/@me/applications/1/role-connection", Some(&tok), None).await;
     assert_eq!(st, 403, "a token only reaches its own app's connection");
     let (st, _) = s.req(M::DELETE, &path, Some(&tok), None).await;
     assert_eq!(st, 204);

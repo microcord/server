@@ -251,9 +251,7 @@ const FACTOR_TRIES_PER_HOUR: u32 = 20;
 
 /// Checks one factor for a user. `ticket` binds WebAuthn challenges.
 async fn check_factor(state: &State, user_id: i64, kind: &str, data: &str, ticket: &str) -> ApiResult<()> {
-    if let Err(retry_after) = state.ratelimit.check("mfa_factor", &user_id.to_string(), FACTOR_TRIES_PER_HOUR, std::time::Duration::from_secs(3600)).await {
-        return Err(ApiError::RateLimited { retry_after, global: false });
-    }
+    state.ratelimit.enforce("mfa_factor", &user_id.to_string(), FACTOR_TRIES_PER_HOUR, std::time::Duration::from_secs(3600)).await?;
     match kind {
         "totp" => {
             if check_totp(state, user_id, data).await? {

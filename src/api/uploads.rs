@@ -95,10 +95,7 @@ const SLOT_REQUESTS_PER_10_MIN: u32 = 60;
 
 pub async fn slot_limit(state: &State, user_id: i64) -> ApiResult<()> {
     let window = std::time::Duration::from_secs(600);
-    match state.ratelimit.check("upload_slots", &user_id.to_string(), SLOT_REQUESTS_PER_10_MIN, window).await {
-        Ok(_) => Ok(()),
-        Err(retry_after) => Err(ApiError::RateLimited { retry_after, global: false }),
-    }
+    state.ratelimit.enforce("upload_slots", &user_id.to_string(), SLOT_REQUESTS_PER_10_MIN, window).await
 }
 
 pub fn slot_for(state: &State, user_id: i64, filename: &str, size: u64) -> (String, String) {

@@ -233,9 +233,7 @@ async fn login(AxState(state): AxState<State>, Json(body): Json<LoginBody>) -> A
     // Guessing one account's password from many addresses still runs into this.
     if state.cfg.rate_limits.enabled {
         let key = body.login.trim().to_lowercase();
-        if let Err(retry_after) = state.ratelimit.check("login_account", &key, state.cfg.rate_limits.login_per_account, std::time::Duration::from_secs(600)).await {
-            return Err(ApiError::RateLimited { retry_after, global: false });
-        }
+        state.ratelimit.enforce("login_account", &key, state.cfg.rate_limits.login_per_account, std::time::Duration::from_secs(600)).await?;
     }
     let Some((user, hash)) = crate::db::user_for_login(&state.db, body.login.trim()).await? else {
         // Spend comparable time to avoid telling which logins exist.

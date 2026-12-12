@@ -411,12 +411,7 @@ async fn insert_lobby(state: &State, app: i64, secret: Option<&str>, body: &Valu
 
 /// Lobbies an application (or a plain user's secret space) may open per minute.
 async fn creation_limit(state: &State, app: i64) -> ApiResult<()> {
-    state
-        .ratelimit
-        .check("lobby_create", &app.to_string(), 120, std::time::Duration::from_secs(60))
-        .await
-        .map(|_| ())
-        .map_err(|retry_after| ApiError::RateLimited { retry_after, global: false })
+    state.ratelimit.enforce("lobby_create", &app.to_string(), 120, std::time::Duration::from_secs(60)).await
 }
 
 async fn create(AxState(state): AxState<State>, caller: Caller, body: Option<Json<Value>>) -> ApiResult<Json<Value>> {

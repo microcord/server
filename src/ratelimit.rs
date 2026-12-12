@@ -47,6 +47,14 @@ impl RateLimiter {
         self.check_all(&[Ask { bucket, key, limit, window }]).await.remove(0)
     }
 
+    /// Like `check`, but a request over the limit becomes the API's 429 error, ready for `?`.
+    pub async fn enforce(&self, bucket: &str, key: &str, limit: u32, window: Duration) -> Result<(), crate::error::ApiError> {
+        self.check(bucket, key, limit, window)
+            .await
+            .map(|_| ())
+            .map_err(|retry_after| crate::error::ApiError::RateLimited { retry_after, global: false })
+    }
+
     /// Counts one request against several buckets in one go (one database round trip).
     pub async fn check_all(&self, asks: &[Ask<'_>]) -> Vec<Result<BucketInfo, f64>> {
         match self {

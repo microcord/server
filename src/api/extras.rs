@@ -531,9 +531,7 @@ async fn prune(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): P
     let b = body.map(|b| b.0).unwrap_or_default();
     let (days, roles) = prune_params(b.days, Some(&b.include_roles.unwrap_or_default().join(",")))?;
     prunable_roles(&state, g.id, &ctx, &roles).await?;
-    if let Err(retry_after) = state.ratelimit.check("guild_prune", &g.id.to_string(), 1, std::time::Duration::from_secs(10)).await {
-        return Err(ApiError::RateLimited { retry_after, global: false });
-    }
+    state.ratelimit.enforce("guild_prune", &g.id.to_string(), 1, std::time::Duration::from_secs(10)).await?;
     let targets = prune_targets(&state, g.id, g.owner_id, days, &roles).await?;
     let users = crate::db::users(&state.db, &targets).await?;
     for uid in &targets {
