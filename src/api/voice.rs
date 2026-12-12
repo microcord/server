@@ -90,7 +90,7 @@ async fn announce(state: &State, mut v: Value, guild_id: i64, user_id: i64) -> A
         v["member"] = m.json(u.as_ref());
     }
     state.dispatch_guild(guild_id, "VOICE_STATE_UPDATE", v);
-    Ok(())
+    super::stage::end_empty(state, guild_id).await
 }
 
 /// The voice state a user leaves behind: channel_id null.

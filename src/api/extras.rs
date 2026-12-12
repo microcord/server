@@ -646,3 +646,102 @@ async fn email_settings_patch(Auth(_me): Auth, Json(b): Json<Value>) -> Json<Val
 async fn tutorial(Auth(_me): Auth) -> Json<Value> {
     Json(json!({"indicators_suppressed": true, "indicators_confirmed": []}))
 }
+
+// ---- gateway requests ---------------------------------------------------------------
+
+/// Gateway opcodes that ask for data: 31 soundboard sounds, 34 last messages,
+/// 36 voice channel statuses, 39 channel member count, 43 channel info.
+/// Returns the events to send back to the asking session.
+pub async fn gateway_request(state: &State, user_id: i64, op: u64, d: &Value) -> ApiResult<Vec<(&'static str, Value)>> {
+    let id = |v: Option<&Value>| v.and_then(|x| x.as_str().map(|s| s.to_string()).or_else(|| x.as_i64().map(|n| n.to_string()))).and_then(|s| s.parse::<i64>().ok());
+    let member_of = |gid: i64| async move { crate::db::member(&state.db, gid, user_id).await.ok().flatten().is_some() };
+    let mut out = vec![];
+    match op {
+        31 => {
+            for g in d.get("guild_ids").and_then(|v| v.as_array()).into_iter().flatten().take(200) {
+                let Some(gid) = id(Some(g)) else { continue };
+                if member_of(gid).await {
+                    out.push(("SOUNDBOARD_SOUNDS", json!({"guild_id": gid.to_string(), "soundboard_sounds": super::soundboard::guild_sounds_json(state, gid).await?})));
+                }
+            }
+        }
+        34 => {
+            let Some(gid) = id(d.get("guild_id")) else { return Ok(out) };
+            if !member_of(gid).await {
+                return Ok(out);
+            }
+            let mut msgs = vec![];
+            for c in d.get("channel_ids").and_then(|v| v.as_array()).into_iter().flatten().take(100) {
+                let Some(cid) = id(Some(c)) else { continue };
+                let Ok(a) = channel_access(state, &cid.to_string(), user_id).await else { continue };
+                if a.ch.guild_id != Some(gid) || !a.has(perm::READ_MESSAGE_HISTORY) {
+                    continue;
+                }
+                if let Some(last) = a.ch.last_message_id {
+                    if let Some(m) = state.messages.get(a.ch.id, last).await? {
+                        msgs.push(m);
+                    }
+                }
+            }
+            let mut v = crate::views::messages_json(state, &msgs).await?;
+            for m in &mut v {
+                m["guild_id"] = json!(gid.to_string());
+            }
+            out.push(("LAST_MESSAGES", json!({"guild_id": gid.to_string(), "messages": v})));
+        }
+        36 | 43 => {
+            let Some(gid) = id(d.get("guild_id")) else { return Ok(out) };
+            if !member_of(gid).await {
+                return Ok(out);
+            }
+            let rows: Vec<(i64, Option<String>, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+                "SELECT c.id, c.voice_status, (SELECT min(joined_at) FROM voice_states v WHERE v.channel_id = c.id)
+                 FROM channels c WHERE c.guild_id = $1 AND c.type IN (2, 13)",
+            )
+            .bind(gid)
+            .fetch_all(&state.db)
+            .await?;
+            if op == 36 {
+                let list: Vec<Value> = rows.iter().filter(|r| r.1.is_some()).map(|r| json!({"id": r.0.to_string(), "status": r.1})).collect();
+                out.push(("CHANNEL_STATUSES", json!({"guild_id": gid.to_string(), "channels": list})));
+            } else {
+                let fields: Vec<&str> = d.get("fields").and_then(|f| f.as_array()).map(|f| f.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+                let list: Vec<Value> = rows
+                    .iter()
+                    .map(|r| {
+                        let mut c = json!({"id": r.0.to_string()});
+                        if fields.contains(&"status") {
+                            c["status"] = json!(r.1);
+                        }
+                        if fields.contains(&"voice_start_time") {
+                            c["voice_start_time"] = json!(r.2.map(|t| t.timestamp()));
+                        }
+                        c
+                    })
+                    .collect();
+                out.push(("CHANNEL_INFO", json!({"guild_id": gid.to_string(), "channels": list})));
+            }
+        }
+        39 => {
+            let (Some(gid), Some(cid)) = (id(d.get("guild_id")), id(d.get("channel_id"))) else { return Ok(out) };
+            let Ok(a) = channel_access(state, &cid.to_string(), user_id).await else { return Ok(out) };
+            if a.ch.guild_id != Some(gid) {
+                return Ok(out);
+            }
+            // Counts members who can see the channel, working out each one's permissions.
+            let ids: Vec<i64> = sqlx::query_scalar("SELECT user_id FROM members WHERE guild_id = $1 LIMIT 5000").bind(gid).fetch_all(&state.db).await?;
+            let (mut total, mut online) = (0, 0);
+            for u in ids {
+                if channel_access(state, &cid.to_string(), u).await.is_ok() {
+                    total += 1;
+                    if state.gateway.presences.is_online(u) {
+                        online += 1;
+                    }
+                }
+            }
+            out.push(("CHANNEL_MEMBER_COUNT_UPDATE", json!({"guild_id": gid.to_string(), "channel_id": cid.to_string(), "member_count": total, "presence_count": online})));
+        }
+        _ => {}
+    }
+    Ok(out)
+}

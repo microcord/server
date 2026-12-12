@@ -14,6 +14,7 @@ pub fn router(state: State) -> Router {
         .route("/embed/avatars/{file}", get(default_avatar))
         .route("/{kind}/{id}/{file}", get(image))
         .route("/emojis/{file}", get(emoji_image))
+        .route("/soundboard-sounds/{file}", get(soundboard_sound))
         .route("/stickers/{file}", get(sticker_file))
         .route("/external/{sig}/{enc}/{name}", get(external))
         .route("/guilds/{guild}/users/{user}/{kind}/{file}", get(member_image))
@@ -98,6 +99,21 @@ async fn sticker_file(AxState(state): AxState<State>, Path(file): Path<String>) 
     let Ok(id) = file.split('.').next().unwrap_or("").parse::<u64>() else { return not_found() };
     match state.storage.get(&format!("stickers/{id}")).await {
         Ok(Some(d)) => serve(d),
+        _ => not_found(),
+    }
+}
+
+async fn soundboard_sound(AxState(state): AxState<State>, Path(file): Path<String>) -> Response {
+    let Ok(id) = file.split('.').next().unwrap_or("").parse::<u64>() else { return not_found() };
+    match state.storage.get(&format!("soundboard-sounds/{id}")).await {
+        Ok(Some(d)) => {
+            let mut r = serve(d);
+            // MP3 frames without an ID3 tag aren't recognised by sniffing.
+            if r.headers().get(header::CONTENT_TYPE).is_some_and(|v| v == "application/octet-stream") {
+                r.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("audio/mpeg"));
+            }
+            r
+        }
         _ => not_found(),
     }
 }

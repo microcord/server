@@ -66,7 +66,7 @@ pub async fn gateway_guild(
         "roles": roles_json,
         "emojis": crate::api::emojis::guild_emojis_json(db, g.id).await?,
         "stickers": crate::api::stickers::guild_stickers_json(db, g.id).await?,
-        "stage_instances": [],
+        "stage_instances": crate::api::stage::guild_instances_json(db, g.id).await?,
         "guild_scheduled_events": crate::api::events::guild_events_json(state, g.id).await?,
         "activity_instances": [],
         "voice_states": crate::api::voice::guild_states_json(state, g.id).await?,

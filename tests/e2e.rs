@@ -4,6 +4,8 @@
 //! Tests are skipped, not failed, when it can't be reached.
 
 use std::sync::Arc;
+
+use base64::Engine;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
@@ -2026,4 +2028,96 @@ async fn polls_vote_and_close() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     let (_, found) = s.get(&format!("/channels/{ch}/messages/search?has=poll"), &a).await;
     assert_eq!(found["total_results"], 1, "{found}");
+}
+
+#[tokio::test]
+async fn soundboard_stages_and_gateway_requests() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("sba").await;
+    let (b, _bid) = s.user("sbb").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+
+    // QoS heartbeat is acknowledged like a plain one.
+    ga.send(json!({"op": 40, "d": {"seq": null, "qos": {"ver": 31, "active": true, "reasons": ["foregrounded"]}}})).await;
+    loop {
+        if ga.recv().await["op"] == 11 {
+            break;
+        }
+    }
+
+    // A sound: MP3 frame bytes.
+    let mp3 = format!("data:audio/mpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode([0xff, 0xfb, 0x90, 0x64, 0, 0, 0, 0]));
+    let (st, _) = s.post(&format!("/guilds/{gid}/soundboard-sounds"), &a, json!({"name": "x", "sound": mp3})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, snd) = s.post(&format!("/guilds/{gid}/soundboard-sounds"), &a, json!({"name": "airhorn", "sound": mp3, "volume": 0.5, "emoji_name": "📯"})).await;
+    assert_eq!(st, 200, "{snd}");
+    let sid = snd["sound_id"].as_str().unwrap().to_string();
+    assert_eq!(ga.wait("GUILD_SOUNDBOARD_SOUND_CREATE").await["sound_id"], sid.as_str());
+    let (_, list) = s.get(&format!("/guilds/{gid}/soundboard-sounds"), &b).await;
+    assert_eq!((list["items"][0]["name"].clone(), list["items"][0].get("user").is_some()), (json!("airhorn"), true));
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/soundboard-sounds/{sid}"), Some(&b), Some(json!({"name": "nope"}))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (_, v) = s.req(M::PATCH, &format!("/guilds/{gid}/soundboard-sounds/{sid}"), Some(&a), Some(json!({"name": "horn"}))).await;
+    assert_eq!(v["name"], "horn");
+    let file = reqwest::get(format!("{}/soundboard-sounds/{sid}", s.cdn)).await.unwrap();
+    assert_eq!(file.headers()["content-type"], "audio/mpeg");
+    ga.send(json!({"op": 31, "d": {"guild_ids": [gid]}})).await;
+    assert_eq!(ga.wait("SOUNDBOARD_SOUNDS").await["soundboard_sounds"][0]["name"], "horn");
+
+    // Playing it needs you in the voice channel.
+    let (_, vc) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Lounge", "type": 2})).await;
+    let vc = vc["id"].as_str().unwrap().to_string();
+    let (st, _) = s.post(&format!("/channels/{vc}/send-soundboard-sound"), &a, json!({"sound_id": sid})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    voice_join(&mut ga, &aid, &gid, Some(&vc)).await;
+    let (st, _) = s.post(&format!("/channels/{vc}/send-soundboard-sound"), &a, json!({"sound_id": sid})).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let fx = ga.wait("VOICE_CHANNEL_EFFECT_SEND").await;
+    assert_eq!((fx["sound_id"].clone(), fx["sound_volume"].clone()), (json!(sid), json!(0.5)));
+
+    // Voice channel status, and the gateway requests that read it.
+    let (st, _) = s.req(M::PUT, &format!("/channels/{vc}/voice-status"), Some(&a), Some(json!({"status": "chilling"}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(ga.wait("VOICE_CHANNEL_STATUS_UPDATE").await["status"], "chilling");
+    ga.send(json!({"op": 36, "d": {"guild_id": gid}})).await;
+    assert_eq!(ga.wait("CHANNEL_STATUSES").await["channels"], json!([{"id": vc, "status": "chilling"}]));
+    ga.send(json!({"op": 43, "d": {"guild_id": gid, "fields": ["status", "voice_start_time"]}})).await;
+    let info = ga.wait("CHANNEL_INFO").await;
+    let c = info["channels"].as_array().unwrap().iter().find(|c| c["id"] == vc.as_str()).unwrap().clone();
+    assert!(c["voice_start_time"].as_i64().is_some(), "{c}");
+    let (_, m) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": "latest"})).await;
+    ga.send(json!({"op": 34, "d": {"guild_id": gid, "channel_ids": [general]}})).await;
+    assert_eq!(ga.wait("LAST_MESSAGES").await["messages"][0]["id"], m["id"]);
+    ga.send(json!({"op": 39, "d": {"guild_id": gid, "channel_id": general}})).await;
+    assert_eq!(ga.wait("CHANNEL_MEMBER_COUNT_UPDATE").await["member_count"], 2);
+
+    // Stages: a moderator opens one; it closes when everyone leaves.
+    let (_, stage) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Town Hall", "type": 13})).await;
+    let stage = stage["id"].as_str().unwrap().to_string();
+    let (st, _) = s.post("/stage-instances", &b, json!({"channel_id": stage, "topic": "Q&A"})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, inst) = s.post("/stage-instances", &a, json!({"channel_id": stage, "topic": "Q&A"})).await;
+    assert_eq!(st, 200, "{inst}");
+    assert_eq!(ga.wait("STAGE_INSTANCE_CREATE").await["topic"], "Q&A");
+    let (st, _) = s.post("/stage-instances", &a, json!({"channel_id": stage, "topic": "again"})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (_, v) = s.req(M::PATCH, &format!("/stage-instances/{stage}"), Some(&a), Some(json!({"topic": "AMA"}))).await;
+    assert_eq!(v["topic"], "AMA");
+    let mut ga2 = Gw::connect(&s, "v=9&encoding=json").await;
+    let ready = ga2.identify(&a, 0).await;
+    let g = ready["guilds"].as_array().unwrap().iter().find(|g| g["id"] == gid.as_str()).unwrap().clone();
+    assert_eq!(g["stage_instances"][0]["topic"], "AMA");
+    voice_join(&mut ga, &aid, &gid, Some(&stage)).await;
+    voice_join(&mut ga, &aid, &gid, None).await;
+    assert_eq!(ga.wait("STAGE_INSTANCE_DELETE").await["channel_id"], stage.as_str());
+    let (st, _) = s.get(&format!("/stage-instances/{stage}"), &a).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _) = s.req(M::DELETE, &format!("/guilds/{gid}/soundboard-sounds/{sid}"), Some(&a), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(ga.wait("GUILD_SOUNDBOARD_SOUND_DELETE").await["sound_id"], sid.as_str());
 }

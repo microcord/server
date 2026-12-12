@@ -49,7 +49,13 @@ pub mod op {
     pub const WATCH_STREAM: u64 = 20;
     pub const PING_STREAM: u64 = 21;
     pub const SET_STREAM_PAUSED: u64 = 22;
+    pub const REQUEST_SOUNDBOARD_SOUNDS: u64 = 31;
+    pub const REQUEST_LAST_MESSAGES: u64 = 34;
+    pub const REQUEST_CHANNEL_STATUSES: u64 = 36;
     pub const GUILD_SUBSCRIPTIONS_BULK: u64 = 37;
+    pub const REQUEST_CHANNEL_MEMBER_COUNT: u64 = 39;
+    pub const QOS_HEARTBEAT: u64 = 40;
+    pub const REQUEST_CHANNEL_INFO: u64 = 43;
 }
 
 pub mod close {
@@ -348,7 +354,7 @@ impl Conn {
         let opcode = p.get("op").and_then(|v| v.as_u64()).ok_or((close::DECODE_ERROR, "Error while decoding payload."))?;
         let d = p.get("d").cloned().unwrap_or(Value::Null);
         match opcode {
-            op::HEARTBEAT => {
+            op::HEARTBEAT | op::QOS_HEARTBEAT => {
                 let _ = self.tx.send(Out::Op(op_payload(op::HEARTBEAT_ACK, Value::Null)));
             }
             op::IDENTIFY => self.identify(d).await?,
@@ -402,6 +408,17 @@ impl Conn {
                 let s = self.session()?.clone();
                 if let Some(gid) = d.get("guild_id").and_then(id_of) {
                     subscribe(&self.state, &s, gid, &d).await;
+                }
+            }
+            op::REQUEST_SOUNDBOARD_SOUNDS | op::REQUEST_LAST_MESSAGES | op::REQUEST_CHANNEL_STATUSES | op::REQUEST_CHANNEL_MEMBER_COUNT | op::REQUEST_CHANNEL_INFO => {
+                let s = self.session()?.clone();
+                match crate::api::extras::gateway_request(&self.state, s.user_id, opcode, &d).await {
+                    Ok(events) => {
+                        for (name, data) in events {
+                            s.push(name, data, self.state.cfg.gateway.resume_buffer).await;
+                        }
+                    }
+                    Err(e) => tracing::debug!("gateway request {opcode} failed: {e:?}"),
                 }
             }
             op::GUILD_SUBSCRIPTIONS_BULK => {

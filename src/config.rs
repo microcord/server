@@ -304,6 +304,8 @@ pub struct LimitsConfig {
     pub webhooks_per_channel: i64,
     /// Upcoming and running scheduled events per guild.
     pub scheduled_events_per_guild: usize,
+    /// Soundboard sounds per guild (Discord: 8 without boosts, 96 at most).
+    pub soundboard_sounds: usize,
     /// Audit log entries older than this are deleted.
     pub audit_log_retention_days: i64,
 }
@@ -328,6 +330,7 @@ impl Default for LimitsConfig {
             emojis_per_guild: 50,
             sticker_max_bytes: 512 * 1024,
             stickers_per_guild: 60,
+            soundboard_sounds: 48,
             webhooks_per_channel: 15,
             scheduled_events_per_guild: 100,
             audit_log_retention_days: 45,

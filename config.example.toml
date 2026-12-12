@@ -113,6 +113,7 @@ sticker_max_bytes = 524288              # PNG, APNG, GIF or Lottie JSON
 stickers_per_guild = 60
 webhooks_per_channel = 15
 scheduled_events_per_guild = 100
+soundboard_sounds = 48                 # per guild; files up to 512 KB, MP3 or Ogg
 audit_log_retention_days = 45         # older audit log entries are deleted
 
 [rate_limits]
