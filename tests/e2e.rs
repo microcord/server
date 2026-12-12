@@ -1622,17 +1622,36 @@ impl Vc {
     }
 
     /// The next media packet, decrypted: (ssrc, payload), or None after `ms`.
+    /// RTCP in between is skipped.
     async fn recv_audio(&self, ms: u64) -> Option<(u32, Vec<u8>)> {
         let mut buf = [0u8; 2000];
-        let n = tokio::time::timeout(Duration::from_millis(ms), self.udp.recv(&mut buf)).await.ok()?.unwrap();
-        let (_, plain) = dcb::voice::crypto::open(self.mode, &self.key, &buf[..n]).expect("packet decrypts with my key");
-        Some((u32::from_be_bytes(buf[8..12].try_into().unwrap()), plain))
+        let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let n = tokio::time::timeout_at(until, self.udp.recv(&mut buf)).await.ok()?.unwrap();
+            if dcb::voice::rtcp::is_rtcp(&buf[..n]) {
+                continue;
+            }
+            let (_, plain) = dcb::voice::crypto::open(self.mode, &self.key, &buf[..n]).expect("packet decrypts with my key");
+            return Some((u32::from_be_bytes(buf[8..12].try_into().unwrap()), plain));
+        }
+    }
+
+    /// The next RTCP packet, decrypted whole, skipping media.
+    async fn recv_rtcp(&self, ms: u64) -> Option<Vec<u8>> {
+        let mut buf = [0u8; 2000];
+        let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let n = tokio::time::timeout_at(until, self.udp.recv(&mut buf)).await.ok()?.unwrap();
+            if dcb::voice::rtcp::is_rtcp(&buf[..n]) {
+                return Some(dcb::voice::crypto::open_rtcp(self.mode, &self.key, &buf[..n]).expect("RTCP decrypts with my key"));
+            }
+        }
     }
 }
 
 #[tokio::test]
 async fn voice_channels_carry_audio() {
-    let Some(s) = server().await else { return };
+    let Some(s) = server_with(|c| c.voice.rtcp_report_interval_ms = 200).await else { return };
     let (a, aid) = s.user("va").await;
     let (b, bid) = s.user("vb").await;
     let (gid, general) = s.guild(&a).await;
@@ -1680,15 +1699,46 @@ async fn voice_channels_carry_audio() {
     va.udp.send(&dcb::voice::crypto::seal(va.mode, &[9; 32], &h, b"forged", 1).unwrap()).await.unwrap();
     assert!(vb.recv_audio(300).await.is_none());
 
+    // UDP pings are answered with the same sequence number.
+    va.udp.send(&[0x13, 0x37, 0xca, 0xfe, 0, 0, 0, 7]).await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = loop {
+        let n = tokio::time::timeout(Duration::from_secs(2), va.udp.recv(&mut buf)).await.expect("no pong").unwrap();
+        if n == 8 {
+            break n;
+        }
+    };
+    assert_eq!(&buf[..n], &[0x13, 0x37, 0xf0, 0x0d, 0, 0, 0, 7]);
+
+    // The server reports on what it received from A: one packet, nothing lost.
+    let rr = va.recv_rtcp(2000).await.expect("receiver report");
+    assert_eq!(rr[1], 201, "{rr:?}");
+    let block = rr[8..].chunks(24).find(|b| b[0..4] == va.ssrc.to_be_bytes()).expect("a block for A's audio");
+    assert_eq!(&block[4..8], &[0, 0, 0, 0]);
+    // B asks for a keyframe of A's video: the request reaches A, and only A.
+    let mut pli = vec![0x81, 206, 0, 2];
+    pli.extend_from_slice(&vb.ssrc.to_be_bytes());
+    pli.extend_from_slice(&(va.ssrc + 1).to_be_bytes());
+    vb.udp.send(&dcb::voice::crypto::seal_rtcp(vb.mode, &vb.key, &pli, 9).unwrap()).await.unwrap();
+    let got = loop {
+        let p = va.recv_rtcp(2000).await.expect("PLI forwarded to A");
+        if p[1] == 206 {
+            break p;
+        }
+    };
+    assert_eq!(got, pli);
+
     // The owner disconnects B: B's state clears and A's voice connection is told.
     let (st, v) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/members/{bid}"), Some(&a), Some(json!({"channel_id": null}))).await;
     assert!(st.is_success(), "{st} {v}");
     let left = gb.wait("VOICE_STATE_UPDATE").await;
     assert_eq!((left["user_id"].clone(), left["channel_id"].clone()), (json!(bid), Value::Null));
     assert_eq!(Vc::recv(&mut va.ws, 13).await["user_id"], json!(bid));
-    va.send_audio(3, b"anyone?", 2).await;
+    // Drop whatever reached B before it left; after that nothing arrives, reports included.
     let mut buf = [0u8; 2000];
-    assert!(tokio::time::timeout(Duration::from_millis(300), vb.udp.recv(&mut buf)).await.is_err(), "B no longer receives");
+    while tokio::time::timeout(Duration::from_millis(50), vb.udp.recv(&mut buf)).await.is_ok() {}
+    va.send_audio(3, b"anyone?", 2).await;
+    assert!(tokio::time::timeout(Duration::from_millis(600), vb.udp.recv(&mut buf)).await.is_err(), "B no longer receives");
     let (st, err) = s.get(&format!("/guilds/{gid}/voice-states/{bid}"), &a).await;
     assert_eq!((st, err["code"].clone()), (StatusCode::NOT_FOUND, json!(10065)));
 

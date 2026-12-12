@@ -67,6 +67,33 @@ pub fn open(mode: Mode, key: &[u8; 32], pkt: &[u8]) -> Option<(usize, Vec<u8>)> 
     Some((h, plain))
 }
 
+/// Decrypts an RTCP packet, whose clear part is the 8-byte header with the
+/// sender's SSRC. Returns the whole packet in the clear.
+pub fn open_rtcp(mode: Mode, key: &[u8; 32], pkt: &[u8]) -> Option<Vec<u8>> {
+    if pkt.len() < 8 + 16 + 4 {
+        return None;
+    }
+    let (aad, rest) = pkt.split_at(8);
+    let (ct, counter) = rest.split_at(rest.len() - 4);
+    let counter: [u8; 4] = counter.try_into().ok()?;
+    let payload = Payload { msg: ct, aad };
+    let plain = match mode {
+        Mode::Aes256Gcm => Aes256Gcm::new(key.into()).decrypt((&nonce_bytes::<12>(counter)).into(), payload).ok()?,
+        Mode::XChaCha20Poly1305 => XChaCha20Poly1305::new(key.into()).decrypt((&nonce_bytes::<24>(counter)).into(), payload).ok()?,
+    };
+    let mut out = aad.to_vec();
+    out.extend_from_slice(&plain);
+    Some(out)
+}
+
+/// Encrypts an RTCP packet given in the clear, keeping its first 8 bytes clear.
+pub fn seal_rtcp(mode: Mode, key: &[u8; 32], pkt: &[u8], counter: u32) -> Option<Vec<u8>> {
+    if pkt.len() < 8 {
+        return None;
+    }
+    seal(mode, key, &pkt[..8], &pkt[8..], counter)
+}
+
 /// Builds a packet: the given clear header, the encrypted payload, the counter.
 pub fn seal(mode: Mode, key: &[u8; 32], header: &[u8], plain: &[u8], counter: u32) -> Option<Vec<u8>> {
     let c = counter.to_be_bytes();

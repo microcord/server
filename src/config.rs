@@ -614,6 +614,8 @@ pub struct VoiceConfig {
     pub max_stream_viewers: usize,
     /// Offer DAVE end-to-end encryption to clients that support it.
     pub dave: bool,
+    /// How often the server sends each client RTCP receiver reports; 0 turns them off.
+    pub rtcp_report_interval_ms: u64,
 }
 
 impl Default for VoiceConfig {
@@ -630,6 +632,7 @@ impl Default for VoiceConfig {
             heartbeat_interval_ms: 13_750,
             max_stream_viewers: 50,
             dave: true,
+            rtcp_report_interval_ms: 5000,
         }
     }
 }

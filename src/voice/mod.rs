@@ -12,6 +12,7 @@
 
 pub mod crypto;
 pub mod dave;
+pub mod rtcp;
 pub mod udp;
 
 use std::collections::HashMap;
@@ -85,6 +86,8 @@ pub struct Peer {
     conn: AtomicU64,
     /// The client supports DAVE (end-to-end encryption).
     pub dave: bool,
+    /// Receive statistics for the streams this peer sends, for RTCP reports.
+    pub rx: Mutex<rtcp::RxTable>,
 }
 
 impl Peer {
@@ -125,7 +128,7 @@ pub struct VoiceServer {
 }
 
 impl VoiceServer {
-    fn others(&self, p: &Peer) -> Vec<Arc<Peer>> {
+    pub(crate) fn others(&self, p: &Peer) -> Vec<Arc<Peer>> {
         self.rooms.get(&p.channel_id).map(|r| r.values().filter(|o| o.user_id != p.user_id).cloned().collect()).unwrap_or_default()
     }
 
@@ -208,6 +211,7 @@ pub async fn start(state: State) -> anyhow::Result<(Router, Arc<VoiceServer>)> {
         groups: DashMap::new(),
     });
     tokio::spawn(udp::run(server.clone()));
+    tokio::spawn(udp::send_reports(server.clone()));
     tokio::spawn(watch_states(server.clone()));
     let app = Router::new().route("/", get(upgrade)).fallback(get(upgrade)).with_state(server.clone());
     Ok((app, server))
@@ -437,6 +441,7 @@ impl Conn {
             out: Mutex::new(Some(self.tx.clone())),
             conn: AtomicU64::new(self.id),
             dave: d.get("max_dave_protocol_version").and_then(|v| v.as_u64()).unwrap_or(0) >= dave::VERSION as u64,
+            rx: Mutex::new(Default::default()),
         });
         if let Some(old) = self.server.add(peer.clone()) {
             // The same user connecting again replaces the old connection.
