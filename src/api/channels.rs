@@ -427,6 +427,7 @@ struct CreateMessage {
     sticker_ids: Option<Vec<String>>,
     #[serde(default)]
     attachments: Option<Vec<super::uploads::AttachmentRef>>,
+    poll: Option<Value>,
 }
 
 /// Parsed mentions of a message.
@@ -545,7 +546,11 @@ async fn create_message(
     if attachment_count > 0 {
         a.require(perm::ATTACH_FILES)?;
     }
-    if content.trim().is_empty() && embeds.is_empty() && sticker_count == 0 && attachment_count == 0 {
+    let poll = match b.poll.as_ref().filter(|p| !p.is_null()) {
+        Some(p) => Some(super::polls::parse(p, a.has(perm::SEND_POLLS))?),
+        None => None,
+    };
+    if content.trim().is_empty() && embeds.is_empty() && sticker_count == 0 && attachment_count == 0 && poll.is_none() {
         return Err(ApiError::cannot_send_empty());
     }
     if content.chars().count() > state.cfg.limits.message_length {
@@ -658,6 +663,10 @@ async fn create_message(
             message_reference,
         })
         .await?;
+
+    if let Some(p) = &poll {
+        super::polls::insert(&state, row.id, a.ch.id, me.id, p).await?;
+    }
 
     // The author has read their own message.
     sqlx::query(

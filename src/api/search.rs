@@ -134,8 +134,9 @@ fn push_where<'a>(qb: &mut QueryBuilder<'a, Postgres>, channels: &'a [i64], f: &
             "image" => "(EXISTS (SELECT 1 FROM jsonb_array_elements(attachments) a WHERE a->>'content_type' LIKE 'image/%') OR EXISTS (SELECT 1 FROM jsonb_array_elements(embeds) e WHERE e ? 'image' OR e->>'type' IN ('image', 'gifv')))",
             "video" => "(EXISTS (SELECT 1 FROM jsonb_array_elements(attachments) a WHERE a->>'content_type' LIKE 'video/%') OR EXISTS (SELECT 1 FROM jsonb_array_elements(embeds) e WHERE e ? 'video'))",
             "sound" => "EXISTS (SELECT 1 FROM jsonb_array_elements(attachments) a WHERE a->>'content_type' LIKE 'audio/%')",
-            // No polls or forwarded messages yet.
-            "poll" | "snapshot" => "FALSE",
+            "poll" => "EXISTS (SELECT 1 FROM polls p WHERE p.message_id = id)",
+            // No forwarded messages yet.
+            "snapshot" => "FALSE",
             _ => continue,
         };
         qb.push(if neg { " AND NOT " } else { " AND " }).push(cond);

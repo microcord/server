@@ -88,6 +88,9 @@ async fn main() -> anyhow::Result<()> {
                     Err(e) => tracing::warn!("archiving idle threads failed: {e}"),
                     _ => {}
                 }
+                if let Err(e) = dcb::api::polls::finish_due(&state).await {
+                    tracing::warn!("closing finished polls failed: {e:?}");
+                }
                 if let Err(e) = dcb::api::events::finish_due(&state).await {
                     tracing::warn!("ending scheduled events failed: {e}");
                 }

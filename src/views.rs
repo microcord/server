@@ -121,6 +121,7 @@ pub async fn messages_json(state: &State, msgs: &[MessageRow]) -> ApiResult<Vec<
         }
         out.push(v);
     }
+    crate::api::polls::attach(state, None, &mut out).await?;
     Ok(out)
 }
 
@@ -137,6 +138,7 @@ async fn referenced(state: &State, m: &MessageRow) -> ApiResult<Value> {
 
 /// Adds `reactions` to rendered messages, with `me` set for `viewer`.
 pub async fn with_reactions(state: &State, viewer: i64, msgs: &mut [Value]) -> ApiResult<()> {
+    crate::api::polls::attach(state, Some(viewer), msgs).await?;
     let ids: Vec<i64> = msgs.iter().filter_map(|m| m["id"].as_str()?.parse().ok()).collect();
     if ids.is_empty() {
         return Ok(());

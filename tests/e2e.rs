@@ -1969,3 +1969,61 @@ async fn settings_pages_and_tools() {
     let (_, v) = s.get(&format!("/guilds/{gid}/preview"), &b).await;
     assert_eq!(v["approximate_member_count"], 2);
 }
+
+#[tokio::test]
+async fn polls_vote_and_close() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("pa").await;
+    let (b, bid) = s.user("pb").await;
+    let (_gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+
+    let (st, _) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"poll": {"question": {"text": ""}, "answers": [{"poll_media": {"text": "x"}}]}})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, m) = s
+        .post(&format!("/channels/{ch}/messages"), &a, json!({"poll": {"question": {"text": "Lunch?"}, "answers": [{"poll_media": {"text": "Pizza", "emoji": {"name": "🍕"}}}, {"poll_media": {"text": "Sushi"}}], "duration": 2}}))
+        .await;
+    assert_eq!(st, 200, "{m}");
+    assert_eq!(m["poll"]["question"]["text"], "Lunch?");
+    assert_eq!(m["poll"]["answers"][1]["answer_id"], 2);
+    assert_eq!(m["poll"]["results"]["is_finalized"], false);
+    let mid = m["id"].as_str().unwrap().to_string();
+    assert!(ga.wait("MESSAGE_CREATE").await["poll"].is_object());
+
+    // One answer unless multiselect is on.
+    let (st, _) = s.req(M::PUT, &format!("/channels/{ch}/polls/{mid}/answers/@me"), Some(&b), Some(json!({"answer_ids": ["1", "2"]}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = s.req(M::PUT, &format!("/channels/{ch}/polls/{mid}/answers/@me"), Some(&b), Some(json!({"answer_ids": ["1"]}))).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let ev = ga.wait("MESSAGE_POLL_VOTE_ADD").await;
+    assert_eq!((ev["user_id"].clone(), ev["answer_id"].clone()), (json!(bid), json!(1)));
+    // Changing the vote removes the old one.
+    s.req(M::PUT, &format!("/channels/{ch}/polls/{mid}/answers/@me"), Some(&b), Some(json!({"answer_ids": [2]}))).await;
+    assert_eq!(ga.wait("MESSAGE_POLL_VOTE_REMOVE").await["answer_id"], 1);
+    assert_eq!(ga.wait("MESSAGE_POLL_VOTE_ADD").await["answer_id"], 2);
+    let (_, list) = s.get(&format!("/channels/{ch}/messages?limit=1"), &b).await;
+    let counts = &list[0]["poll"]["results"]["answer_counts"];
+    assert_eq!((counts[1]["count"].clone(), counts[1]["me_voted"].clone(), counts[0]["count"].clone()), (json!(1), json!(true), json!(0)));
+    let (_, v) = s.get(&format!("/channels/{ch}/polls/{mid}/answers/2"), &a).await;
+    assert_eq!(v["users"][0]["id"], bid.as_str());
+
+    // Only the author ends it; a result message follows.
+    let (st, _) = s.post(&format!("/channels/{ch}/polls/{mid}/expire"), &b, json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, v) = s.post(&format!("/channels/{ch}/polls/{mid}/expire"), &a, json!({})).await;
+    assert_eq!((st, v["poll"]["results"]["is_finalized"].clone()), (StatusCode::OK, json!(true)));
+    let upd = ga.wait("MESSAGE_UPDATE").await;
+    assert_eq!(upd["poll"]["results"]["is_finalized"], true);
+    let res = ga.wait("MESSAGE_CREATE").await;
+    assert_eq!(res["type"], 46);
+    assert_eq!(res["embeds"][0]["type"], "poll_result");
+    let fields = res["embeds"][0]["fields"].as_array().unwrap();
+    assert!(fields.iter().any(|f| f["name"] == "victor_answer_text" && f["value"] == "Sushi"), "{fields:?}");
+    let (st, _) = s.req(M::PUT, &format!("/channels/{ch}/polls/{mid}/answers/@me"), Some(&b), Some(json!({"answer_ids": [1]}))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (_, found) = s.get(&format!("/channels/{ch}/messages/search?has=poll"), &a).await;
+    assert_eq!(found["total_results"], 1, "{found}");
+}
