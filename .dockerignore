@@ -1,0 +1,12 @@
+target/
+.git/
+.github/
+**/*.local.toml
+.env
+.env.*
+dist/
+data/
+docker-compose*.yml
+*.md
+!README.md
+scripts/compat/

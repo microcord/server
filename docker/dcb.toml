@@ -1,0 +1,37 @@
+# dcb configuration for Docker. Only the keys that differ from the defaults are here;
+# config.example.toml lists every setting with comments.
+#
+# Anything here can be overridden from the environment (docker-compose.yml passes
+# your .env through): DCB__SECTION__KEY, for example
+#   DCB__API__PUBLIC_URL=https://chat.example.org
+#   DCB__VOICE__ENDPOINTS='["chat.example.org:443"]'
+
+roles = ["api", "gateway", "cdn", "voice"]
+
+[api]
+bind = "0.0.0.0:8080"
+public_url = "http://localhost:8080"
+
+[gateway]
+bind = "0.0.0.0:8081"
+public_url = "ws://localhost:8081"
+
+[cdn]
+bind = "0.0.0.0:8082"
+public_url = "http://localhost:8082"
+storage = "local"
+local_path = "/var/lib/dcb/files"      # the dcb-data volume in docker-compose.yml
+
+[voice]
+bind = "0.0.0.0:8083"
+endpoints = ["localhost:8083"]
+udp_bind = "0.0.0.0:50000"
+udp_public_ip = "127.0.0.1"            # set to the address clients reach this host at
+udp_public_port = 50000
+
+[database]
+url = "postgres://dcb:dcb@db/dcb"      # docker-compose.yml sets this from POSTGRES_PASSWORD
+migrate = true
+
+[security]
+token_secret = ""                      # set DCB__SECURITY__TOKEN_SECRET instead
