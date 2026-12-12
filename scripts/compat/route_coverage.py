@@ -125,6 +125,19 @@ def main():
             if off is not None:
                 fh.write("\n## Discord's API docs\n\n" + table(off, "routes in Discord's own docs") + "\n")
                 missing_list(fh, off)
+                only_official(fh, res, off)
+                fh.write("\nWhere the two disagree on shapes, and which one this server follows: docs/api-docs-differences.md\n")
+
+def shape(path):
+    return re.sub(r"\{[^}]*\}", "{}", path.split("?")[0]).rstrip("/")
+
+def only_official(fh, res, off):
+    """Routes Discord documents that Userdoccers doesn't list."""
+    known = {(r["method"], shape(r["path"])) for r in res}
+    extra = sorted({(r["method"], r["path"], r["name"]) for r in off if (r["method"], shape(r["path"])) not in known}, key=lambda r: r[1])
+    fh.write(f"\n### Only in Discord's docs ({len(extra)})\n\n")
+    for m, p, n in extra:
+        fh.write(f"- `{m} {p}` {n}\n")
 
 def missing_list(fh, res):
     missing = [r for r in res if not r["have"] and not r["deprecated"]]
