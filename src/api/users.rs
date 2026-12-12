@@ -276,7 +276,7 @@ async fn get_profile(
         if mutual.contains(&gid) || id == me.id {
             if let Some(m) = crate::db::member(&state.db, gid, id).await? {
                 v["guild_member"] = m.json(Some(&u));
-                v["guild_member_profile"] = json!({"guild_id": gid.to_string(), "bio": m.bio, "banner": m.banner, "accent_color": null, "pronouns": ""});
+                v["guild_member_profile"] = super::member_guide::profile_json(&state, gid, id).await?.unwrap_or(Value::Null);
             }
         }
     }

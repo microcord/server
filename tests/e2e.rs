@@ -4085,3 +4085,78 @@ async fn friend_invites_and_voice_public_keys() {
     let (st, _) = s.post(&format!("/channels/{general}/custom-call-sounds"), &b, json!({"animation_type": 1, "animation_id": 0})).await;
     assert_eq!(st, 400);
 }
+
+#[tokio::test]
+async fn member_profile_onboarding_and_server_guide() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("mg_owner").await;
+    let (b, b_id) = s.user("mg_member").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+
+    // Guild member profile.
+    let (st, p) = s.req(M::PATCH, &format!("/guilds/{gid}/profile/@me"), Some(&b), Some(json!({"pronouns": "they/them", "bio": "hi", "theme_colors": [1, 2]}))).await;
+    assert_eq!(st, 200, "{p}");
+    assert_eq!((p["pronouns"].clone(), p["bio"].clone(), p["theme_colors"].clone()), (json!("they/them"), json!("hi"), json!([1, 2])));
+    let (_, prof) = s.get(&format!("/users/{b_id}/profile?guild_id={gid}"), &b).await;
+    assert_eq!(prof["guild_member_profile"]["pronouns"], "they/them", "{prof}");
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/profile/@me"), Some(&b), Some(json!({"pronouns": "x".repeat(41)}))).await;
+    assert_eq!(st, 400);
+
+    // Onboarding: choosing an option grants its role, unchoosing removes it.
+    let (_, role) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "gamer"})).await;
+    let rid = role["id"].as_str().unwrap().to_string();
+    let onboarding = json!({"prompts": [{"id": "100", "title": "Pick", "required": true, "options": [
+        {"id": "200", "title": "Games", "role_ids": [rid], "channel_ids": []},
+        {"id": "201", "title": "Other", "role_ids": [], "channel_ids": []}]}], "enabled": false});
+    let (st, v) = s.req(M::PUT, &format!("/guilds/{gid}/onboarding"), Some(&a), Some(onboarding)).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, r) = s.post(&format!("/guilds/{gid}/onboarding-responses"), &b, json!({"onboarding_responses": ["200"], "onboarding_prompts_seen": {"100": 1}})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["onboarding_responses"], json!(["200"]));
+    let (_, m) = s.get(&format!("/guilds/{gid}/members/{b_id}"), &a).await;
+    assert!(m["roles"].as_array().unwrap().contains(&json!(rid)), "{m}");
+    assert_eq!(m["flags"].as_i64().unwrap() & 0b1010, 0b1010);
+    let (st, _) = s.req(M::PUT, &format!("/guilds/{gid}/onboarding-responses"), Some(&b), Some(json!({"onboarding_responses": ["201"]}))).await;
+    assert_eq!(st, 200);
+    let (_, m) = s.get(&format!("/guilds/{gid}/members/{b_id}"), &a).await;
+    assert!(!m["roles"].as_array().unwrap().contains(&json!(rid)), "{m}");
+
+    // Server guide: needs 3 actions to enable, members complete actions.
+    let mut chans = vec![general.clone()];
+    for n in ["rules", "intro"] {
+        let (_, c) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": n})).await;
+        chans.push(c["id"].as_str().unwrap().to_string());
+    }
+    let (st, _) = s.get(&format!("/guilds/{gid}/new-member-welcome"), &a).await;
+    assert_eq!(st, 204);
+    let actions: Vec<Value> = chans.iter().map(|c| json!({"channel_id": c, "action_type": 0, "title": "Look", "description": "d"})).collect();
+    let (st, _) = s.req(M::PUT, &format!("/guilds/{gid}/new-member-welcome"), Some(&a), Some(json!({"enabled": true, "new_member_actions": actions[..2]}))).await;
+    assert_eq!(st, 400);
+    let (st, w) = s.req(M::PUT, &format!("/guilds/{gid}/new-member-welcome"), Some(&a), Some(json!({"enabled": true, "new_member_actions": actions, "welcome_message": {"author_ids": [], "message": "Welcome [@username]"}}))).await;
+    assert_eq!(st, 200, "{w}");
+    assert_eq!(w["enabled"], true);
+    let (st, _) = s.req(M::PUT, &format!("/guilds/{gid}/new-member-welcome"), Some(&b), Some(json!({"enabled": false}))).await;
+    assert_eq!(st, 403);
+    let (st, w) = s.get(&format!("/guilds/{gid}/new-member-welcome"), &b).await;
+    assert_eq!((st.as_u16(), w["new_member_actions"].as_array().unwrap().len()), (200, 3));
+    for (i, c) in chans.iter().enumerate() {
+        let (st, p) = s.post(&format!("/guilds/{gid}/new-member-action/{c}"), &b, json!({})).await;
+        assert_eq!(st, 200, "{p}");
+        assert_eq!(p["channel_actions"][c]["completed"], true);
+        let (_, m) = s.get(&format!("/guilds/{gid}/members/{b_id}"), &a).await;
+        let done = m["flags"].as_i64().unwrap() & (1 << 6) != 0;
+        assert_eq!(done, i == 2, "{m}");
+    }
+    let (st, p) = s.get(&format!("/guilds/{gid}/new-member-actions"), &b).await;
+    assert_eq!((st.as_u16(), p["channel_actions"].as_object().unwrap().len()), (200, 3));
+
+    // Join requests by user and top games.
+    let (st, l) = s.get(&format!("/guilds/{gid}/requests/users/{b_id}"), &b).await;
+    assert_eq!((st.as_u16(), l.clone()), (200, json!([])));
+    let (st, _) = s.get(&format!("/guilds/{gid}/top-games"), &b).await;
+    assert_eq!(st, 403);
+    let (st, t) = s.get(&format!("/guilds/{gid}/top-games"), &a).await;
+    assert_eq!((st.as_u16(), t), (200, json!({"top_games": []})));
+}

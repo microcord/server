@@ -93,6 +93,15 @@ async fn mine(state: &State, gid: i64, uid: i64) -> ApiResult<Option<JoinRequest
         .await?)
 }
 
+/// A user's join requests in one guild, as request objects.
+pub async fn for_user(state: &State, gid: i64, uid: i64) -> ApiResult<Vec<Value>> {
+    let mut out = Vec::new();
+    if let Some(r) = mine(state, gid, uid).await? {
+        out.push(r.json(state, false).await?);
+    }
+    Ok(out)
+}
+
 fn unknown_request() -> ApiError {
     ApiError::coded(StatusCode::NOT_FOUND, 10068, "Unknown Guild Member Verification Form")
 }

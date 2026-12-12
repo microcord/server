@@ -193,7 +193,7 @@ pub(crate) async fn doc(state: &State, guild_id: i64, kind: &str) -> ApiResult<O
     Ok(sqlx::query_scalar("SELECT data FROM guild_documents WHERE guild_id = $1 AND kind = $2").bind(guild_id).bind(kind).fetch_optional(&state.db).await?)
 }
 
-async fn put_doc(state: &State, guild_id: i64, kind: &str, data: &Value) -> ApiResult<()> {
+pub(crate) async fn put_doc(state: &State, guild_id: i64, kind: &str, data: &Value) -> ApiResult<()> {
     sqlx::query("INSERT INTO guild_documents (guild_id, kind, data) VALUES ($1, $2, $3) ON CONFLICT (guild_id, kind) DO UPDATE SET data = $3")
         .bind(guild_id)
         .bind(kind)
