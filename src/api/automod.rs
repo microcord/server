@@ -8,7 +8,7 @@
 use axum::extract::{Path, State as AxState};
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
@@ -25,6 +25,11 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/auto-moderation/rules", get(list).post(create))
         .route("/guilds/{guild_id}/auto-moderation/rules/validate", post(validate))
         .route("/guilds/{guild_id}/auto-moderation/rules/{rule_id}", get(get_one).patch(modify).delete(remove))
+        .route("/guilds/{guild_id}/auto-moderation/alert-action", post(alert_action))
+        .route("/guilds/{guild_id}/incident-actions", put(incident_actions))
+        .route("/guilds/{guild_id}/auto-moderation/false-alarm", post(false_alarm))
+        .route("/guilds/{guild_id}/auto-moderation/report-raid", post(report_raid))
+        .route("/guilds/{guild_id}/auto-moderation/clear-mention-raid", post(clear_mention_raid))
 }
 
 const KEYWORD: i64 = 1;
@@ -287,6 +292,8 @@ pub struct Candidate<'a> {
     /// The channel's parent too, so exempting a category covers its channels.
     pub parent_id: Option<i64>,
     pub author_id: i64,
+    /// The id the message will get if it is posted.
+    pub message_id: Option<i64>,
     pub roles: &'a [i64],
     /// Members who can manage the server are never moderated.
     pub exempt: bool,
@@ -547,7 +554,8 @@ pub async fn check_message(state: &State, c: Candidate<'_>) -> ApiResult<()> {
                 json!({
                     "guild_id": c.guild_id.to_string(), "action": act, "rule_id": rule_id.to_string(),
                     "rule_trigger_type": d["trigger_type"], "user_id": c.author_id.to_string(),
-                    "channel_id": c.channel_id.to_string(), "message_id": null, "alert_system_message_id": null,
+                    "channel_id": c.channel_id.to_string(),
+                    "message_id": if blocks { None } else { c.message_id.map(|m| m.to_string()) }, "alert_system_message_id": null,
                     "content": c.content, "matched_keyword": keyword, "matched_content": matched,
                 }),
             )
@@ -561,7 +569,8 @@ pub async fn check_message(state: &State, c: Candidate<'_>) -> ApiResult<()> {
                 Some(2) => {
                     if let Some(ch) = act.pointer("/metadata/channel_id").and_then(|x| x.as_str()).and_then(|s| s.parse::<i64>().ok()) {
                         let outcome = if blocks { "blocked" } else { "flagged" };
-                        let src = Source { guild_id: c.guild_id, author_id: c.author_id, channel_id: Some(c.channel_id), content: c.content };
+                        let message_id = if blocks { None } else { c.message_id };
+                        let src = Source { guild_id: c.guild_id, author_id: c.author_id, channel_id: Some(c.channel_id), message_id, content: c.content };
                         alert(state, &src, ch, d["name"].as_str().unwrap_or(""), &keyword, &matched, outcome, &[]).await?;
                     }
                 }
@@ -591,6 +600,8 @@ struct Source<'a> {
     guild_id: i64,
     author_id: i64,
     channel_id: Option<i64>,
+    /// The flagged message, when it was posted.
+    message_id: Option<i64>,
     content: &'a str,
 }
 
@@ -639,10 +650,245 @@ async fn alert(state: &State, c: &Source<'_>, channel_id: i64, rule: &str, keywo
             author_override: None,
         })
         .await?;
+    if let (Some(src_ch), Some(src_msg)) = (c.channel_id, c.message_id) {
+        sqlx::query("INSERT INTO automod_alert_sources (alert_message_id, guild_id, channel_id, message_id) VALUES ($1,$2,$3,$4)")
+            .bind(row.id)
+            .bind(c.guild_id)
+            .bind(src_ch)
+            .bind(src_msg)
+            .execute(&state.db)
+            .await?;
+    }
     let mut v = crate::views::messages_json(state, &[row]).await?.remove(0);
     v["guild_id"] = json!(c.guild_id.to_string());
     state.dispatch(Target::Guild { guild_id: c.guild_id, channel_id: Some(channel_id) }, "MESSAGE_CREATE", v);
     Ok(())
+}
+
+// ----- alerts and incidents -----
+
+/// Rewrites one named field in an AutoMod system message's embed, then sends MESSAGE_UPDATE.
+async fn set_embed_field(state: &State, gid: i64, channel_id: i64, message_id: i64, name: &str, value: Option<String>) -> ApiResult<()> {
+    let m = state.messages.get(channel_id, message_id).await?.ok_or_else(ApiError::unknown_message)?;
+    let mut embeds = m.embeds.0.clone();
+    if let Some(fields) = embeds.pointer_mut("/0/fields").and_then(|f| f.as_array_mut()) {
+        fields.retain(|f| f["name"] != name);
+        if let Some(v) = value {
+            fields.push(json!({"name": name, "value": v, "inline": false}));
+        }
+    }
+    sqlx::query("UPDATE messages SET embeds = $2 WHERE id = $1").bind(message_id).bind(sqlx::types::Json(&embeds)).execute(&state.db).await?;
+    let row = state.messages.get(channel_id, message_id).await?.ok_or_else(ApiError::unknown_message)?;
+    let mut v = crate::views::messages_json(state, &[row]).await?.remove(0);
+    v["guild_id"] = json!(gid.to_string());
+    state.dispatch(Target::Guild { guild_id: gid, channel_id: Some(channel_id) }, "MESSAGE_UPDATE", v);
+    Ok(())
+}
+
+fn embed_field(m: &crate::models::MessageRow, name: &str) -> Option<String> {
+    m.embeds.0.pointer("/0/fields")?.as_array()?.iter().find(|f| f["name"] == name)?["value"].as_str().map(str::to_string)
+}
+
+#[derive(serde::Deserialize)]
+struct AlertAction {
+    #[serde(with = "crate::models::id")]
+    channel_id: i64,
+    #[serde(with = "crate::models::id")]
+    message_id: i64,
+    alert_action_type: i64,
+}
+
+/// POST /guilds/{id}/auto-moderation/alert-action: mark an alert done, delete what it flagged, or give feedback.
+async fn alert_action(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>, Json(b): Json<AlertAction>) -> ApiResult<Response> {
+    let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
+    if !ctx.has(perm::MANAGE_GUILD) {
+        return Err(ApiError::missing_permissions());
+    }
+    let m = state.messages.get(b.channel_id, b.message_id).await?.filter(|m| m.kind == 24 && m.guild_id == Some(g.id)).ok_or_else(ApiError::unknown_message)?;
+    if !(1..=4).contains(&b.alert_action_type) {
+        return Err(ApiError::field("alert_action_type", "BASE_TYPE_CHOICES", "Value must be one of (1, 2, 3, 4)."));
+    }
+    if b.alert_action_type == 3 {
+        if !ctx.has(perm::MANAGE_MESSAGES) {
+            return Err(ApiError::missing_permissions());
+        }
+        let src: Option<(i64, i64)> = sqlx::query_as("SELECT channel_id, message_id FROM automod_alert_sources WHERE alert_message_id = $1 AND guild_id = $2")
+            .bind(m.id)
+            .bind(g.id)
+            .fetch_optional(&state.db)
+            .await?;
+        if let Some((cid, mid)) = src {
+            if state.messages.delete(cid, mid).await? {
+                state.dispatch(
+                    Target::Guild { guild_id: g.id, channel_id: Some(cid) },
+                    "MESSAGE_DELETE",
+                    json!({"id": mid.to_string(), "channel_id": cid.to_string(), "guild_id": g.id.to_string()}),
+                );
+            }
+        }
+    }
+    let mut exec: Value = embed_field(&m, "alert_actions_execution").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({"v": 0, "actions": {}}));
+    if !exec["actions"].is_object() {
+        exec["actions"] = json!({});
+    }
+    let actions = exec["actions"].as_object_mut().unwrap();
+    if b.alert_action_type == 2 {
+        actions.remove("1");
+    } else {
+        actions.insert(b.alert_action_type.to_string(), json!({"actor": me.id.to_string(), "ts": crate::models::ts(&chrono::Utc::now())}));
+    }
+    set_embed_field(&state, g.id, m.channel_id, m.id, "alert_actions_execution", Some(exec.to_string())).await?;
+    Ok(no_content())
+}
+
+#[derive(serde::Deserialize)]
+struct IncidentActions {
+    #[serde(default, with = "super::users::double_option")]
+    invites_disabled_until: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    #[serde(default, with = "super::users::double_option")]
+    dms_disabled_until: Option<Option<chrono::DateTime<chrono::Utc>>>,
+}
+
+async fn save_incidents(state: &State, gid: i64, data: &Value) -> ApiResult<()> {
+    sqlx::query("UPDATE guilds SET incidents_data = $2 WHERE id = $1").bind(gid).bind(data).execute(&state.db).await?;
+    crate::db::bump_guild_version(&state.db, gid).await?;
+    let payload = super::guilds::guild_update_payload(state, gid).await?;
+    state.dispatch_guild(gid, "GUILD_UPDATE", payload);
+    Ok(())
+}
+
+fn incidents(g: &crate::models::GuildRow) -> Value {
+    let mut d = g.incidents_data.clone().filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
+    for k in ["raid_detected_at", "dm_spam_detected_at", "invites_disabled_until", "dms_disabled_until"] {
+        if d.get(k).is_none() {
+            d[k] = Value::Null;
+        }
+    }
+    d
+}
+
+/// Whether the guild has paused invites, either for good or until a time.
+pub fn invites_paused(g: &crate::models::GuildRow) -> bool {
+    g.features.iter().any(|f| f == "INVITES_DISABLED")
+        || g.incidents_data
+            .as_ref()
+            .and_then(|d| d["invites_disabled_until"].as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|t| t > chrono::Utc::now())
+}
+
+/// PUT /guilds/{id}/incident-actions: pause invites and DMs for up to a day.
+async fn incident_actions(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>, Json(b): Json<IncidentActions>) -> ApiResult<Json<Value>> {
+    let gid = managed(&state, &guild_id, me.id).await?;
+    let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
+    let mut d = incidents(&g);
+    let limit = chrono::Utc::now() + chrono::Duration::hours(24) + chrono::Duration::minutes(1);
+    for (k, v) in [("invites_disabled_until", b.invites_disabled_until), ("dms_disabled_until", b.dms_disabled_until)] {
+        let Some(v) = v else { continue };
+        if v.is_some_and(|t| t > limit) {
+            return Err(ApiError::field(k, "BASE_TYPE_BAD_DATETIME", "Must be at most 24 hours from now."));
+        }
+        d[k] = v.filter(|t| *t > chrono::Utc::now()).map(|t| json!(crate::models::ts(&t))).unwrap_or(Value::Null);
+    }
+    save_incidents(&state, gid, &d).await?;
+    Ok(Json(json!({"invites_disabled_until": d["invites_disabled_until"], "dms_disabled_until": d["dms_disabled_until"]})))
+}
+
+const RESOLUTIONS: [&str; 6] = ["LEGITIMATE_ACTIVITY", "LEGITIMATE_ACCOUNTS", "LEGITIMATE_DMS", "DM_SPAM", "JOIN_RAID", "OTHER"];
+
+#[derive(serde::Deserialize)]
+struct FalseAlarm {
+    #[serde(with = "crate::models::id")]
+    alert_message_id: i64,
+    reason: String,
+}
+
+/// POST /guilds/{id}/auto-moderation/false-alarm: resolve an incident notification.
+async fn false_alarm(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>, Json(b): Json<FalseAlarm>) -> ApiResult<Response> {
+    let gid = managed(&state, &guild_id, me.id).await?;
+    if !RESOLUTIONS.contains(&b.reason.as_str()) {
+        return Err(ApiError::field("reason", "BASE_TYPE_CHOICES", "Value is not a valid resolution reason."));
+    }
+    let cid: i64 = sqlx::query_scalar("SELECT channel_id FROM messages WHERE id = $1 AND guild_id = $2 AND type = 24")
+        .bind(b.alert_message_id)
+        .bind(gid)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(ApiError::unknown_message)?;
+    set_embed_field(&state, gid, cid, b.alert_message_id, "resolved_reason", Some(b.reason.clone())).await?;
+    sqlx::query("UPDATE automod_incidents SET mention_raid_until = now() WHERE guild_id = $1 AND mention_raid_until > now()").bind(gid).execute(&state.db).await?;
+    let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
+    let mut d = incidents(&g);
+    if !d["raid_detected_at"].is_null() || !d["dm_spam_detected_at"].is_null() {
+        d["raid_detected_at"] = Value::Null;
+        d["dm_spam_detected_at"] = Value::Null;
+        save_incidents(&state, gid, &d).await?;
+    }
+    Ok(no_content())
+}
+
+/// Posts an incident notification (message type 24) in the safety alerts or system channel.
+async fn notify_incident(state: &State, g: &crate::models::GuildRow, author: i64, fields: &[(&str, String)]) -> ApiResult<()> {
+    let Some(channel_id) = g.safety_alerts_channel_id.or(g.system_channel_id) else { return Ok(()) };
+    let fields: Vec<Value> = fields.iter().map(|(n, v)| json!({"name": n, "value": v, "inline": false})).collect();
+    let row = state
+        .messages
+        .insert(NewMessage {
+            id: state.next_id(),
+            channel_id,
+            guild_id: Some(g.id),
+            author_id: author,
+            content: String::new(),
+            tts: false,
+            mention_everyone: false,
+            mentions: vec![],
+            mention_roles: vec![],
+            kind: 24,
+            flags: 0,
+            nonce: None,
+            embeds: json!([{"type": "auto_moderation_notification", "fields": fields}]),
+            attachments: json!([]),
+            sticker_items: json!([]),
+            message_reference: None,
+            webhook_id: None,
+            author_override: None,
+        })
+        .await?;
+    let mut v = crate::views::messages_json(state, &[row]).await?.remove(0);
+    v["guild_id"] = json!(g.id.to_string());
+    state.dispatch(Target::Guild { guild_id: g.id, channel_id: Some(channel_id) }, "MESSAGE_CREATE", v);
+    Ok(())
+}
+
+/// POST /guilds/{id}/auto-moderation/report-raid: a moderator says a raid is happening.
+async fn report_raid(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>) -> ApiResult<Response> {
+    let gid = managed(&state, &guild_id, me.id).await?;
+    let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
+    let now = crate::models::ts(&chrono::Utc::now());
+    notify_incident(
+        &state,
+        &g,
+        me.id,
+        &[
+            ("notification_type", "raid".to_string()),
+            ("decision_id", state.next_id().to_string()),
+            ("action_by_user_id", me.id.to_string()),
+            ("raid_type", "JOIN_RAID".to_string()),
+            ("raid_datetime", now.clone()),
+        ],
+    )
+    .await?;
+    let mut d = incidents(&g);
+    d["raid_detected_at"] = json!(now);
+    save_incidents(&state, gid, &d).await?;
+    Ok(no_content())
+}
+
+/// POST /guilds/{id}/auto-moderation/clear-mention-raid: lift mention restrictions early.
+async fn clear_mention_raid(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>) -> ApiResult<Response> {
+    let gid = managed(&state, &guild_id, me.id).await?;
+    sqlx::query("UPDATE automod_incidents SET mention_raid_until = now() WHERE guild_id = $1 AND mention_raid_until > now()").bind(gid).execute(&state.db).await?;
+    Ok(no_content())
 }
 
 #[cfg(test)]
@@ -744,7 +990,7 @@ pub async fn screen_member(state: &State, gid: i64, uid: i64, event: &str) -> Ap
             if act["type"] == 2 {
                 if let Some(ch) = act.pointer("/metadata/channel_id").and_then(|x| x.as_str()).and_then(|s| s.parse::<i64>().ok()) {
                     let content = names.iter().find(|(k, _)| *k == reason).map(|(_, t)| *t).unwrap_or("");
-                    let src = Source { guild_id: gid, author_id: uid, channel_id: None, content };
+                    let src = Source { guild_id: gid, author_id: uid, channel_id: None, message_id: None, content };
                     let mut extra = vec![("quarantine_user", reason.to_string()), ("quarantine_event", event.to_string())];
                     if quarantines {
                         extra.push(("quarantine_user_action", "quarantine_user".to_string()));

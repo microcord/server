@@ -264,6 +264,7 @@ pub struct GuildRow {
     pub premium_progress_bar_enabled: bool,
     pub version: i64,
     pub created_at: DateTime<Utc>,
+    pub incidents_data: Option<Value>,
 }
 
 impl GuildRow {
@@ -313,7 +314,7 @@ impl GuildRow {
             "latest_onboarding_question_id": null,
             "nsfw": self.nsfw_level == 1,
             "nsfw_level": self.nsfw_level,
-            "incidents_data": null,
+            "incidents_data": self.incidents_data,
             "inventory_settings": null,
             "embed_enabled": false,
             "embed_channel_id": null,

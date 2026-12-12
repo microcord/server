@@ -94,6 +94,12 @@ pub async fn join_with_invite(state: &State, user_id: i64, inv: &InviteRow) -> A
     if crate::db::member(&state.db, gid, user_id).await?.is_some() {
         return Ok(false);
     }
+    // Paused invites (feature or AutoMod incident action) only let existing members through.
+    if let Some(g) = crate::db::guild(&state.db, gid).await? {
+        if super::automod::invites_paused(&g) {
+            return Err(ApiError::unknown_invite());
+        }
+    }
     if crate::db::guild_count_for_user(&state.db, user_id).await? >= state.cfg.limits.guilds_per_user {
         return Err(ApiError::max_guilds(state.cfg.limits.guilds_per_user));
     }

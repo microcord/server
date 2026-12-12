@@ -3812,3 +3812,92 @@ async fn dm_messages_by_user_and_group_dm_routes() {
     let (st, sup) = s.get("/users/@me/message-requests/supplemental-data?channel_ids=1", &c).await;
     assert_eq!((st, sup), (StatusCode::OK, json!([])));
 }
+
+#[tokio::test]
+async fn automod_alert_actions_and_incidents() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("inc_a").await;
+    let (b, _) = s.user("inc_b").await;
+    let (c, _) = s.user("inc_c").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let (_, logs) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "mod-log"})).await;
+    let logs = logs["id"].as_str().unwrap().to_string();
+    let rule = json!({"name": "Flag cats", "event_type": 1, "trigger_type": 1, "enabled": true,
+        "trigger_metadata": {"keyword_filter": ["cat"]}, "actions": [{"type": 2, "metadata": {"channel_id": logs}}]});
+    let (st, r) = s.post(&format!("/guilds/{gid}/auto-moderation/rules"), &a, rule).await;
+    assert_eq!(st, 200, "{r}");
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+
+    // A flagged message still posts; the alert can delete it and records who acted.
+    let (st, flagged) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": "a cat"})).await;
+    assert_eq!(st, 200, "{flagged}");
+    let exec = ga.wait("AUTO_MODERATION_ACTION_EXECUTION").await;
+    assert_eq!(exec["message_id"], flagged["id"], "{exec}");
+    let alert = loop {
+        let m = ga.wait("MESSAGE_CREATE").await;
+        if m["type"] == 24 { break m; }
+    };
+    let aid = alert["id"].as_str().unwrap().to_string();
+    let act = |t: i64| json!({"channel_id": logs, "message_id": aid, "alert_action_type": t});
+    let (st, _) = s.post(&format!("/guilds/{gid}/auto-moderation/alert-action"), &b, act(1)).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.post(&format!("/guilds/{gid}/auto-moderation/alert-action"), &a, act(3)).await;
+    assert_eq!(st, 204);
+    let del = ga.wait("MESSAGE_DELETE").await;
+    assert_eq!(del["id"], flagged["id"]);
+    let up = ga.wait("MESSAGE_UPDATE").await;
+    let field = |m: &Value, n: &str| m["embeds"][0]["fields"].as_array().unwrap().iter().find(|f| f["name"] == n).map(|f| f["value"].as_str().unwrap().to_string());
+    let ex: Value = serde_json::from_str(&field(&up, "alert_actions_execution").unwrap()).unwrap();
+    assert_eq!(ex["actions"]["3"]["actor"], json!(a_id), "{ex}");
+    s.post(&format!("/guilds/{gid}/auto-moderation/alert-action"), &a, act(1)).await;
+    s.post(&format!("/guilds/{gid}/auto-moderation/alert-action"), &a, act(2)).await;
+    ga.wait("MESSAGE_UPDATE").await;
+    let up = ga.wait("MESSAGE_UPDATE").await;
+    let ex: Value = serde_json::from_str(&field(&up, "alert_actions_execution").unwrap()).unwrap();
+    assert!(ex["actions"].get("1").is_none() && ex["actions"].get("3").is_some(), "{ex}");
+
+    // Pausing invites shows on the guild and stops new joins; more than a day is refused.
+    let path = format!("/guilds/{gid}/incident-actions");
+    let later = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let (st, _) = s.req(M::PUT, &path, Some(&a), Some(json!({"invites_disabled_until": (chrono::Utc::now() + chrono::Duration::hours(30)).to_rfc3339()}))).await;
+    assert_eq!(st, 400);
+    let (st, r) = s.req(M::PUT, &path, Some(&a), Some(json!({"invites_disabled_until": later}))).await;
+    assert_eq!(st, 200, "{r}");
+    assert!(r["invites_disabled_until"].is_string() && r["dms_disabled_until"].is_null(), "{r}");
+    let gu = ga.wait("GUILD_UPDATE").await;
+    assert!(gu["incidents_data"]["invites_disabled_until"].is_string(), "{gu}");
+    let (_, inv) = s.post(&format!("/channels/{general}/invites"), &a, json!({})).await;
+    let (st, _) = s.post(&format!("/invites/{}", inv["code"].as_str().unwrap()), &c, json!({})).await;
+    assert_eq!(st, 404);
+    let (_, r) = s.req(M::PUT, &path, Some(&a), Some(json!({"invites_disabled_until": null}))).await;
+    assert!(r["invites_disabled_until"].is_null());
+    let (st, _) = s.post(&format!("/invites/{}", inv["code"].as_str().unwrap()), &c, json!({})).await;
+    assert_eq!(st, 200);
+
+    // Reporting a raid posts a notice, and resolving it clears the raid time.
+    let (st, _) = s.post(&format!("/guilds/{gid}/auto-moderation/report-raid"), &a, json!({})).await;
+    assert_eq!(st, 204);
+    let note = loop {
+        let m = ga.wait("MESSAGE_CREATE").await;
+        if m["type"] == 24 { break m; }
+    };
+    assert_eq!(note["embeds"][0]["type"], "auto_moderation_notification", "{note}");
+    let (_, g) = s.get(&format!("/guilds/{gid}"), &a).await;
+    assert!(g["incidents_data"]["raid_detected_at"].is_string(), "{g}");
+    let (st, _) = s.post(&format!("/guilds/{gid}/auto-moderation/false-alarm"), &a, json!({"alert_message_id": note["id"], "reason": "NOPE"})).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.post(&format!("/guilds/{gid}/auto-moderation/false-alarm"), &a, json!({"alert_message_id": note["id"], "reason": "LEGITIMATE_ACTIVITY"})).await;
+    assert_eq!(st, 204);
+    let up = loop {
+        let m = ga.wait("MESSAGE_UPDATE").await;
+        if m["id"] == note["id"] { break m; }
+    };
+    assert_eq!(field(&up, "resolved_reason").as_deref(), Some("LEGITIMATE_ACTIVITY"));
+    let (_, g) = s.get(&format!("/guilds/{gid}"), &a).await;
+    assert!(g["incidents_data"]["raid_detected_at"].is_null(), "{g}");
+    let (st, _) = s.post(&format!("/guilds/{gid}/auto-moderation/clear-mention-raid"), &a, json!({})).await;
+    assert_eq!(st, 204);
+}

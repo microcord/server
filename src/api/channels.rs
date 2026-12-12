@@ -656,6 +656,7 @@ async fn create_message(
     users.sort_unstable();
     users.dedup();
 
+    let new_id = state.next_id();
     if let Some(ctx) = &a.ctx {
         let member_roles = crate::db::member(&state.db, ctx.guild_id, me.id).await?.map(|m| m.roles).unwrap_or_default();
         super::automod::check_message(
@@ -665,6 +666,7 @@ async fn create_message(
                 channel_id: a.ch.id,
                 parent_id: a.ch.parent_id,
                 author_id: me.id,
+                message_id: Some(new_id),
                 roles: &member_roles,
                 exempt: a.has(perm::MANAGE_GUILD) || a.has(perm::ADMINISTRATOR),
                 content: &content,
@@ -683,7 +685,7 @@ async fn create_message(
     let row = state
         .messages
         .insert(NewMessage {
-            id: state.next_id(),
+            id: new_id,
             channel_id: a.ch.id,
             guild_id: a.ch.guild_id,
             author_id: me.id,
