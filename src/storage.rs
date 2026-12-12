@@ -28,7 +28,8 @@ pub trait Storage: Send + Sync {
 pub fn from_config(cfg: &CdnConfig) -> anyhow::Result<std::sync::Arc<dyn Storage>> {
     match cfg.storage.as_str() {
         "local" => Ok(std::sync::Arc::new(LocalStorage { root: PathBuf::from(&cfg.local_path) })),
-        other => anyhow::bail!("cdn.storage {other:?} is not available yet; use \"local\""),
+        "s3" => Ok(std::sync::Arc::new(crate::s3::S3Storage::new(&cfg.s3)?)),
+        other => anyhow::bail!("cdn.storage must be \"local\" or \"s3\", not {other:?}"),
     }
 }
 

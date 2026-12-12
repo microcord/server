@@ -11,6 +11,7 @@ pub mod gateway;
 pub mod models;
 pub mod permissions;
 pub mod qbool;
+pub mod s3;
 pub mod ratelimit;
 pub mod snowflake;
 pub mod state;

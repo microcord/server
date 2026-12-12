@@ -141,9 +141,39 @@ impl Default for GatewayConfig {
 pub struct CdnConfig {
     pub bind: String,
     pub public_url: String,
-    /// "local" (files on disk) for now; "s3" comes in a later stage.
+    /// "local" (files on disk under local_path) or "s3" (any S3-compatible store: AWS, MinIO, R2, B2...).
     pub storage: String,
     pub local_path: String,
+    pub s3: S3Config,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct S3Config {
+    /// Base URL of the S3 API, e.g. "https://s3.us-east-1.amazonaws.com" or "http://minio:9000".
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    /// true: endpoint/bucket/key (MinIO and most self-hosted stores). false: bucket.endpoint/key.
+    pub path_style: bool,
+    /// Prepended to every key, e.g. "dcb/".
+    pub prefix: String,
+}
+
+impl Default for S3Config {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            bucket: String::new(),
+            region: "us-east-1".into(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            path_style: true,
+            prefix: String::new(),
+        }
+    }
 }
 
 impl Default for CdnConfig {
@@ -153,6 +183,7 @@ impl Default for CdnConfig {
             public_url: "http://localhost:8082".into(),
             storage: "local".into(),
             local_path: "./data/files".into(),
+            s3: S3Config::default(),
         }
     }
 }

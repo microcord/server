@@ -91,7 +91,7 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 - `src/permissions.rs`: Discord's permission math, with overwrites and timeouts
 - `src/bus.rs`: event fan-out between the REST side and gateway sessions
 - `src/cdn.rs`: serves stored files at Discord CDN paths, takes direct uploads
-- `src/storage.rs`: where files live (local disk for now), image checks
+- `src/storage.rs`: where files live (local disk), image checks; `src/s3.rs`: S3-compatible storage
 - `migrations/`: the Postgres schema
 
 ## Roadmap

@@ -1370,3 +1370,116 @@ async fn resume_on_another_node() {
     let v = g3.recv().await;
     assert_eq!(v["op"], 9);
 }
+
+/// A tiny in-memory S3 (path style): enough of PUT, GET, DELETE, copy and ListObjectsV2.
+async fn fake_s3() -> (String, Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>) {
+    use axum::extract::{Path, Query, State};
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    type Store = Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
+    let store: Store = Default::default();
+    fn signed(h: &HeaderMap) -> bool {
+        h.get("authorization").and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("AWS4-HMAC-SHA256 Credential=test-key/") && v.contains("Signature="))
+            && h.contains_key("x-amz-date")
+    }
+    async fn object(State(s): State<Store>, method: axum::http::Method, Path((bucket, key)): Path<(String, String)>, h: HeaderMap, body: axum::body::Bytes) -> axum::response::Response {
+        if !signed(&h) || bucket != "media" {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let mut m = s.lock().unwrap();
+        match method.as_str() {
+            "PUT" => {
+                if let Some(src) = h.get("x-amz-copy-source").and_then(|v| v.to_str().ok()) {
+                    let src = src.trim_start_matches("/media/").replace("%20", " ");
+                    let Some(d) = m.get(&src).cloned() else { return StatusCode::NOT_FOUND.into_response() };
+                    m.insert(key, d);
+                } else {
+                    m.insert(key, body.to_vec());
+                }
+                StatusCode::OK.into_response()
+            }
+            "GET" => match m.get(&key) {
+                Some(d) => d.clone().into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            },
+            "DELETE" => {
+                m.remove(&key);
+                StatusCode::NO_CONTENT.into_response()
+            }
+            _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        }
+    }
+    async fn list(State(s): State<Store>, Path(bucket): Path<String>, Query(q): Query<std::collections::HashMap<String, String>>, h: HeaderMap) -> axum::response::Response {
+        if !signed(&h) || bucket != "media" {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let prefix = q.get("prefix").cloned().unwrap_or_default();
+        let m = s.lock().unwrap();
+        let items: String = m
+            .keys()
+            .filter(|k| k.starts_with(&prefix) && !k[prefix.len()..].contains('/'))
+            .map(|k| format!("<Contents><Key>{k}</Key><LastModified>2020-01-01T00:00:00.000Z</LastModified></Contents>"))
+            .collect();
+        format!("<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>").into_response()
+    }
+    let app = axum::Router::new()
+        .route("/{bucket}", axum::routing::get(list))
+        .route("/{bucket}/{*key}", axum::routing::any(object))
+        .with_state(store.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (url, store)
+}
+
+#[tokio::test]
+async fn s3_storage() {
+    let (endpoint, store) = fake_s3().await;
+    let s3cfg = dcb::config::S3Config {
+        endpoint: endpoint.clone(),
+        bucket: "media".into(),
+        access_key: "test-key".into(),
+        secret_key: "test-secret".into(),
+        prefix: "dcb/".into(),
+        ..Default::default()
+    };
+    let c = s3cfg.clone();
+    let Some(s) = server_with(move |cfg| {
+        cfg.cdn.storage = "s3".into();
+        cfg.cdn.s3 = c;
+    })
+    .await
+    else {
+        return;
+    };
+    let (a, _) = s.user("s3user").await;
+    let (_, ch) = s.guild(&a).await;
+    // An avatar lands in the bucket and the CDN serves it from there.
+    let (st, me) = s.req(reqwest::Method::PATCH, "/users/@me", Some(&a), Some(json!({"avatar": format!("data:image/png;base64,{PNG_1X1}")}))).await;
+    assert_eq!(st, 200, "{me}");
+    let hash = me["avatar"].as_str().unwrap();
+    assert!(store.lock().unwrap().keys().any(|k| k.starts_with("dcb/avatars/") && k.ends_with(hash)));
+    let got = s.http.get(format!("{}/avatars/{}/{hash}.png", s.cdn, me["id"].as_str().unwrap())).send().await.unwrap();
+    assert_eq!(got.status(), 200);
+    // Attachment upload slot with a space in the name, then the message.
+    let (_, slots) = s.post(&format!("/channels/{ch}/attachments"), &a, json!({"files": [{"id": "1", "filename": "my notes.txt", "file_size": 5}]})).await;
+    let slot = &slots["attachments"][0];
+    assert_eq!(s.http.put(slot["upload_url"].as_str().unwrap()).body("hello").send().await.unwrap().status(), 200);
+    let (st, m) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"attachments": [{"id": "1", "filename": "my notes.txt", "uploaded_filename": slot["upload_filename"]}]})).await;
+    assert_eq!(st, 200, "{m}");
+    let url = m["attachments"][0]["url"].as_str().unwrap().to_string();
+    let got = s.http.get(&url).send().await.unwrap();
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.text().await.unwrap(), "hello");
+
+    // Rename and sweep straight on the storage.
+    let st3 = dcb::s3::S3Storage::new(&s3cfg).unwrap();
+    use dcb::storage::Storage;
+    st3.put("pending/old one", b"x").await.unwrap();
+    st3.rename("pending/old one", "kept/new").await.unwrap();
+    assert_eq!(st3.get("kept/new").await.unwrap().as_deref(), Some(&b"x"[..]));
+    assert_eq!(st3.get("pending/old one").await.unwrap(), None);
+    st3.put("pending/stale", b"y").await.unwrap();
+    assert_eq!(st3.sweep("pending", Duration::from_secs(60)).await.unwrap(), 1);
+    assert_eq!(st3.get("pending/stale").await.unwrap(), None);
+}

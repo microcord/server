@@ -34,9 +34,19 @@ identify_timeout_secs = 30
 bind = "0.0.0.0:8082"
 public_url = "http://localhost:8082"
 # Where uploaded files live. "local" keeps them on this machine's disk, so the api and
-# cdn roles must share that disk. Object storage (S3 and friends) is planned.
+# cdn roles must share that disk. "s3" uses any S3-compatible store (AWS S3, MinIO,
+# Cloudflare R2, Backblaze B2, Wasabi...), so any number of processes can share files.
 storage = "local"
 local_path = "./data/files"
+
+[cdn.s3]
+endpoint = ""            # e.g. "https://s3.eu-central-1.amazonaws.com" or "http://minio:9000"
+bucket = ""
+region = "us-east-1"     # MinIO accepts any; R2 wants "auto"
+access_key = ""
+secret_key = ""          # or DCB__CDN__S3__SECRET_KEY in the environment
+path_style = true        # false for bucket.endpoint/key addressing
+prefix = ""              # prepended to every key, e.g. "dcb/"
 
 [database]
 url = "postgres://dcb@localhost/dcb"
