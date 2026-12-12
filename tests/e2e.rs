@@ -4010,3 +4010,78 @@ async fn auth_sessions_logout_and_password_strength() {
     let (_, v) = check("Correct-Horse-42!").await;
     assert_eq!((v["valid"].clone(), v["password_strength"].clone()), (json!(true), json!(4)));
 }
+
+#[tokio::test]
+async fn friend_invites_and_voice_public_keys() {
+    use base64::Engine;
+    use p256::ecdsa::signature::Signer;
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("fi_alice").await;
+    let (b, b_id) = s.user("fi_bob").await;
+    let (c, _) = s.user("fi_carol").await;
+
+    // Friend invites: create, look up, accept, list, revoke.
+    let (st, inv) = s.req(M::POST, "/users/@me/invites", Some(&a), Some(json!({}))).await;
+    assert_eq!(st, 200, "{inv}");
+    assert_eq!(inv["type"], 2);
+    assert_eq!(inv["max_uses"], 5);
+    let code = inv["code"].as_str().unwrap().to_string();
+    let (st, v) = s.get(&format!("/invites/{code}"), &b).await;
+    assert_eq!((st.as_u16(), v["inviter"]["id"].clone()), (200, json!(a_id.to_string())));
+    let (st, v) = s.req(M::POST, &format!("/invites/{code}"), Some(&b), Some(json!({}))).await;
+    assert_eq!(st, 200, "{v}");
+    let (_, rels) = s.get("/users/@me/relationships", &a).await;
+    assert!(rels.as_array().unwrap().iter().any(|r| r["id"] == json!(b_id.to_string()) && r["type"] == 1), "{rels}");
+    let (st, _) = s.req(M::POST, &format!("/invites/{code}"), Some(&a), Some(json!({}))).await;
+    assert_eq!(st, 400);
+    let (_, list) = s.get("/users/@me/invites", &a).await;
+    assert_eq!(list[0]["uses"], 1);
+    let (st, _) = s.req(M::POST, "/users/@me/invites", Some(&a), Some(json!({"code": code}))).await;
+    assert_eq!(st, 400);
+    let (st, gone) = s.req(M::DELETE, "/users/@me/invites", Some(&a), None).await;
+    assert_eq!((st.as_u16(), gone.as_array().unwrap().len()), (200, 1));
+    let (st, _) = s.get(&format!("/invites/{code}"), &c).await;
+    assert_eq!(st, 404);
+
+    // Friend members of a guild invite: Bob is Alice's friend and a member.
+    let (gid, general) = s.guild(&b).await;
+    let (_, ginv) = s.post(&format!("/channels/{general}/invites"), &b, json!({})).await;
+    let gcode = ginv["code"].as_str().unwrap();
+    let (st, v) = s.get(&format!("/invites/{gcode}/friend-members"), &a).await;
+    assert_eq!((st.as_u16(), v["friend_member_ids"].clone()), (200, json!([b_id.to_string()])));
+    let _ = gid;
+
+    // Voice public keys: upload signed for the gateway session, then match.
+    let mut g = Gw::connect(&s, "v=9").await;
+    let ready = g.identify(&a, 0).await;
+    let sid = ready["static_client_session_id"].as_str().unwrap().to_string();
+    let sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+    let pk = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    let sign = |sid: &str| {
+        let mut content = sid.as_bytes().to_vec();
+        content.push(b':');
+        content.extend_from_slice(&pk);
+        let label = b"MLS 1.0 DiscordSelfSignature";
+        let mut msg = vec![label.len() as u8];
+        msg.extend_from_slice(label);
+        let n = content.len();
+        if n < 64 { msg.push(n as u8) } else { msg.extend_from_slice(&((n as u16) | 0x4000).to_be_bytes()) }
+        msg.extend_from_slice(&content);
+        let sig: p256::ecdsa::Signature = sk.sign(&msg);
+        sig.to_der().as_bytes().to_vec()
+    };
+    let b64 = |d: &[u8]| format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(d));
+    let (st, v) = s.req(M::PUT, "/voice/public-keys", Some(&a), Some(json!({"key_version": 1, "public_key": b64(&pk), "signature": b64(&sign("wrong-session"))}))).await;
+    assert_eq!(st, 400, "{v}");
+    let (st, v) = s.req(M::PUT, "/voice/public-keys", Some(&a), Some(json!({"key_version": 1, "public_key": b64(&pk), "signature": b64(&sign(&sid))}))).await;
+    assert_eq!(st, 204, "{v}");
+    let (st, v) = s.post(&format!("/voice/{a_id}/match-public-key"), &b, json!({"key_version": 1, "public_key": b64(&pk)})).await;
+    assert_eq!((st.as_u16(), v["is_match"].clone()), (200, json!(true)));
+    let (_, v) = s.post(&format!("/voice/{a_id}/match-public-key"), &b, json!({"key_version": 1, "public_key": b64(&[2u8; 33])})).await;
+    assert_eq!(v["is_match"], false);
+
+    // Custom call sounds need you to be in the voice channel.
+    let (st, _) = s.post(&format!("/channels/{general}/custom-call-sounds"), &b, json!({"animation_type": 1, "animation_id": 0})).await;
+    assert_eq!(st, 400);
+}

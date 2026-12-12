@@ -24,6 +24,8 @@ pub mod lookups;
 pub mod announce;
 pub mod guilds;
 pub mod invites;
+pub mod friend_invites;
+pub mod voice_keys;
 pub mod misc;
 pub mod reactions;
 pub mod stickers;
@@ -166,6 +168,8 @@ fn routes() -> Router<State> {
         .merge(guilds::routes())
         .merge(channels::routes())
         .merge(invites::routes())
+        .merge(friend_invites::routes())
+        .merge(voice_keys::routes())
         .merge(misc::routes())
         .merge(reactions::routes())
         .merge(emojis::routes())

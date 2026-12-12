@@ -80,6 +80,9 @@ struct InviteQuery {
 }
 
 async fn get_invite(AxState(state): AxState<State>, Path(code): Path<String>, Query(q): Query<InviteQuery>) -> ApiResult<Json<Value>> {
+    if let Some(fi) = super::friend_invites::find(&state, &code).await? {
+        return Ok(Json(super::friend_invites::json(&state, &fi, false).await?));
+    }
     let inv = valid_invite(&state, &code).await?;
     let counts = q.with_counts.as_deref().and_then(crate::qbool::parse) != Some(false);
     Ok(Json(invite_json(&state, &inv, false, counts).await?))
@@ -164,6 +167,9 @@ pub async fn post_join_message(state: &State, gid: i64, user_id: i64) -> ApiResu
 }
 
 async fn accept_invite(AxState(state): AxState<State>, Auth(me): Auth, Path(code): Path<String>) -> ApiResult<Json<Value>> {
+    if let Some(fi) = super::friend_invites::find(&state, &code).await? {
+        return Ok(Json(super::friend_invites::accept(&state, me.id, &fi).await?));
+    }
     let inv = valid_invite(&state, &code).await?;
     let new_member = join_with_invite(&state, me.id, &inv).await?;
     let mut v = invite_json(&state, &inv, false, true).await?;
@@ -173,6 +179,9 @@ async fn accept_invite(AxState(state): AxState<State>, Auth(me): Auth, Path(code
 
 async fn delete_invite(AxState(state): AxState<State>, Auth(me): Auth,
     AuditReason(reason): AuditReason, Path(code): Path<String>) -> ApiResult<Json<Value>> {
+    if let Some(fi) = super::friend_invites::find(&state, &code).await? {
+        return Ok(Json(super::friend_invites::delete(&state, me.id, &fi).await?));
+    }
     let inv = crate::db::invite(&state.db, &code).await?.ok_or_else(ApiError::unknown_invite)?;
     let Some(gid) = inv.guild_id else { return Err(ApiError::unknown_invite()) };
     let ctx = crate::db::perm_context(&state.db, gid, me.id).await?.ok_or_else(ApiError::unknown_invite)?;

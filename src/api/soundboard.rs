@@ -212,7 +212,7 @@ async fn remove(AxState(state): AxState<State>, Auth(me): Auth, Path((gid, sid))
 }
 
 /// The voice channel `me` is in, if it is `channel` and they may make noise there.
-async fn in_voice(state: &State, channel_id: &str, me: i64) -> ApiResult<super::channels::Access> {
+pub(crate) async fn in_voice(state: &State, channel_id: &str, me: i64) -> ApiResult<super::channels::Access> {
     let a = channel_access(state, channel_id, me).await?;
     let row: Option<(bool,)> = sqlx::query_as(
         "SELECT v.suppress OR m.mute OR m.deaf FROM voice_states v JOIN members m ON m.guild_id = v.guild_id AND m.user_id = v.user_id WHERE v.channel_id = $1 AND v.user_id = $2",

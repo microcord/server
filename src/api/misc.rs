@@ -320,6 +320,21 @@ async fn befriend(state: &State, me: i64, target: i64, note: Option<&str>) -> Ap
     }
 }
 
+/// Makes two users friends straight away (friend invites). Fails if either has blocked the other.
+pub async fn make_friends(state: &State, a: i64, b: i64) -> ApiResult<()> {
+    if a == b {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 80003, "Cannot send friend request to self"));
+    }
+    if rel_type(state, a, b).await? == Some(rel::BLOCKED) || rel_type(state, b, a).await? == Some(rel::BLOCKED) {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 80001, "Friend request blocked"));
+    }
+    if rel_type(state, a, b).await? != Some(rel::FRIEND) {
+        set_rel(state, a, b, rel::FRIEND).await?;
+        set_rel(state, b, a, rel::FRIEND).await?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct SendRequest {
     username: String,
