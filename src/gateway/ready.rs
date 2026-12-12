@@ -197,7 +197,7 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
         "experiments": [],
         "guild_experiments": [],
         "explicit_content_scan_version": 0,
-        "notification_settings": {"flags": 0},
+        "notification_settings": crate::api::account::notification_settings(state, me.id).await?,
         "linked_users": [],
         "pending_payments": [],
         "broadcaster_user_ids": [],

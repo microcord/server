@@ -3415,3 +3415,91 @@ async fn gateway_requests_remote_commands_and_reaction_batches() {
     assert_eq!(st, StatusCode::NO_CONTENT);
     assert_eq!(ga.wait("MESSAGE_REACTION_ADD").await["user_id"], aid.as_str());
 }
+
+#[tokio::test]
+async fn account_settings_pages() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("acs").await;
+    let (_, bid) = s.user("acs").await;
+    let (gid, _) = s.guild(&a).await;
+    let mut g = Gw::connect(&s, "v=9&encoding=json").await;
+    let ready = g.identify(&a, MODERN_CAPS).await;
+    assert_eq!(ready["notification_settings"], json!({"flags": 0}));
+
+    // User-wide notification settings; omitting flags resets them.
+    let (st, v) = s.req(M::PATCH, "/users/@me/notification-settings", Some(&a), Some(json!({"flags": 16}))).await;
+    assert_eq!((st.as_u16(), v.clone()), (200, json!({"flags": 16})));
+    assert_eq!(g.wait("NOTIFICATION_SETTINGS_UPDATE").await, json!({"flags": 16}));
+    let mut g2 = Gw::connect(&s, "v=9&encoding=json").await;
+    assert_eq!(g2.identify(&a, MODERN_CAPS).await["notification_settings"], json!({"flags": 16}));
+    let (_, v) = s.req(M::PATCH, "/users/@me/notification-settings", Some(&a), Some(json!({}))).await;
+    assert_eq!(v, json!({"flags": 0}));
+
+    // Snapshots of guild settings, restored after a change.
+    let (st, _) = s.req(M::PATCH, &format!("/users/@me/guilds/{gid}/settings"), Some(&a), Some(json!({"muted": true}))).await;
+    assert_eq!(st, 200);
+    let (st, list) = s.post("/users/@me/notification-settings/snapshots", &a, json!({"label": "Before the mute"})).await;
+    assert_eq!(st, 200, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["label"], "Before the mute");
+    assert!(list[0]["length"].as_i64().unwrap() > 0);
+    let snap = list[0]["id"].as_str().unwrap().to_string();
+    s.req(M::PATCH, &format!("/users/@me/guilds/{gid}/settings"), Some(&a), Some(json!({"muted": false}))).await;
+    let (st, restored) = s.post(&format!("/users/@me/notification-settings/snapshots/{snap}/restore-guilds"), &a, json!({})).await;
+    assert_eq!(st, 200, "{restored}");
+    assert_eq!(restored[&gid]["muted"], true);
+    loop {
+        let ev = g.wait("USER_GUILD_SETTINGS_UPDATE").await;
+        if ev["muted"] == true {
+            break;
+        }
+    }
+    for i in 0..4 {
+        let (st, _) = s.post("/users/@me/notification-settings/snapshots", &a, json!({"label": format!("n{i}")})).await;
+        assert_eq!(st, 200);
+    }
+    let (st, _) = s.post("/users/@me/notification-settings/snapshots", &a, json!({})).await;
+    assert_eq!(st, 400, "five snapshots at most");
+    let (st, list) = s.req(M::DELETE, &format!("/users/@me/notification-settings/snapshots/{snap}"), Some(&a), None).await;
+    assert_eq!(st, 200);
+    assert_eq!(list.as_array().unwrap().len(), 4);
+    let (st, _) = s.req(M::DELETE, &format!("/users/@me/notification-settings/snapshots/{snap}"), Some(&a), None).await;
+    assert_eq!(st, 404);
+
+    // Audio settings go into the stored settings protobuf.
+    let (st, _) = s.req(M::PATCH, &format!("/users/@me/audio-settings/user/{bid}"), Some(&a), Some(json!({"volume": 50}))).await;
+    assert_eq!(st, 204);
+    let ev = g.wait("AUDIO_SETTINGS_UPDATE").await;
+    assert_eq!(ev["user"][&bid]["volume"], json!(50.0));
+    assert_eq!(ev["user"][&bid]["muted"], false);
+    let (_, p1) = s.get("/users/@me/settings-proto/1", &a).await;
+    assert!(!p1["settings"].as_str().unwrap().is_empty());
+    s.req(M::PATCH, &format!("/users/@me/audio-settings/user/{bid}"), Some(&a), Some(json!({"muted": true}))).await;
+    let ev = g.wait("AUDIO_SETTINGS_UPDATE").await;
+    assert_eq!((ev["user"][&bid]["volume"].clone(), ev["user"][&bid]["muted"].clone()), (json!(50.0), json!(true)));
+    let (st, _) = s.req(M::PATCH, &format!("/users/@me/audio-settings/stream/{bid}"), Some(&a), Some(json!({"volume": 120}))).await;
+    assert_eq!(st, 204);
+    let ev = g.wait("AUDIO_SETTINGS_UPDATE").await;
+    assert_eq!(ev["stream"][&bid]["volume"], json!(120.0));
+    let (st, _) = s.req(M::PATCH, &format!("/users/@me/audio-settings/voice/{bid}"), Some(&a), Some(json!({}))).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.req(M::PATCH, &format!("/users/@me/audio-settings/user/{bid}"), Some(&a), Some(json!({"volume": 300}))).await;
+    assert_eq!(st, 400);
+
+    // Custom video backgrounds.
+    let (st, bg) = s.post("/users/@me/video-filters/assets", &a, json!({"type": 0, "asset": format!("data:image/png;base64,{PNG_1X1}")})).await;
+    assert_eq!(st, 200, "{bg}");
+    assert_eq!(bg["user_id"], aid.as_str());
+    let (id, asset) = (bg["id"].as_str().unwrap().to_string(), bg["asset"].as_str().unwrap().to_string());
+    let got = s.http.get(format!("{}/users/{aid}/video-filter-assets/{id}/{asset}.png", s.cdn)).send().await.unwrap();
+    assert_eq!(got.status(), 200);
+    let (_, used) = s.post(&format!("/users/@me/video-filters/assets/{id}/last-used"), &a, json!({})).await;
+    assert!(used["last_used"].as_i64().unwrap() > 0);
+    let (_, list) = s.get("/users/@me/video-filters/assets", &a).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let (st, _) = s.req(M::DELETE, &format!("/users/@me/video-filters/assets/{id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (_, list) = s.get("/users/@me/video-filters/assets", &a).await;
+    assert_eq!(list, json!([]));
+}

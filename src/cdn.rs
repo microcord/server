@@ -18,6 +18,7 @@ pub fn router(state: State) -> Router {
         .route("/stickers/{file}", get(sticker_file))
         .route("/external/{sig}/{enc}/{name}", get(external))
         .route("/guilds/{guild}/users/{user}/{kind}/{file}", get(member_image))
+        .route("/users/{user}/video-filter-assets/{id}/{file}", get(video_background))
         .route("/attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/ephemeral-attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/_upload/{token}", axum::routing::put(crate::api::uploads::receive))
@@ -71,6 +72,18 @@ async fn member_image(AxState(state): AxState<State>, Path((guild, user, kind, f
         return not_found();
     }
     match state.storage.get(&format!("guilds/{guild}/users/{user}/{kind}/{hash}")).await {
+        Ok(Some(d)) => serve(d),
+        _ => not_found(),
+    }
+}
+
+/// Custom video call backgrounds.
+async fn video_background(AxState(state): AxState<State>, Path((user, id, file)): Path<(String, String, String)>) -> Response {
+    let hash = file.split('.').next().unwrap_or("");
+    if user.parse::<u64>().is_err() || id.parse::<u64>().is_err() || hash.is_empty() || !hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return not_found();
+    }
+    match state.storage.get(&format!("video-filter-assets/{user}/{id}/{hash}")).await {
         Ok(Some(d)) => serve(d),
         _ => not_found(),
     }

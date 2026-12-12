@@ -84,7 +84,7 @@ fn default_settings(guild_id: i64) -> Value {
 
 /// Stored settings are kept with channel_overrides as a map by channel id;
 /// clients see a list.
-fn render(guild_id: i64, data: &Value, version: i64) -> Value {
+pub(crate) fn render(guild_id: i64, data: &Value, version: i64) -> Value {
     let mut v = default_settings(guild_id);
     if let Some(o) = data.as_object() {
         for (k, val) in o {

@@ -346,6 +346,10 @@ pub struct LimitsConfig {
     pub soundboard_sounds: usize,
     /// Audit log entries older than this are deleted.
     pub audit_log_retention_days: i64,
+    /// Custom video call backgrounds a user can keep.
+    pub video_backgrounds_per_user: i64,
+    /// Notification settings snapshots a user can keep (Discord: 5).
+    pub notification_snapshots_per_user: i64,
 }
 
 impl Default for LimitsConfig {
@@ -372,6 +376,8 @@ impl Default for LimitsConfig {
             webhooks_per_channel: 15,
             scheduled_events_per_guild: 100,
             audit_log_retention_days: 45,
+            video_backgrounds_per_user: 25,
+            notification_snapshots_per_user: 5,
         }
     }
 }

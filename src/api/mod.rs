@@ -33,6 +33,7 @@ pub mod webhooks;
 pub mod audit;
 pub mod uploads;
 pub mod users;
+pub mod account;
 
 use std::time::Duration;
 
@@ -126,6 +127,7 @@ fn routes() -> Router<State> {
         .merge(calls::routes())
         .merge(streams::routes())
         .merge(extras::routes())
+        .merge(account::routes())
         .merge(read_states::routes())
         .merge(polls::routes())
         .merge(soundboard::routes())

@@ -123,6 +123,8 @@ webhooks_per_channel = 15
 scheduled_events_per_guild = 100
 soundboard_sounds = 48                 # per guild; files up to 512 KB, MP3 or Ogg
 audit_log_retention_days = 45         # older audit log entries are deleted
+video_backgrounds_per_user = 25        # custom video call backgrounds
+notification_snapshots_per_user = 5    # saved notification settings, 1 MiB each at most
 
 [rate_limits]
 enabled = true
