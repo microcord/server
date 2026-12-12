@@ -1069,6 +1069,28 @@ async fn threads_and_forums() {
     let (_, none) = s.get(&format!("/channels/{fid}/threads/search?tag={staff}"), &c).await;
     assert_eq!(none["threads"].as_array().unwrap().len(), 0);
 
+    // A webhook on the forum starts posts with thread_name.
+    let (st, hook) = s.post(&format!("/channels/{fid}/webhooks"), &a, json!({"name": "Reporter"})).await;
+    assert_eq!(st, 200, "{hook}");
+    let url = format!("{}/api/v9/webhooks/{}/{}", s.api, hook["id"].as_str().unwrap(), hook["token"].as_str().unwrap());
+    let r = s.http.post(&url).json(&json!({"content": "no title"})).send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], 220001);
+    let r = s.http.post(format!("{url}?wait=true")).json(&json!({"content": "Build 42 failed", "thread_name": "CI failure", "applied_tags": [bug]})).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let wm: Value = r.json().await.unwrap();
+    let wpost = wm["channel_id"].as_str().unwrap().to_string();
+    assert_eq!(wm["id"], wpost.as_str(), "the first message shares the post's id");
+    let created = loop {
+        let t = gc.wait("THREAD_CREATE").await;
+        if t["id"] == wpost.as_str() {
+            break t;
+        }
+    };
+    assert_eq!((created["id"].clone(), created["name"].clone(), created["applied_tags"][0].clone()), (json!(wpost), json!("CI failure"), json!(bug)));
+    let (_, msgs) = s.get(&format!("/channels/{wpost}/messages"), &b).await;
+    assert_eq!(msgs[0]["content"], "Build 42 failed");
+
     // Deleting a thread needs Manage Threads.
     let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{post_id}"), Some(&b), None).await;
     assert_eq!(st, 403);

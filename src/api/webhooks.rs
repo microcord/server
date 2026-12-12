@@ -314,6 +314,11 @@ struct Execute {
     attachments: Option<Vec<super::uploads::AttachmentRef>>,
     #[serde(default)]
     flags: Option<i32>,
+    /// Starts a forum post with this title (forum and media channels only).
+    #[serde(default)]
+    thread_name: Option<String>,
+    #[serde(default)]
+    applied_tags: Option<Vec<String>>,
 }
 
 /// Mentions a webhook may make: any member, any role, and @everyone, subject
@@ -375,7 +380,16 @@ async fn execute(
 ) -> ApiResult<Response> {
     let h = hook_by_token(&state, &id, &token).await?;
     let b = body.payload;
-    let ch = target_channel(&state, &h, q.thread_id.as_deref()).await?;
+    let new_post = q.thread_id.is_none() && b.thread_name.as_deref().is_some_and(|n| !n.trim().is_empty());
+    let ch = if new_post {
+        crate::db::channel(&state.db, h.channel_id).await?.ok_or_else(ApiError::unknown_channel)?
+    } else {
+        target_channel(&state, &h, q.thread_id.as_deref()).await?
+    };
+    let new_post = new_post && matches!(ch.kind, 15 | 16);
+    if !new_post && matches!(ch.kind, 15 | 16) {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 220001, "Webhooks posted to forum channels must have a thread_name or thread_id"));
+    }
     let content = b.content.clone().unwrap_or_default();
     if content.chars().count() > state.cfg.limits.message_length {
         return Err(ApiError::field("content", "BASE_TYPE_MAX_LENGTH", format!("Must be {} or fewer in length.", state.cfg.limits.message_length)));
@@ -397,11 +411,13 @@ async fn execute(
     };
     // Only inline files: upload slots belong to user accounts.
     let refs = b.attachments.clone().map(|v| v.into_iter().filter(|r| r.uploaded_filename.is_none()).collect());
+    // A forum post: the thread is made now, and the message shares its id.
+    let ch = if new_post { super::threads::webhook_post(&state, &ch, h.id, b.thread_name.as_deref().unwrap_or_default(), b.applied_tags.as_deref()).await? } else { ch };
     let attachments = super::uploads::build_attachments(&state, h.id, ch.id, refs, files).await?;
     let row = state
         .messages
         .insert(NewMessage {
-            id: state.next_id(),
+            id: if new_post { ch.id } else { state.next_id() },
             channel_id: ch.id,
             guild_id: Some(h.guild_id),
             author_id: h.id,

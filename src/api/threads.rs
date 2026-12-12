@@ -191,6 +191,32 @@ async fn announce(state: &State, t: &ChannelRow, owner: i64) -> ApiResult<Value>
     thread_json_for(state, &t, owner).await
 }
 
+/// A webhook starting a forum post (`thread_name` on execute): the thread is
+/// created here and its first message, sharing the thread's id, by the caller.
+pub(crate) async fn webhook_post(state: &State, forum: &ChannelRow, hook_id: i64, name: &str, applied_tags: Option<&[String]>) -> ApiResult<ChannelRow> {
+    let name = clean_name(name).map_err(|_| ApiError::field("thread_name", "BASE_TYPE_BAD_LENGTH", "Must be between 1 and 100 in length."))?;
+    let duration = archive_duration(None, forum)?;
+    let available = forum.available_tags.0.as_array().cloned().unwrap_or_default();
+    let mut tags = vec![];
+    for raw in applied_tags.unwrap_or_default().iter().take(5) {
+        let id = parse_id("applied_tags", raw)?;
+        if !available.iter().any(|t| t["id"].as_str() == Some(raw.as_str())) {
+            return Err(ApiError::field("applied_tags", "TAG_INVALID", "Unknown tag"));
+        }
+        tags.push(id);
+    }
+    if forum.flags & (1 << 4) != 0 && tags.is_empty() {
+        // REQUIRE_TAG
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 40067, "A tag is required to create a forum post in this channel"));
+    }
+    let t = insert_thread(state, state.next_id(), forum, ct::PUBLIC_THREAD, hook_id, &name, duration, forum.default_thread_rate_limit_per_user, None, &tags).await?;
+    sqlx::query("UPDATE channels SET last_message_id = $2 WHERE id = $1").bind(forum.id).bind(t.id).execute(&state.db).await?;
+    let mut v = with_guild(&t);
+    v["newly_created"] = json!(true);
+    state.dispatch(target(&t), "THREAD_CREATE", v);
+    Ok(t)
+}
+
 #[derive(Deserialize)]
 struct FromMessageBody {
     name: String,
