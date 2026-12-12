@@ -24,6 +24,13 @@ pub fn routes() -> Router<State> {
         .route("/users/@me/video-filters/assets", get(list_backgrounds).post(create_background))
         .route("/users/@me/video-filters/assets/{id}", axum::routing::delete(delete_background))
         .route("/users/@me/video-filters/assets/{id}/last-used", post(background_used))
+        .route("/users/@me/avatars", get(recent_avatars))
+        .route("/users/@me/avatars/{id}", axum::routing::delete(delete_recent_avatar))
+        .route("/hypesquad/online", post(join_house).delete(leave_house))
+        .route("/users/@me/agreements", patch(agreements))
+        .route("/users/@me/account", patch(patch_account))
+        .route("/users/@me/premium-usage", get(premium_usage))
+        .route("/users/@me/harvest", get(get_harvest).post(create_harvest))
 }
 
 // ---- notification settings ------------------------------------------------------
@@ -415,6 +422,201 @@ async fn background_used(AxState(state): AxState<State>, Auth(me): Auth, Path(id
         .await?;
     let row = row.ok_or_else(unknown_background)?;
     Ok(Json(background_json(me.id, &row)))
+}
+
+// ---- recent avatars ------------------------------------------------------------------
+
+async fn recent_avatars(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Json<Value>> {
+    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as("SELECT id, hash, description FROM recent_avatars WHERE user_id = $1 ORDER BY id DESC LIMIT 6")
+        .bind(me.id)
+        .fetch_all(&state.db)
+        .await?;
+    let avatars: Vec<Value> = rows.into_iter().map(|(id, hash, d)| json!({"id": id.to_string(), "storage_hash": hash, "description": d})).collect();
+    Ok(Json(json!({ "avatars": avatars })))
+}
+
+async fn delete_recent_avatar(AxState(state): AxState<State>, Auth(me): Auth, Path(id): Path<String>) -> ApiResult<Response> {
+    let id = id.parse::<i64>().map_err(|_| ApiError::field("avatar_id", "INVALID_RECENT_AVATAR", "Unknown recent avatar."))?;
+    let hash: Option<String> = sqlx::query_scalar("DELETE FROM recent_avatars WHERE id = $1 AND user_id = $2 RETURNING hash").bind(id).bind(me.id).fetch_optional(&state.db).await?;
+    let Some(hash) = hash else { return Err(ApiError::field("avatar_id", "INVALID_RECENT_AVATAR", "Unknown recent avatar.")) };
+    // The file stays while it is still the current avatar.
+    if me.avatar.as_deref() != Some(hash.as_str()) {
+        let _ = state.storage.delete(&format!("avatars/{}/{hash}", me.id)).await;
+    }
+    Ok(no_content())
+}
+
+// ---- small account pages ---------------------------------------------------------------
+
+/// HypeSquad house flags: Bravery, Brilliance, Balance.
+const HOUSES: [i64; 3] = [1 << 6, 1 << 7, 1 << 8];
+
+async fn set_flags(state: &State, user_id: i64, clear: i64, set: i64) -> ApiResult<()> {
+    sqlx::query("UPDATE users SET flags = (flags & ~$2::bigint) | $3 WHERE id = $1").bind(user_id).bind(clear).bind(set).execute(&state.db).await?;
+    let user = crate::db::user(&state.db, user_id).await?.ok_or(ApiError::Unauthorized)?;
+    state.dispatch_user(user_id, "USER_UPDATE", user.private_json(state.cfg.features.premium_type));
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct House {
+    house_id: i64,
+}
+
+async fn join_house(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<House>) -> ApiResult<Response> {
+    let Some(flag) = usize::try_from(b.house_id - 1).ok().and_then(|i| HOUSES.get(i)) else {
+        return Err(ApiError::field("house_id", "BASE_TYPE_CHOICES", "Value must be one of (1, 2, 3)."));
+    };
+    set_flags(&state, me.id, HOUSES.iter().sum(), *flag).await?;
+    Ok(no_content())
+}
+
+async fn leave_house(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Response> {
+    set_flags(&state, me.id, HOUSES.iter().sum(), 0).await?;
+    Ok(no_content())
+}
+
+/// This server never asks for agreements again, so reaffirming them only
+/// clears the required action.
+async fn agreements(AxState(state): AxState<State>, Auth(me): Auth) -> Response {
+    state.dispatch_user(me.id, "USER_REQUIRED_ACTION_UPDATE", json!({ "required_action": null }));
+    no_content()
+}
+
+#[derive(Deserialize)]
+struct Account {
+    #[serde(default, with = "super::users::double_option")]
+    global_name: Option<Option<String>>,
+}
+
+/// The OAuth2 form of changing the display name.
+async fn patch_account(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Json<Account>) -> ApiResult<Json<Value>> {
+    if let Some(g) = b.global_name {
+        let g = g.map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
+        if g.as_ref().is_some_and(|g| g.chars().count() > 32) {
+            return Err(ApiError::field("global_name", "BASE_TYPE_BAD_LENGTH", "Must be between 1 and 32 in length."));
+        }
+        sqlx::query("UPDATE users SET global_name = $2 WHERE id = $1").bind(me.id).bind(&g).execute(&state.db).await?;
+    }
+    let user = crate::db::user(&state.db, me.id).await?.ok_or(ApiError::Unauthorized)?;
+    state.dispatch_user(me.id, "USER_UPDATE", user.private_json(state.cfg.features.premium_type));
+    Ok(Json(user.public_json()))
+}
+
+/// Every perk is free here, so nothing is counted.
+async fn premium_usage(Auth(_me): Auth) -> Json<Value> {
+    let zero = json!({ "value": 0 });
+    Json(json!({
+        "nitro_sticker_sends": zero,
+        "total_animated_emojis": zero,
+        "total_global_emojis": zero,
+        "total_large_uploads": zero,
+        "total_hd_streams": zero,
+        "hd_hours_streamed": zero,
+    }))
+}
+
+// ---- data export -------------------------------------------------------------------------
+
+type HarvestRow = (i64, Option<String>, String, chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>);
+
+const BACKENDS: [&str; 4] = ["users", "guilds", "messages", "activities_e"];
+
+fn harvest_json(state: &State, user_id: i64, (id, email, token, created, done): &HarvestRow) -> Value {
+    let done_state = if done.is_some() { "EXTRACTED" } else { "RUNNING" };
+    let backends: Map<String, Value> = BACKENDS.iter().map(|b| (b.to_string(), json!(done_state))).collect();
+    let mut v = json!({
+        "harvest_id": id.to_string(),
+        "user_id": user_id.to_string(),
+        "email": email,
+        "state": if done.is_some() { "DELIVERED" } else { "INCOMPLETE" },
+        "status": if done.is_some() { 3 } else { 1 },
+        "created_at": created.to_rfc3339(),
+        "completed_at": done.map(|d| d.to_rfc3339()),
+        "polled_at": done.map(|d| d.to_rfc3339()),
+        "backends": backends,
+        "updated_at": done.unwrap_or(*created).to_rfc3339(),
+        "shadow_run": false,
+        "harvest_metadata": {"user_is_staff": false, "sla_email_sent": false, "bypass_cooldown": false, "is_provisional": false},
+    });
+    // Discord mails a link; this server has no mail, so the link is given here.
+    if done.is_some() {
+        v["download_url"] = json!(format!("{}/harvests/{user_id}/{token}/package.json", state.cfg.cdn.public_url.trim_end_matches('/')));
+    }
+    v
+}
+
+async fn get_harvest(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Response> {
+    use axum::response::IntoResponse;
+    let row: Option<HarvestRow> = sqlx::query_as("SELECT id, email, token, created_at, completed_at FROM harvests WHERE user_id = $1 ORDER BY id DESC LIMIT 1")
+        .bind(me.id)
+        .fetch_optional(&state.db)
+        .await?;
+    Ok(match row {
+        Some(r) => Json(harvest_json(&state, me.id, &r)).into_response(),
+        None => no_content(),
+    })
+}
+
+async fn create_harvest(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Json<Value>> {
+    let recent: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM harvests WHERE user_id = $1 AND created_at > now() - make_interval(hours => $2::int))")
+        .bind(me.id)
+        .bind(state.cfg.limits.harvest_cooldown_hours as i32)
+        .fetch_one(&state.db)
+        .await?;
+    if recent {
+        return Err(ApiError::coded(StatusCode::TOO_MANY_REQUESTS, 30_000 + 52, "You have already requested your data recently."));
+    }
+    let id = state.next_id();
+    let token: String = (0..32).map(|_| format!("{:x}", rand::random::<u8>() & 15)).collect();
+    let package = build_package(&state, me.id).await?;
+    let bytes = serde_json::to_vec_pretty(&package).map_err(|e| ApiError::Internal(e.to_string()))?;
+    state.storage.put(&format!("harvests/{}/{token}", me.id), &bytes).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    let row: HarvestRow = sqlx::query_as(
+        "INSERT INTO harvests (id, user_id, email, token, completed_at) VALUES ($1, $2, $3, $4, now())
+         RETURNING id, email, token, created_at, completed_at",
+    )
+    .bind(id)
+    .bind(me.id)
+    .bind(&me.email)
+    .bind(&token)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Json(harvest_json(&state, me.id, &row)))
+}
+
+/// Everything this server keeps about the user, as one JSON document.
+async fn build_package(state: &State, user_id: i64) -> ApiResult<Value> {
+    let user = crate::db::user(&state.db, user_id).await?.ok_or(ApiError::Unauthorized)?;
+    let settings: Value = sqlx::query_scalar("SELECT settings FROM users WHERE id = $1").bind(user_id).fetch_one(&state.db).await?;
+    let relationships = super::misc::relationships_json(state, user_id).await?;
+    let guilds: Vec<(i64, String, Option<String>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT g.id, g.name, m.nick, m.joined_at FROM members m JOIN guilds g ON g.id = m.guild_id WHERE m.user_id = $1 ORDER BY g.id",
+    )
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+    let messages: Vec<(i64, i64, Option<i64>, String, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        "SELECT id, channel_id, guild_id, content, edited_timestamp FROM messages WHERE author_id = $1 ORDER BY id DESC LIMIT $2",
+    )
+    .bind(user_id)
+    .bind(state.cfg.limits.harvest_max_messages)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(json!({
+        "exported_at": chrono::Utc::now().to_rfc3339(),
+        "account": user.private_json(state.cfg.features.premium_type),
+        "settings": settings,
+        "relationships": relationships,
+        "guilds": guilds.iter().map(|(id, name, nick, joined)| json!({"id": id.to_string(), "name": name, "nick": nick, "joined_at": joined.to_rfc3339()})).collect::<Vec<_>>(),
+        "messages": messages.iter().map(|(id, ch, g, content, edited)| json!({
+            "id": id.to_string(),
+            "channel_id": ch.to_string(),
+            "guild_id": g.map(|g| g.to_string()),
+            "content": content,
+            "edited_timestamp": edited.map(|e| e.to_rfc3339()),
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 #[cfg(test)]

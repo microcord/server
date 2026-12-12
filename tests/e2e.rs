@@ -3566,3 +3566,80 @@ async fn relationship_ignores_notes_and_bulk_changes() {
     let (_, f) = s.get("/friend-suggestions", &a).await;
     assert_eq!(f, json!([]));
 }
+
+#[tokio::test]
+async fn recent_avatars_houses_and_data_export() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("acct").await;
+    let mut g = Gw::connect(&s, "v=9&encoding=json").await;
+    g.identify(&a, MODERN_CAPS).await;
+
+    // Two uploads, then the first again from the recent list.
+    let (_, empty) = s.get("/users/@me/avatars", &a).await;
+    assert_eq!(empty, json!({"avatars": []}));
+    let png = format!("data:image/png;base64,{PNG_1X1}");
+    let gif = "data:image/gif;base64,R0lGODlhAQABAAAAACw=".to_string();
+    let (st, me1) = s.req(M::PATCH, "/users/@me", Some(&a), Some(json!({"avatar": png, "avatar_description": "first"}))).await;
+    assert_eq!(st, 200, "{me1}");
+    let (st, me2) = s.req(M::PATCH, "/users/@me", Some(&a), Some(json!({"avatar": gif}))).await;
+    assert_eq!(st, 200, "{me2}");
+    let (_, list) = s.get("/users/@me/avatars", &a).await;
+    let avatars = list["avatars"].as_array().unwrap();
+    assert_eq!(avatars.len(), 2);
+    assert_eq!(avatars[1]["storage_hash"], me1["avatar"]);
+    assert_eq!(avatars[1]["description"], "first");
+    let first = avatars[1]["id"].as_str().unwrap().to_string();
+    let (st, me3) = s.req(M::PATCH, "/users/@me", Some(&a), Some(json!({"avatar_id": first}))).await;
+    assert_eq!(st, 200, "{me3}");
+    assert_eq!(me3["avatar"], me1["avatar"]);
+    let second = avatars[0]["id"].as_str().unwrap().to_string();
+    let (st, _) = s.req(M::DELETE, &format!("/users/@me/avatars/{second}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (_, list) = s.get("/users/@me/avatars", &a).await;
+    assert_eq!(list["avatars"].as_array().unwrap().len(), 1);
+    let (st, _) = s.req(M::PATCH, "/users/@me", Some(&a), Some(json!({"avatar_id": second}))).await;
+    assert_eq!(st, 400);
+
+    // HypeSquad houses are exclusive flags.
+    let (st, _) = s.post("/hypesquad/online", &a, json!({"house_id": 2})).await;
+    assert_eq!(st, 204);
+    loop {
+        let u = g.wait("USER_UPDATE").await;
+        if u["flags"].as_i64().unwrap() & (1 << 7) != 0 {
+            break;
+        }
+    }
+    s.post("/hypesquad/online", &a, json!({"house_id": 3})).await;
+    let (_, me) = s.get("/users/@me", &a).await;
+    assert_eq!(me["flags"].as_i64().unwrap() & 0x1c0, 1 << 8);
+    let (st, _) = s.post("/hypesquad/online", &a, json!({"house_id": 4})).await;
+    assert_eq!(st, 400);
+    s.req(M::DELETE, "/hypesquad/online", Some(&a), None).await;
+    let (_, me) = s.get("/users/@me", &a).await;
+    assert_eq!(me["flags"].as_i64().unwrap() & 0x1c0, 0);
+
+    let (st, _) = s.req(M::PATCH, "/users/@me/agreements", Some(&a), Some(json!({"terms": true, "privacy": true}))).await;
+    assert_eq!(st, 204);
+    let (st, u) = s.req(M::PATCH, "/users/@me/account", Some(&a), Some(json!({"global_name": "Alien"}))).await;
+    assert_eq!((st.as_u16(), u["global_name"].clone()), (200, json!("Alien")));
+    let (_, usage) = s.get("/users/@me/premium-usage", &a).await;
+    assert_eq!(usage["total_large_uploads"]["value"], 0);
+
+    // Data export: none yet, then one with a working download link.
+    let (st, _) = s.get("/users/@me/harvest", &a).await;
+    assert_eq!(st, 204);
+    let (gid, general) = s.guild(&a).await;
+    s.post(&format!("/channels/{general}/messages"), &a, json!({"content": "remember me"})).await;
+    let (st, h) = s.post("/users/@me/harvest", &a, json!({})).await;
+    assert_eq!(st, 200, "{h}");
+    assert_eq!((h["state"].clone(), h["status"].clone(), h["user_id"].clone()), (json!("DELIVERED"), json!(3), json!(aid)));
+    let pkg: Value = s.http.get(h["download_url"].as_str().unwrap()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(pkg["account"]["id"], aid.as_str());
+    assert_eq!(pkg["messages"][0]["content"], "remember me");
+    assert_eq!(pkg["guilds"][0]["id"], gid.as_str());
+    let (_, again) = s.get("/users/@me/harvest", &a).await;
+    assert_eq!(again["harvest_id"], h["harvest_id"]);
+    let (st, _) = s.post("/users/@me/harvest", &a, json!({})).await;
+    assert_eq!(st, 429, "one export a day");
+}

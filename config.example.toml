@@ -125,6 +125,8 @@ soundboard_sounds = 48                 # per guild; files up to 512 KB, MP3 or O
 audit_log_retention_days = 45         # older audit log entries are deleted
 video_backgrounds_per_user = 25        # custom video call backgrounds
 notification_snapshots_per_user = 5    # saved notification settings, 1 MiB each at most
+harvest_cooldown_hours = 24            # between data export requests
+harvest_max_messages = 100000          # of the user's own messages in an export
 
 [rate_limits]
 enabled = true

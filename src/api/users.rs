@@ -61,6 +61,9 @@ struct PatchMe {
     avatar: Option<Option<String>>,
     #[serde(default, with = "double_option")]
     banner: Option<Option<String>>,
+    /// One of the recent avatars, instead of a new upload.
+    avatar_id: Option<String>,
+    avatar_description: Option<String>,
 }
 
 /// Tells "missing" apart from "null" for PATCH bodies.
@@ -140,9 +143,30 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
     if let Some(c) = &body.accent_color {
         sqlx::query("UPDATE users SET accent_color = $2 WHERE id = $1").bind(me.id).bind(c).execute(&mut *tx).await?;
     }
+    let recent = match body.avatar_id.as_deref().filter(|_| body.avatar.is_none()) {
+        Some(id) => {
+            let id = id.parse::<i64>().map_err(|_| ApiError::field("avatar_id", "INVALID_RECENT_AVATAR", "Unknown recent avatar."))?;
+            let hash: Option<String> = sqlx::query_scalar("SELECT hash FROM recent_avatars WHERE id = $1 AND user_id = $2").bind(id).bind(me.id).fetch_optional(&mut *tx).await?;
+            Some(hash.ok_or_else(|| ApiError::field("avatar_id", "INVALID_RECENT_AVATAR", "Unknown recent avatar."))?)
+        }
+        None => None,
+    };
+    if let Some(hash) = recent {
+        sqlx::query("UPDATE users SET avatar = $2 WHERE id = $1").bind(me.id).bind(hash).execute(&mut *tx).await?;
+    }
     if let Some(a) = &body.avatar {
         let hash = crate::storage::store_image(&state, "avatar", &format!("avatars/{}", me.id), a.as_deref()).await?;
-        sqlx::query("UPDATE users SET avatar = $2 WHERE id = $1").bind(me.id).bind(hash).execute(&mut *tx).await?;
+        sqlx::query("UPDATE users SET avatar = $2 WHERE id = $1").bind(me.id).bind(&hash).execute(&mut *tx).await?;
+        if let Some(h) = &hash {
+            let desc = body.avatar_description.as_deref().map(|d| d.chars().take(1024).collect::<String>());
+            sqlx::query("INSERT INTO recent_avatars (id, user_id, hash, description) VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, hash) DO NOTHING")
+                .bind(state.next_id())
+                .bind(me.id)
+                .bind(h)
+                .bind(desc)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
     if let Some(a) = &body.banner {
         let hash = crate::storage::store_image(&state, "banner", &format!("banners/{}", me.id), a.as_deref()).await?;
@@ -176,7 +200,7 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
             super::automod::screen_member(&state, gid, me.id, "username_update").await?;
         }
     }
-    if body.avatar.is_some() || body.username.is_some() || body.global_name.is_some() || body.banner.is_some() {
+    if body.avatar.is_some() || body.avatar_id.is_some() || body.username.is_some() || body.global_name.is_some() || body.banner.is_some() {
         for gid in crate::db::guild_ids_for_user(&state.db, me.id).await? {
             let _ = super::guilds::member_update_dispatch(&state, gid, me.id).await;
         }

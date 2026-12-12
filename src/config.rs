@@ -350,6 +350,10 @@ pub struct LimitsConfig {
     pub video_backgrounds_per_user: i64,
     /// Notification settings snapshots a user can keep (Discord: 5).
     pub notification_snapshots_per_user: i64,
+    /// Hours between data export (harvest) requests.
+    pub harvest_cooldown_hours: i64,
+    /// Most of a user's own messages put in a data export.
+    pub harvest_max_messages: i64,
 }
 
 impl Default for LimitsConfig {
@@ -378,6 +382,8 @@ impl Default for LimitsConfig {
             audit_log_retention_days: 45,
             video_backgrounds_per_user: 25,
             notification_snapshots_per_user: 5,
+            harvest_cooldown_hours: 24,
+            harvest_max_messages: 100_000,
         }
     }
 }

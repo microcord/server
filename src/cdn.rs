@@ -19,6 +19,7 @@ pub fn router(state: State) -> Router {
         .route("/external/{sig}/{enc}/{name}", get(external))
         .route("/guilds/{guild}/users/{user}/{kind}/{file}", get(member_image))
         .route("/users/{user}/video-filter-assets/{id}/{file}", get(video_background))
+        .route("/harvests/{user}/{token}/package.json", get(harvest))
         .route("/attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/ephemeral-attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/_upload/{token}", axum::routing::put(crate::api::uploads::receive))
@@ -85,6 +86,17 @@ async fn video_background(AxState(state): AxState<State>, Path((user, id, file))
     }
     match state.storage.get(&format!("video-filter-assets/{user}/{id}/{hash}")).await {
         Ok(Some(d)) => serve(d),
+        _ => not_found(),
+    }
+}
+
+/// A user's data export. The token in the path is the only key to it.
+async fn harvest(AxState(state): AxState<State>, Path((user, token)): Path<(String, String)>) -> Response {
+    if user.parse::<u64>().is_err() || token.len() != 32 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return not_found();
+    }
+    match state.storage.get(&format!("harvests/{user}/{token}")).await {
+        Ok(Some(d)) => ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "private, no-store")], d).into_response(),
         _ => not_found(),
     }
 }

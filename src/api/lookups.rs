@@ -34,7 +34,6 @@ pub fn routes() -> Router<State> {
         .route("/channels/{channel_id}/thread-members/@me/settings", patch(thread_settings))
         .route("/users/@me/affinities/v2/users", get(|| async { Json(json!({"user_affinities": []})) }))
         .route("/users/@me/affinities/channels", get(|| async { Json(json!({"channel_affinities": []})) }))
-        .route("/users/@me/avatars", get(|| async { Json(json!([])) }))
         // No GIF provider is wired up; the picker shows its empty state.
         .route("/gifs/search", get(|| async { Json(json!([])) }))
         .route("/gifs/trending", get(|| async { Json(json!({"categories": [], "gifs": []})) }))
