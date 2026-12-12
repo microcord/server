@@ -760,4 +760,42 @@ mod tests {
     fn defaults_are_valid() {
         super::Config::default().validate().unwrap();
     }
+
+    fn key_paths(v: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+        if let toml::Value::Table(t) = v {
+            for (k, v) in t {
+                let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                if v.is_table() {
+                    key_paths(v, &path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    /// config.example.toml is the settings reference: it must parse, hold no key dcb
+    /// would ignore, and list every setting there is.
+    #[test]
+    fn example_config_lists_every_setting() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.toml")).unwrap();
+        let example: toml::Value = toml::from_str(&text).unwrap();
+        let parsed: super::Config = toml::from_str(&text).unwrap();
+        parsed.validate().unwrap();
+        let roundtrip = toml::Value::try_from(&parsed).unwrap();
+        let defaults = toml::Value::try_from(super::Config::default()).unwrap();
+        let (mut in_example, mut known, mut all) = (vec![], vec![], vec![]);
+        key_paths(&example, "", &mut in_example);
+        key_paths(&roundtrip, "", &mut known);
+        key_paths(&defaults, "", &mut all);
+        let ignored: Vec<_> = in_example.iter().filter(|k| !known.contains(k)).collect();
+        assert!(ignored.is_empty(), "config.example.toml has keys dcb ignores: {ignored:?}");
+        // Long lists (discovery categories, widget layouts) are shown as commented examples.
+        let commented = |k: &str| {
+            let name = k.rsplit('.').next().unwrap_or(k);
+            text.lines().any(|l| l.trim_start().starts_with('#') && (l.contains(&format!("{name} =")) || l.contains(&format!("[[{k}]]"))))
+        };
+        let missing: Vec<_> = all.iter().filter(|k| !in_example.contains(k) && !commented(k)).collect();
+        assert!(missing.is_empty(), "config.example.toml doesn't list: {missing:?}");
+    }
 }

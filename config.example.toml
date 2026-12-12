@@ -30,6 +30,7 @@ heartbeat_interval_ms = 41250
 resume_buffer = 1024                   # events kept per session for RESUME
 resume_timeout_secs = 180              # how long a dropped session stays resumable
 identify_timeout_secs = 30
+max_large_threshold = 250              # largest large_threshold a client may ask for in IDENTIFY
 full_member_request_secs = 30           # opcode 8 for a whole guild: once per this per session, else RATE_LIMITED
 reaction_debounce_ms = 1000             # clients with DEBOUNCE_MESSAGE_REACTIONS get others' reactions batched this long
 remote_auth_origins = []                # page origins allowed to open the QR login socket at /remote-auth; empty = the api and gateway origins
