@@ -120,14 +120,10 @@ async fn client(state: &State, headers: &HeaderMap, f: &TokenForm) -> ApiResult<
         return Ok(Some(a));
     }
     // Constant-time enough for a random 32-byte secret compared once.
-    if secret.is_empty() || !bool::from(subtle_eq(secret.as_bytes(), a.secret.as_bytes())) {
+    if secret.is_empty() || !crate::auth::ct_eq(secret.as_bytes(), a.secret.as_bytes()) {
         return Ok(None);
     }
     Ok(Some(a))
-}
-
-fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 pub(crate) async fn grant(state: &State, a: &AppRow, user_id: Option<i64>, scopes: &[String], refresh: bool) -> ApiResult<Value> {
@@ -364,7 +360,7 @@ fn pkce_ok(challenge: Option<&str>, method: Option<&str>, verifier: Option<&str>
         "S256" => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(v.as_bytes())),
         _ => v.to_string(),
     };
-    subtle_eq(got.as_bytes(), challenge.as_bytes())
+    crate::auth::ct_eq(got.as_bytes(), challenge.as_bytes())
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {

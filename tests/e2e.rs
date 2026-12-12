@@ -51,7 +51,7 @@ async fn server_with(tweak: impl FnOnce(&mut dcb::config::Config)) -> Option<Ser
     let gw = format!("ws://{}", gw_l.local_addr().unwrap());
 
     let mut cfg = dcb::config::Config::default();
-    cfg.security.token_secret = "test-secret".into();
+    cfg.security.token_secret = "test-secret-that-is-long-enough-to-pass".into();
     cfg.api.public_url = api.clone();
     cfg.gateway.public_url = gw.clone();
     cfg.gateway.heartbeat_interval_ms = 5000;

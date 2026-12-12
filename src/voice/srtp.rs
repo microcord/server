@@ -233,7 +233,7 @@ impl Context {
             Profile::AesCm128Sha1_80 => {
                 let (signed, got) = pkt.split_at(pkt.len() - TAG_SHA1);
                 let want = hmac_sha1(&self.rtp.auth, &[signed, &roc.to_be_bytes()]);
-                if !ct_eq(&want[..TAG_SHA1], got) {
+                if !crate::auth::ct_eq(&want[..TAG_SHA1], got) {
                     return None;
                 }
                 let mut out = signed.to_vec();
@@ -299,7 +299,7 @@ impl Context {
             Profile::AesCm128Sha1_80 => {
                 let (signed, got) = pkt.split_at(pkt.len() - TAG_SHA1);
                 let want = hmac_sha1(&self.rtcp.auth, &[signed]);
-                if !ct_eq(&want[..TAG_SHA1], got) {
+                if !crate::auth::ct_eq(&want[..TAG_SHA1], got) {
                     return None;
                 }
                 let e_index = u32::from_be_bytes(signed[signed.len() - 4..].try_into().ok()?);
@@ -344,10 +344,6 @@ fn ext_body_len(pkt: &[u8], h: usize) -> Option<usize> {
     }
     let words = u16::from_be_bytes([pkt[h - 2], pkt[h - 1]]) as usize;
     (pkt.len() >= h + 4 * words).then_some(4 * words)
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]

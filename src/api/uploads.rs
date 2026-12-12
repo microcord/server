@@ -105,7 +105,7 @@ pub async fn receive(AxState(state): AxState<State>, Path(token): Path<String>, 
     let refuse = |s: StatusCode| (s, "upload refused").into_response();
     let mut parts = token.rsplitn(2, '.');
     let (Some(sig), Some(payload)) = (parts.next(), parts.next()) else { return refuse(StatusCode::FORBIDDEN) };
-    if sign(&state.cfg.security.token_secret, payload) != sig {
+    if !crate::auth::ct_eq(sign(&state.cfg.security.token_secret, payload).as_bytes(), sig.as_bytes()) {
         return refuse(StatusCode::FORBIDDEN);
     }
     let f: Vec<&str> = payload.split('.').collect();

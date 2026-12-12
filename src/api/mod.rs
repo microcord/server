@@ -244,7 +244,8 @@ pub fn router(state: State) -> Router {
     app = app.nest("/api", routes());
 
     let cors = {
-        let origin = if cfg.cors_origins.iter().any(|o| o == "*") {
+        let any_origin = cfg.cors_origins.iter().any(|o| o == "*");
+        let origin = if any_origin {
             AllowOrigin::mirror_request()
         } else {
             AllowOrigin::list(cfg.cors_origins.iter().filter_map(|o| o.parse::<HeaderValue>().ok()))
@@ -253,7 +254,9 @@ pub fn router(state: State) -> Router {
             .allow_origin(origin)
             .allow_methods(AllowMethods::mirror_request())
             .allow_headers(AllowHeaders::mirror_request())
-            .allow_credentials(true)
+            // Credentials (the recent-MFA cookie) only go to origins named in the
+            // config, never to any site that asks.
+            .allow_credentials(!any_origin)
             .max_age(Duration::from_secs(600))
             .expose_headers([
                 "x-ratelimit-limit".parse().unwrap(),

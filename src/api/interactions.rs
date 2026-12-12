@@ -850,7 +850,7 @@ async fn callback(
     body: MessageBody<CallbackBody>,
 ) -> ApiResult<Response> {
     let id = parse_id("interaction_id", &interaction_id)?;
-    let ix = by_id(&state, id).await?.filter(|i| subtle_eq(i.token.as_bytes(), token.as_bytes())).ok_or_else(unknown_interaction)?;
+    let ix = by_id(&state, id).await?.filter(|i| crate::auth::ct_eq(i.token.as_bytes(), token.as_bytes())).ok_or_else(unknown_interaction)?;
     let b = body.payload;
     let msg = respond(&state, &ix, b.kind, b.data, body.files).await?;
     if q.with_response.unwrap_or(false) {
@@ -866,10 +866,6 @@ async fn callback(
         return Ok(Json(res).into_response());
     }
     Ok(no_content())
-}
-
-fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Applies one callback. Returns the message it made or changed, if any.

@@ -671,6 +671,9 @@ impl Config {
         if !self.api.versions.contains(&self.api.default_version) {
             anyhow::bail!("api.default_version must be one of api.versions");
         }
+        if !self.security.token_secret.is_empty() && self.security.token_secret.len() < 32 {
+            anyhow::bail!("security.token_secret must be at least 32 characters; it signs every token");
+        }
         self.discovery.validate()?;
         self.app_widgets.validate()?;
         self.mail.validate()?;

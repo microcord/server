@@ -412,7 +412,7 @@ impl Unfurler {
     /// Checks a media proxy link and fetches what it points to.
     pub async fn proxy_fetch(&self, sig: &str, enc: &str) -> Option<(String, Vec<u8>)> {
         use base64::Engine;
-        if !self.cfg.media_proxy || sign(&self.secret, enc) != sig {
+        if !self.cfg.media_proxy || !crate::auth::ct_eq(sign(&self.secret, enc).as_bytes(), sig.as_bytes()) {
             return None;
         }
         let raw = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(enc).ok()?).ok()?;

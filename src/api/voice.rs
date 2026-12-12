@@ -153,7 +153,7 @@ pub struct VoiceGrant {
 pub fn verify_token(secret: &str, token: &str) -> Option<VoiceGrant> {
     let (body, mac) = token.rsplit_once('.')?;
     let want = token_mac(secret, body);
-    if !bool::from(subtle_eq(want.as_bytes(), mac.as_bytes())) {
+    if !crate::auth::ct_eq(want.as_bytes(), mac.as_bytes()) {
         return None;
     }
     let payload = String::from_utf8(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).ok()?).ok()?;
@@ -163,10 +163,6 @@ pub fn verify_token(secret: &str, token: &str) -> Option<VoiceGrant> {
         return None;
     }
     Some(VoiceGrant { guild_id: g.parse().ok()?, channel_id: c.parse().ok()?, user_id: u.parse().ok()?, session_id: s.to_string() })
-}
-
-fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Which voice process serves a channel.
