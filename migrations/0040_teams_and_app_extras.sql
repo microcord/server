@@ -95,3 +95,7 @@ CREATE TABLE provisional_accounts (
     user_id         BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     PRIMARY KEY (application_id, external_type, external_id)
 );
+
+-- PKCE: the challenge a code was issued against (S256 or plain).
+ALTER TABLE oauth2_codes ADD COLUMN code_challenge TEXT;
+ALTER TABLE oauth2_codes ADD COLUMN code_challenge_method TEXT;

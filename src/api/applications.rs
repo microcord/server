@@ -780,6 +780,8 @@ struct AuthorizeQuery {
     state: Option<String>,
     integration_type: Option<i16>,
     guild_id: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
 }
 
 fn scopes_of(a: &AppRow, q: &AuthorizeQuery, integration_type: i16) -> Vec<String> {
@@ -948,7 +950,12 @@ async fn authorize(AxState(state): AxState<State>, Auth(me): Auth, Query(q): Que
         extra.push(("permissions", b.permissions.as_ref().map(|p| p.as_str().map(str::to_string).unwrap_or_else(|| p.to_string())).unwrap_or_else(|| "0".into())));
     }
     if q.response_type.as_deref() == Some("code") {
-        let code = super::oauth2::issue_code(&state, &a, me.id, &scopes, redirect.as_deref()).await?;
+        let method = q.code_challenge_method.as_deref().unwrap_or("plain");
+        if q.code_challenge.is_some() && !matches!(method, "S256" | "plain") {
+            return Err(ApiError::field("code_challenge_method", "BASE_TYPE_CHOICES", "Value must be one of S256, plain."));
+        }
+        let pkce = q.code_challenge.as_deref().map(|c| (c, method));
+        let code = super::oauth2::issue_code(&state, &a, me.id, &scopes, redirect.as_deref(), pkce).await?;
         extra.insert(0, ("code", code));
     }
     let url = redirect_to(redirect.as_deref(), &extra);

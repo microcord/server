@@ -4778,3 +4778,69 @@ async fn teams_and_application_extras() {
     let (st, got) = s.get(&format!("/applications/{app_id}/managed-links/{lid}"), &c).await;
     assert_eq!((st, got["title"].clone()), (StatusCode::OK, json!("Join")));
 }
+
+#[tokio::test]
+async fn oauth2_pkce_device_flow_and_userinfo() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("devowner").await;
+    let (b, b_id) = s.user("devuser").await;
+    let (_, app) = s.post("/applications", &a, json!({"name": "Device App"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let redirect = "https://example.com/cb";
+    s.req(M::PATCH, &format!("/applications/{app_id}"), Some(&a), Some(json!({"redirect_uris": [redirect]}))).await;
+    sqlx::query("UPDATE applications SET flags = flags | 256 WHERE id = $1").bind(app_id.parse::<i64>().unwrap()).execute(&s.state.db).await.unwrap();
+    let token_url = format!("{}/api/v9/oauth2/token", s.api);
+
+    // PKCE with a public client: no secret, the verifier proves the code.
+    let verifier = "a".repeat(50);
+    let challenge = {
+        use base64::Engine;
+        use sha2::Digest;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))
+    };
+    let (st, r) = s
+        .post(&format!("/oauth2/authorize?client_id={app_id}&scope=identify+openid+email&response_type=code&redirect_uri={redirect}&code_challenge={challenge}&code_challenge_method=S256"), &b, json!({"authorize": true}))
+        .await;
+    assert_eq!(st, 200, "{r}");
+    let loc = url::Url::parse(r["location"].as_str().unwrap()).unwrap();
+    let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    let bad: Value = s.http.post(&token_url).form(&[("grant_type", "authorization_code"), ("client_id", app_id.as_str()), ("code", code.as_str()), ("redirect_uri", redirect), ("code_verifier", &"b".repeat(50))]).send().await.unwrap().json().await.unwrap();
+    assert_eq!(bad["error"], "invalid_grant", "{bad}");
+    let (st, r) = s
+        .post(&format!("/oauth2/authorize?client_id={app_id}&scope=identify+openid+email&response_type=code&redirect_uri={redirect}&code_challenge={challenge}&code_challenge_method=S256"), &b, json!({"authorize": true}))
+        .await;
+    assert_eq!(st, 200);
+    let loc = url::Url::parse(r["location"].as_str().unwrap()).unwrap();
+    let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    let ok: Value = s.http.post(&token_url).form(&[("grant_type", "authorization_code"), ("client_id", app_id.as_str()), ("code", code.as_str()), ("redirect_uri", redirect), ("code_verifier", verifier.as_str())]).send().await.unwrap().json().await.unwrap();
+    let bearer = format!("Bearer {}", ok["access_token"].as_str().expect(&ok.to_string()));
+    let (st, info) = s.get("/oauth2/userinfo", &bearer).await;
+    assert_eq!(st, 200, "{info}");
+    assert_eq!(info["sub"], json!(b_id));
+    assert!(info["email"].is_string(), "{info}");
+    assert!(info["preferred_username"].is_string());
+    let (st, keys) = s.req(M::GET, "/oauth2/keys", None, None).await;
+    assert_eq!((st, keys["keys"].is_array()), (StatusCode::OK, true));
+    let (st, toks) = s.get(&format!("/oauth2/applications/{app_id}/tokens"), &b).await;
+    assert_eq!(st, 200);
+    assert_eq!(toks.as_array().unwrap().len(), 1, "{toks}");
+
+    // Device flow: pending, then granted by the user, then a token.
+    let dev: Value = s.http.post(format!("{}/api/v9/oauth2/device/authorize", s.api)).form(&[("client_id", app_id.as_str()), ("scope", "identify")]).send().await.unwrap().json().await.unwrap();
+    let device_code = dev["device_code"].as_str().expect(&dev.to_string()).to_string();
+    let user_code = dev["user_code"].as_str().unwrap().to_string();
+    let poll = || s.http.post(&token_url).form(&[("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("client_id", app_id.as_str()), ("device_code", device_code.as_str())]).send();
+    let pending: Value = poll().await.unwrap().json().await.unwrap();
+    assert_eq!(pending["error"], "authorization_pending");
+    let (st, v) = s.post("/oauth2/device/verify", &b, json!({"user_code": user_code.to_lowercase()})).await;
+    assert_eq!((st, v["type"].clone(), v["client_id"].clone()), (StatusCode::OK, json!("pending"), json!(app_id)), "{v}");
+    let (st, _) = s.post("/oauth2/device/finish", &b, json!({"user_code": user_code, "result": "granted"})).await;
+    assert_eq!(st, 204);
+    let done: Value = poll().await.unwrap().json().await.unwrap();
+    let bearer = format!("Bearer {}", done["access_token"].as_str().expect(&done.to_string()));
+    let (st, me) = s.get("/users/@me", &bearer).await;
+    assert_eq!((st, me["id"].clone()), (StatusCode::OK, json!(b_id)));
+    let again: Value = poll().await.unwrap().json().await.unwrap();
+    assert_eq!(again["error"], "invalid_grant");
+}
