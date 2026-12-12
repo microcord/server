@@ -56,6 +56,8 @@ struct PatchMe {
     #[serde(default, with = "double_option")]
     accent_color: Option<Option<i32>>,
     email: Option<String>,
+    /// From POST /users/@me/email/verify-code, needed to move off a verified address.
+    email_token: Option<String>,
     password: Option<String>,
     new_password: Option<String>,
     #[serde(default, with = "double_option")]
@@ -119,6 +121,15 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
         } else if crate::db::email_taken(&state.db, e).await? {
             errs.add("email", "EMAIL_ALREADY_REGISTERED", "Email is already registered.");
         }
+        if me.verified && me.email.is_some() {
+            let ok = match &body.email_token {
+                Some(t) => super::email::peek(&state, t, super::email::EMAIL_CHANGE).await?.is_some_and(|(uid, _)| uid == me.id),
+                None => false,
+            };
+            if !ok {
+                errs.add("email_token", "INVALID_EMAIL_TOKEN", "A code sent to your current email address is needed to change it.");
+            }
+        }
     }
     if let Some(p) = &body.new_password {
         if p.chars().count() < cfg.security.min_password_length {
@@ -174,6 +185,12 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
         sqlx::query("UPDATE users SET banner = $2 WHERE id = $1").bind(me.id).bind(hash).execute(&mut *tx).await?;
     }
     if let Some(e) = &body.email {
+        if me.verified && me.email.is_some() {
+            let t = body.email_token.as_deref().unwrap_or_default();
+            if super::email::take(&state, t, super::email::EMAIL_CHANGE).await?.is_none_or(|(uid, _)| uid != me.id) {
+                return Err(ApiError::field("email_token", "INVALID_EMAIL_TOKEN", "A code sent to your current email address is needed to change it."));
+            }
+        }
         sqlx::query("UPDATE users SET email = $2, verified = false WHERE id = $1").bind(me.id).bind(e).execute(&mut *tx).await?;
     }
     let mut new_token = None;
@@ -191,6 +208,9 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
         new_token = Some(crate::auth::create_token(&cfg.security.token_secret, me.id, now.timestamp()));
     }
     tx.commit().await?;
+    if let Some(e) = &body.email {
+        super::email::send_verification(&state, me.id, e).await?;
+    }
 
     let user = crate::db::user(&state.db, me.id).await?.ok_or(ApiError::Unauthorized)?;
     let mut out = user.private_json(cfg.features.premium_type);

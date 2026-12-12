@@ -23,16 +23,11 @@ pub fn routes() -> Router<State> {
         .route("/auth/sessions", get(sessions))
         .route("/auth/sessions/logout", post(logout_sessions))
         .route("/auth/password/validate", post(validate_password))
-        .route("/auth/verify/resend", post(no_content_handler))
         .route("/auth/conditional/start", post(conditional_start))
         .route("/auth/handoff", post(create_handoff))
         .route("/auth/handoff/exchange", post(exchange_handoff))
         .route("/unique-username/username-suggestions-unauthed", get(username_suggestion))
         .route("/unique-username/username-attempt-unauthed", post(username_attempt))
-}
-
-async fn no_content_handler() -> Response {
-    no_content()
 }
 
 #[derive(Deserialize)]
@@ -179,6 +174,9 @@ async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>
         }
     }
 
+    if let (Some(email), true) = (&body.email, cfg.mail.verify_on_register) {
+        super::email::send_verification(&state, id, email).await?;
+    }
     let token = crate::auth::create_token(&cfg.security.token_secret, id, Utc::now().timestamp());
     Ok(Json(json!({ "token": token, "show_verification_form": false })))
 }

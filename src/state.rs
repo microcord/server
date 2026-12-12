@@ -22,6 +22,7 @@ pub struct AppState {
     pub unfurler: Option<Arc<crate::unfurl::Unfurler>>,
     /// Proxies whose `X-Forwarded-For` is believed (`rate_limits.trusted_proxies`).
     pub trusted_proxies: Vec<crate::client_ip::Net>,
+    pub mail: Arc<crate::mail::Mailer>,
 }
 
 pub type State = Arc<AppState>;
@@ -35,7 +36,8 @@ impl AppState {
         let ratelimit = RateLimiter::from_config(&cfg.rate_limits.store, &db)?;
         let unfurler = if cfg.embeds.enabled { Some(Arc::new(crate::unfurl::Unfurler::new(&cfg.embeds, &cfg.cdn.public_url, &cfg.security.token_secret)?)) } else { None };
         let trusted_proxies = crate::client_ip::parse_trusted(&cfg.rate_limits.trusted_proxies);
-        Ok(Self { cfg: Arc::new(cfg), db, bus, ids, messages, ratelimit, gateway: Arc::new(crate::gateway::Hub::new()), storage, unfurler, trusted_proxies })
+        let mail = Arc::new(crate::mail::Mailer::from_config(&cfg.mail)?);
+        Ok(Self { cfg: Arc::new(cfg), db, bus, ids, messages, ratelimit, gateway: Arc::new(crate::gateway::Hub::new()), storage, unfurler, trusted_proxies, mail })
     }
 
     /// The address a request came from, for rate limits and session records.

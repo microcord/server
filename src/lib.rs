@@ -17,6 +17,7 @@ pub mod ratelimit;
 pub mod sms;
 pub mod snowflake;
 pub mod single_port;
+pub mod mail;
 pub mod mfa;
 pub mod state;
 pub mod storage;

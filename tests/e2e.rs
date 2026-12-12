@@ -5283,7 +5283,7 @@ async fn forum_post_data_and_unsupported_features() {
     let (st, v) = s.req(M::PATCH, "/users/@me/connections/github/1", Some(&a), Some(json!({}))).await;
     assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10017)));
     let (st, _) = s.req(M::POST, "/auth/forgot", None, Some(json!({"login": "x@example.com"}))).await;
-    assert_eq!(st, 400);
+    assert_eq!(st, 200, "forgot answers the same for unknown addresses");
     let (st, _) = s.req(M::GET, "/updates/distributions/app/manifests/latest", None, None).await;
     assert_eq!(st, 204);
 }
@@ -6171,4 +6171,126 @@ async fn phone_numbers_and_sms_two_factor() {
     assert_eq!(r.status(), 204);
     let (_, me) = s.get("/users/@me", &b).await;
     assert_eq!((me["phone"].clone(), me["authenticator_types"].clone()), (Value::Null, json!([2])));
+}
+
+/// The newest logged mail to `to`, and the secret after `marker` in it.
+fn mailed(s: &Server, to: &str, marker: &str) -> String {
+    let mail = s.state.mail.logged().into_iter().rev().find(|m| m.to == to && m.body.contains(marker)).unwrap_or_else(|| panic!("no mail to {to} with {marker}"));
+    let rest = &mail.body[mail.body.find(marker).unwrap() + marker.len()..];
+    rest.split(|c: char| c.is_whitespace()).next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn mail_verify_reset_one_time_login_and_email_change() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("mailer").await;
+    let (_, me) = s.get("/users/@me", &a).await;
+    let email = me["email"].as_str().unwrap().to_string();
+    assert_eq!(me["verified"], false);
+    assert!(!s.state.mail.delivers());
+
+    // Registration mailed a verification link; resending inside a minute is refused.
+    let vtok = mailed(&s, &email, "/verify#token=");
+    let (st, _) = s.req(M::POST, "/auth/verify/resend", Some(&a), None).await;
+    assert_eq!(st, 429);
+    let (st, v) = s.req(M::POST, "/auth/verify", None, Some(json!({"token": "nope"}))).await;
+    assert_eq!(st, 400, "{v}");
+    let mut gw = Gw::connect(&s, "v=9&encoding=json").await;
+    gw.identify(&a, MODERN_CAPS).await;
+    let (st, v) = s.req(M::POST, "/auth/verify", None, Some(json!({"token": vtok}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["user_id"], aid.as_str());
+    assert!(v["token"].is_string());
+    assert_eq!(gw.wait("USER_UPDATE").await["verified"], true);
+    let (st, _) = s.req(M::POST, "/auth/verify", None, Some(json!({"token": vtok}))).await;
+    assert_eq!(st, 400, "a link works once");
+    let (st, _) = s.req(M::POST, "/auth/verify/resend", Some(&a), None).await;
+    assert_eq!(st, 400, "nothing left to verify");
+
+    // Forgot password: same answer for unknown addresses, a phone number is refused.
+    let (st, v) = s.req(M::POST, "/auth/forgot", None, Some(json!({"login": "nobody-here@example.com"}))).await;
+    assert_eq!((st.as_u16(), v["method"].as_str()), (200, Some("one_time_login")), "{v}");
+    let (st, _) = s.req(M::POST, "/auth/forgot", None, Some(json!({"login": "+15555550100"}))).await;
+    assert_eq!(st, 400);
+    let (st, v) = s.req(M::POST, "/auth/forgot", None, Some(json!({"login": email.to_uppercase()}))).await;
+    assert_eq!((st.as_u16(), v["method"].as_str()), (200, Some("one_time_login")), "{v}");
+    let rtok = mailed(&s, &email, "/reset#token=");
+    let otl = mailed(&s, &email, "login_ticket=");
+    let (st, v) = s.req(M::POST, "/auth/reset", None, Some(json!({"token": rtok, "password": "short"}))).await;
+    assert_eq!(st, 400, "{v}");
+    // Tokens carry whole seconds, so step past the second the old token was made in.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (st, v) = s.req(M::POST, "/auth/reset", None, Some(json!({"token": rtok, "password": "a brand new password"}))).await;
+    assert_eq!(st, 200, "{v}");
+    let a2 = v["token"].as_str().unwrap().to_string();
+    let (st, _) = s.get("/users/@me", &a).await;
+    assert_eq!(st, 401, "a reset signs out older tokens");
+    let (st, _) = s.get("/users/@me", &a2).await;
+    assert_eq!(st, 200);
+    let (st, _) = s.req(M::POST, "/auth/one-time-login", None, Some(json!({"ticket": otl}))).await;
+    assert_eq!(st, 400, "a reset uses up the one-time login link too");
+    let (st, v) = s.req(M::POST, "/auth/login", None, Some(json!({"login": email, "password": "a brand new password"}))).await;
+    assert_eq!(st, 200, "{v}");
+
+    // One-time login on its own.
+    sqlx::query("UPDATE email_tokens SET created_at = now() - interval '2 minutes' WHERE user_id = $1").bind(aid.parse::<i64>().unwrap()).execute(&s.state.db).await.unwrap();
+    s.req(M::POST, "/auth/forgot", None, Some(json!({"login": email}))).await;
+    let otl = mailed(&s, &email, "login_ticket=");
+    let (st, v) = s.req(M::POST, "/auth/one-time-login", None, Some(json!({"ticket": otl}))).await;
+    assert_eq!(st, 200, "{v}");
+    let a3 = v["token"].as_str().unwrap().to_string();
+    let (st, _) = s.req(M::POST, "/auth/one-time-login", None, Some(json!({"ticket": otl}))).await;
+    assert_eq!(st, 400);
+
+    // Changing a verified address needs the code mailed to it.
+    let new_email = format!("moved-{aid}@example.com");
+    let (st, v) = s.req(M::PATCH, "/users/@me", Some(&a3), Some(json!({"email": new_email, "password": "a brand new password"}))).await;
+    assert_eq!(st, 400, "{v}");
+    assert!(v["errors"]["email_token"].is_object(), "{v}");
+    let (st, _) = s.req(M::PUT, "/users/@me/email", Some(&a3), None).await;
+    assert_eq!(st, 204);
+    let code = mailed(&s, &email, "is:\n\n");
+    let (st, _) = s.req(M::POST, "/users/@me/email/verify-code", Some(&a3), Some(json!({"code": "000000x"}))).await;
+    assert_eq!(st, 400);
+    let (st, v) = s.req(M::POST, "/users/@me/email/verify-code", Some(&a3), Some(json!({"code": code}))).await;
+    assert_eq!(st, 200, "{v}");
+    let etok = v["token"].as_str().unwrap().to_string();
+    let (st, v) = s.req(M::PATCH, "/users/@me", Some(&a3), Some(json!({"email": new_email, "email_token": etok, "password": "a brand new password"}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["email"].as_str(), v["verified"].as_bool()), (Some(new_email.as_str()), Some(false)));
+    let vtok = mailed(&s, &new_email, "/verify#token=");
+    let (st, _) = s.req(M::POST, "/auth/verify", None, Some(json!({"token": vtok}))).await;
+    assert_eq!(st, 200);
+}
+
+#[tokio::test]
+async fn mail_reset_asks_for_two_factor() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("mailmfa").await;
+    let (_, me) = s.get("/users/@me", &a).await;
+    let email = me["email"].as_str().unwrap().to_string();
+    let pw = "correct horse battery";
+    let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let (st, v) = s.post("/users/@me/mfa/totp/enable", &a, json!({"password": pw, "secret": secret, "code": totp_now(secret, 0)})).await;
+    assert_eq!(st, 200, "{v}");
+    let backup = v["backup_codes"][0]["code"].as_str().unwrap().to_string();
+
+    let (st, v) = s.req(M::POST, "/auth/forgot", None, Some(json!({"login": email}))).await;
+    assert_eq!(st, 200, "{v}");
+    let reset_mail = s.state.mail.logged().into_iter().rev().find(|m| m.to == email && m.body.contains("/reset#token=")).unwrap();
+    assert!(!reset_mail.body.contains("login_ticket="), "no one-time login for two-factor accounts");
+    let rtok = mailed(&s, &email, "/reset#token=");
+    let (st, v) = s.req(M::POST, "/auth/reset", None, Some(json!({"token": rtok, "password": "another new password"}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["mfa"].as_bool(), v["user_id"].as_str()), (Some(true), Some(aid.as_str())), "{v}");
+    let ticket = v["ticket"].as_str().unwrap().to_string();
+    let (st, v) = s.req(M::POST, "/auth/reset", None, Some(json!({"token": rtok, "password": "another new password", "ticket": ticket, "method": "backup", "code": "nope-nope"}))).await;
+    assert_eq!(st, 400, "{v}");
+    let (st, v) = s.req(M::POST, "/auth/reset", None, Some(json!({"token": rtok, "password": "another new password", "ticket": ticket, "method": "backup", "code": backup}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["token"].is_string(), "{v}");
+    let (st, _) = s.req(M::POST, "/auth/reset", None, Some(json!({"token": rtok, "password": "another new password", "ticket": ticket, "method": "backup", "code": backup}))).await;
+    assert_eq!(st, 400);
 }

@@ -50,6 +50,7 @@ pub mod uploads;
 pub mod users;
 pub mod account;
 pub mod reports;
+pub mod email;
 pub mod discovery;
 pub mod lobbies;
 pub mod app_widgets;
@@ -226,6 +227,7 @@ fn routes() -> Router<State> {
         .merge(webhooks::routes())
         .merge(audit::routes())
         .merge(reports::routes())
+        .merge(email::routes())
         .merge(discovery::routes())
         .merge(lobbies::routes())
         .merge(app_widgets::routes())

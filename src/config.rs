@@ -13,8 +13,10 @@ use std::path::Path;
 
 mod app_widgets;
 mod discovery;
+mod mail;
 pub use app_widgets::{AppWidgetsConfig, WidgetLayoutComponent, WidgetLayoutDefinition, WidgetLayoutField, PRESENTATION_TYPES as WIDGET_PRESENTATION_TYPES, SURFACES as WIDGET_SURFACES};
 pub use discovery::{DiscoveryCategory, DiscoveryConfig};
+pub use mail::MailConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,6 +39,7 @@ pub struct Config {
     pub search: SearchConfig,
     pub discovery: DiscoveryConfig,
     pub app_widgets: AppWidgetsConfig,
+    pub mail: MailConfig,
     pub voice: VoiceConfig,
     pub applications: ApplicationsConfig,
     pub automod: AutomodConfig,
@@ -63,6 +66,7 @@ impl Default for Config {
             search: SearchConfig::default(),
             discovery: DiscoveryConfig::default(),
             app_widgets: AppWidgetsConfig::default(),
+            mail: MailConfig::default(),
             voice: VoiceConfig::default(),
             applications: ApplicationsConfig::default(),
             automod: AutomodConfig::default(),
@@ -669,6 +673,7 @@ impl Config {
         }
         self.discovery.validate()?;
         self.app_widgets.validate()?;
+        self.mail.validate()?;
         Ok(())
     }
 

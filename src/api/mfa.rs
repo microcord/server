@@ -211,6 +211,29 @@ pub async fn login_challenge(state: &State, user: &UserRow, undelete: bool) -> A
     }))
 }
 
+/// The two-factor challenge a password reset returns for an account with two-factor.
+pub async fn reset_challenge(state: &State, user: &UserRow) -> ApiResult<Value> {
+    let ticket = mfa::make_ticket(secret(state), user.id, "password-reset", LOGIN_TTL, now());
+    Ok(json!({
+        "user_id": user.id.to_string(),
+        "mfa": true,
+        "sms": false,
+        "totp": has_totp(user),
+        "backup": true,
+        "webauthn": webauthn_request(state, user.id, &ticket).await?,
+        "ticket": ticket,
+    }))
+}
+
+/// Checks the factor sent back with a password reset's ticket and returns the user it is for.
+pub async fn check_reset_factor(state: &State, ticket: &str, kind: &str, code: &str) -> ApiResult<i64> {
+    let t = mfa::read_ticket(secret(state), ticket, "password-reset", now()).ok_or_else(bad_ticket)?;
+    attempt(state, ticket, t.expires).await?;
+    check_factor(state, t.user_id, kind, code, ticket).await?;
+    consume(state, ticket, t.expires).await?;
+    Ok(t.user_id)
+}
+
 fn uuid_like() -> String {
     let b: [u8; 16] = rand::random();
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();

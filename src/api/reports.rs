@@ -413,11 +413,19 @@ fn email_of(b: &Value) -> ApiResult<String> {
     Ok(e)
 }
 
-/// Starts email verification. dcb has no mail sender yet, so the code goes to the server log.
+/// Starts email verification by mailing a code (written to the log when no mail server is set).
 async fn unauth_code(AxState(state): AxState<State>, Path(kind): Path<String>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
     use rand::Rng;
     check_menu(&kind, &UNAUTH_MENUS)?;
     let email = email_of(&b)?;
+    // Anyone can ask, so at most one code a minute goes to an address.
+    let recent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM report_email_codes WHERE lower(email) = lower($1) AND created_at > now() - interval '60 seconds')")
+        .bind(&email)
+        .fetch_one(&state.db)
+        .await?;
+    if recent {
+        return Err(ApiError::coded(axum::http::StatusCode::TOO_MANY_REQUESTS, 0, "A code was sent to this address less than a minute ago"));
+    }
     let code = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000));
     sqlx::query(
         "INSERT INTO report_email_codes (email, menu, code) VALUES ($1,$2,$3)
@@ -428,7 +436,11 @@ async fn unauth_code(AxState(state): AxState<State>, Path(kind): Path<String>, J
     .bind(&code)
     .execute(&state.db)
     .await?;
-    tracing::info!(menu = %kind, %code, "report verification code issued");
+    state.mail.send(
+        &email,
+        &format!("Your {} report verification code", state.cfg.instance.name),
+        format!("Your code to confirm your report is:\n\n{code}\n\nIf you didn't send a report, you can ignore this message.\n"),
+    );
     Ok(Json(json!({})))
 }
 

@@ -179,6 +179,21 @@ max_counted = 10000               # total_results stops counting here
 max_offset = 9975
 max_channels = 2000               # most channels covered by one guild-wide search
 
+[mail]
+# Outgoing mail for email verification, password resets, one-time login links,
+# email change codes and report verification codes.
+# Leave smtp_url empty to send nothing: each message is written to the server log
+# instead, so an administrator can pass the link or code on by hand.
+smtp_url = ""                     # e.g. "smtps://user:pass@smtp.example.com" or "smtp://user:pass@smtp.example.com:587?tls=required"
+from = "dcb <noreply@localhost>"
+web_url = ""                      # where links in mail point (".../verify#token=..."); empty uses api.public_url
+verify_ttl_secs = 86400
+reset_ttl_secs = 3600
+code_ttl_secs = 900
+code_attempts = 5
+one_time_login = true             # offer a one-time login link in reset mail to accounts without two-factor
+verify_on_register = true
+
 [discovery]
 # Server discovery. Discord doesn't publish its category list, so the built-in one
 # (ids 0-49: General, Gaming, Music, ...) is dcb's own. Setting `categories` replaces
