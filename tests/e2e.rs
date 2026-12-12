@@ -4270,3 +4270,101 @@ async fn slack_and_github_webhooks() {
     let r = s.http.get(format!("{}/api/v9/webhooks/{hid}/wrongtoken/slack", s.api)).send().await.unwrap();
     assert!(r.status().is_client_error());
 }
+
+#[tokio::test]
+async fn notification_center_and_recent_mentions() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("nc_alice").await;
+    let (b, b_id) = s.user("nc_bob").await;
+    let (_, me_a) = s.get("/users/@me", &a).await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, 0).await;
+
+    // Alice asks Bob to be friends: Bob gets a pending item.
+    let (_, me_b) = s.get("/users/@me", &b).await;
+    let (st, _) = s.post("/users/@me/relationships", &a, json!({"username": me_b["username"], "discriminator": null})).await;
+    assert_eq!(st, 204);
+    let ev = gb.wait("NOTIFICATION_CENTER_ITEM_CREATE").await;
+    assert_eq!(ev["type"], "friend_request_pending");
+    assert_eq!(ev["other_user"]["id"], a_id);
+    let pending_id = ev["id"].as_str().unwrap().to_string();
+    let (st, list) = s.get("/users/@me/notification-center/items", &b).await;
+    assert_eq!(st, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["has_more"], false);
+    assert_eq!(list["items"][0]["acked"], false);
+
+    // Bob accepts: his item is done and Alice gets an accepted item.
+    let (st, _) = s.req(M::PUT, &format!("/users/@me/relationships/{a_id}"), Some(&b), Some(json!({}))).await;
+    assert_eq!(st, 204);
+    let ev = gb.wait("NOTIFICATION_CENTER_ITEMS_ACK").await;
+    assert_eq!(ev["id"], pending_id);
+    let ev = ga.wait("NOTIFICATION_CENTER_ITEM_CREATE").await;
+    assert_eq!(ev["type"], "friend_request_accepted");
+    assert_eq!(ev["other_user"]["username"], me_b["username"]);
+    let accepted = ev["id"].as_str().unwrap().to_string();
+    let (_, list) = s.get("/users/@me/notification-center/items", &b).await;
+    assert_eq!(list["items"][0]["completed"], true);
+
+    // Ack and bulk ack, then delete.
+    let (st, _) = s.req(M::POST, &format!("/users/@me/notification-center/items/{accepted}/ack"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    assert_eq!(ga.wait("NOTIFICATION_CENTER_ITEMS_ACK").await["id"], accepted);
+    let (st, _) = s.req(M::POST, &format!("/users/@me/notification-center/items/bulk-ack?item_ids={accepted}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.req(M::DELETE, &format!("/users/@me/notification-center/items/{accepted}"), Some(&a), Some(json!({"item_type": "regular"}))).await;
+    assert_eq!(st, 204);
+    let ev = ga.wait("NOTIFICATION_CENTER_ITEM_DELETE").await;
+    assert_eq!((ev["id"].clone(), ev["user_id"].clone()), (json!(accepted), json!(a_id)));
+    let (_, list) = s.get("/users/@me/notification-center/items", &a).await;
+    assert!(list["items"].as_array().unwrap().is_empty());
+
+    // Recent mentions: a direct mention and @everyone show up; a mention in a hidden channel doesn't.
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let (st, m1) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": format!("hi <@{b_id}>")})).await;
+    assert_eq!(st, 200, "{m1}");
+    let (_, m2) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "@everyone meeting"})).await;
+    let (_, _plain) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "no ping"})).await;
+    let (st, hidden) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "secret", "type": 0,
+        "permission_overwrites": [{"id": gid, "type": 0, "allow": "0", "deny": "1024"}]})).await;
+    assert_eq!(st, 200, "{hidden}");
+    let hidden = hidden["id"].as_str().unwrap().to_string();
+    let (st, _) = s.post(&format!("/channels/{hidden}/messages"), &a, json!({"content": format!("secret <@{b_id}>")})).await;
+    assert_eq!(st, 200);
+    let (st, ms) = s.get("/users/@me/mentions?limit=25", &b).await;
+    assert_eq!(st, 200, "{ms}");
+    let ids: Vec<&str> = ms.as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![m2["id"].as_str().unwrap(), m1["id"].as_str().unwrap()]);
+    assert_eq!(ms[0]["guild_id"], gid);
+    let (_, ms) = s.get("/users/@me/mentions?everyone=false", &b).await;
+    assert_eq!(ms.as_array().unwrap().len(), 1);
+    let (_, list) = s.get("/users/@me/notification-center/items?with_mentions=true", &b).await;
+    let kinds: Vec<&str> = list["items"].as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, vec!["recent_mention", "recent_mention", "friend_request_pending"]);
+    assert_eq!(list["items"][0]["message"]["content"], "@everyone meeting");
+    assert_eq!(list["items"][0]["other_user"]["id"], a_id);
+    // Paging with the cursor.
+    let (_, p1) = s.get("/users/@me/notification-center/items?with_mentions=true&limit=2", &b).await;
+    assert_eq!(p1["has_more"], true);
+    let cur = p1["cursor"].as_str().unwrap();
+    let (_, p2) = s.get(&format!("/users/@me/notification-center/items?with_mentions=true&limit=2&after={cur}"), &b).await;
+    assert_eq!(p2["items"][0]["type"], "friend_request_pending");
+
+    // Dismissing a mention hides it from both lists.
+    let mid = m1["id"].as_str().unwrap();
+    let (st, _) = s.req(M::DELETE, &format!("/users/@me/mentions/{mid}"), Some(&b), None).await;
+    assert_eq!(st, 204);
+    assert_eq!(gb.wait("RECENT_MENTION_DELETE").await["message_id"], mid);
+    let (_, ms) = s.get("/users/@me/mentions", &b).await;
+    assert_eq!(ms.as_array().unwrap().len(), 1);
+    let m2id = m2["id"].as_str().unwrap();
+    let (st, _) = s.req(M::DELETE, &format!("/users/@me/notification-center/items/{m2id}"), Some(&b), Some(json!({"item_type": "mention"}))).await;
+    assert_eq!(st, 204);
+    let (_, ms) = s.get("/users/@me/mentions", &b).await;
+    assert!(ms.as_array().unwrap().is_empty());
+    let _ = me_a;
+}

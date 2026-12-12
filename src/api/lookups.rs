@@ -6,7 +6,7 @@
 use axum::extract::{Path, State as AxState};
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -30,7 +30,6 @@ pub fn routes() -> Router<State> {
         .route("/stickers/{sticker_id}/guild", get(sticker_guild))
         .route("/users/{user_id}/relationships", get(mutual_friends))
         .route("/users/@me/pomelo-attempt", post(pomelo_attempt))
-        .route("/users/@me/mentions/{message_id}", delete(delete_mention))
         .route("/channels/{channel_id}/thread-members/@me/settings", patch(thread_settings))
         .route("/users/@me/affinities/v2/users", get(|| async { Json(json!({"user_affinities": []})) }))
         .route("/users/@me/affinities/channels", get(|| async { Json(json!({"channel_affinities": []})) }))
@@ -368,9 +367,3 @@ async fn thread_settings(AxState(state): AxState<State>, Auth(me): Auth, Path(ch
     Ok(axum::response::IntoResponse::into_response(Json(v)))
 }
 
-/// Recent mentions are worked out on read, so dismissing one only tells the user's other sessions.
-async fn delete_mention(AxState(state): AxState<State>, Auth(me): Auth, Path(message_id): Path<String>) -> ApiResult<Response> {
-    let id = parse_id("message_id", &message_id)?;
-    state.dispatch_user(me.id, "RECENT_MENTION_DELETE", json!({"message_id": id.to_string()}));
-    Ok(no_content())
-}

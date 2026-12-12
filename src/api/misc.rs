@@ -41,7 +41,6 @@ pub fn routes() -> Router<State> {
         .route("/users/@me/survey", get(|| async { Json(json!({"survey": null})) }))
         .route("/users/@me/connections", empty_list())
         .route("/users/@me/library", empty_list())
-        .route("/users/@me/mentions", empty_list())
         .route("/users/@me/entitlements/gifts", empty_list())
         .route("/users/@me/guilds/premium/subscription-slots", empty_list())
         .route("/users/@me/billing/payment-sources", empty_list())
@@ -311,11 +310,18 @@ async fn befriend(state: &State, me: i64, target: i64, note: Option<&str>) -> Ap
         Some(rel::FRIEND) => Ok(()),
         Some(rel::INCOMING) => {
             set_rel(state, me, target, rel::FRIEND).await?;
-            set_rel(state, target, me, rel::FRIEND).await
+            set_rel(state, target, me, rel::FRIEND).await?;
+            super::notification_center::complete(state, me, "friend_request_pending", target).await;
+            super::notification_center::create(state, target, "friend_request_accepted", Some(me), "", &format!("https://discord.com/users/{me}")).await;
+            Ok(())
         }
-        _ => {
+        prev => {
             set_rel_note(state, me, target, rel::OUTGOING, note).await?;
-            set_rel_note(state, target, me, rel::INCOMING, note).await
+            set_rel_note(state, target, me, rel::INCOMING, note).await?;
+            if prev != Some(rel::OUTGOING) {
+                super::notification_center::create(state, target, "friend_request_pending", Some(me), "", "https://discord.com/users/@me/relationships").await;
+            }
+            Ok(())
         }
     }
 }

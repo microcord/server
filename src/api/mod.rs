@@ -26,6 +26,7 @@ pub mod guilds;
 pub mod invites;
 pub mod friend_invites;
 pub mod voice_keys;
+pub mod notification_center;
 pub mod member_guide;
 pub mod service_webhooks;
 pub mod misc;
@@ -172,6 +173,7 @@ fn routes() -> Router<State> {
         .merge(invites::routes())
         .merge(friend_invites::routes())
         .merge(voice_keys::routes())
+        .merge(notification_center::routes())
         .merge(member_guide::routes())
         .merge(misc::routes())
         .merge(reactions::routes())
