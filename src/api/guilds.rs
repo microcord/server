@@ -198,11 +198,26 @@ struct PatchGuild {
     discovery_splash: Option<Option<String>>,
 }
 
-fn opt_channel(field: &str, v: &Option<String>) -> ApiResult<Option<i64>> {
+fn opt_id(field: &str, v: &Option<String>) -> ApiResult<Option<i64>> {
     match v {
         None => Ok(None),
         Some(s) if s.is_empty() => Ok(None),
         Some(s) => parse_id(field, s).map(Some),
+    }
+}
+
+/// A guild setting that points at one of the guild's own channels, of one of
+/// these types (or none). Pointing it at another guild's channel would leak
+/// that channel's name and make join and update messages land there.
+async fn opt_channel(state: &State, guild_id: i64, field: &str, v: &Option<String>, kinds: &[i16]) -> ApiResult<Option<i64>> {
+    let id = match v {
+        None => return Ok(None),
+        Some(s) if s.is_empty() => return Ok(None),
+        Some(s) => parse_id(field, s)?,
+    };
+    match crate::db::channel(&state.db, id).await? {
+        Some(c) if c.guild_id == Some(guild_id) && kinds.contains(&c.kind) => Ok(Some(id)),
+        _ => Err(ApiError::field(field, "CHANNEL_INVALID", "Invalid channel")),
     }
 }
 
@@ -228,6 +243,14 @@ async fn patch_guild(
         }
     }
     errs.into_result()?;
+    use crate::models::channel_type::{GUILD_NEWS as NEWS, GUILD_TEXT as TEXT, GUILD_VOICE as VOICE};
+    let afk = match &b.afk_channel_id { Some(c) => Some(opt_channel(&state, g.id, "afk_channel_id", c, &[VOICE]).await?), None => None };
+    let system = match &b.system_channel_id { Some(c) => Some(opt_channel(&state, g.id, "system_channel_id", c, &[TEXT]).await?), None => None };
+    let rules = match &b.rules_channel_id { Some(c) => Some(opt_channel(&state, g.id, "rules_channel_id", c, &[TEXT, NEWS]).await?), None => None };
+    let updates = match &b.public_updates_channel_id {
+        Some(c) => Some(opt_channel(&state, g.id, "public_updates_channel_id", c, &[TEXT, NEWS]).await?),
+        None => None,
+    };
     let db = &state.db;
     let mut tx = db.begin().await?;
     macro_rules! set {
@@ -237,15 +260,15 @@ async fn patch_guild(
     }
     if let Some(n) = &b.name { set!("name", n.trim()); }
     if let Some(d) = &b.description { set!("description", d); }
-    if let Some(c) = &b.afk_channel_id { set!("afk_channel_id", opt_channel("afk_channel_id", c)?); }
+    if let Some(c) = afk { set!("afk_channel_id", c); }
     if let Some(t) = b.afk_timeout { set!("afk_timeout", t); }
-    if let Some(c) = &b.system_channel_id { set!("system_channel_id", opt_channel("system_channel_id", c)?); }
+    if let Some(c) = system { set!("system_channel_id", c); }
     if let Some(f) = b.system_channel_flags { set!("system_channel_flags", f); }
     if let Some(v) = b.verification_level { set!("verification_level", v); }
     if let Some(v) = b.default_message_notifications { set!("default_message_notifications", v); }
     if let Some(v) = b.explicit_content_filter { set!("explicit_content_filter", v); }
-    if let Some(c) = &b.rules_channel_id { set!("rules_channel_id", opt_channel("rules_channel_id", c)?); }
-    if let Some(c) = &b.public_updates_channel_id { set!("public_updates_channel_id", opt_channel("public_updates_channel_id", c)?); }
+    if let Some(c) = rules { set!("rules_channel_id", c); }
+    if let Some(c) = updates { set!("public_updates_channel_id", c); }
     if let Some(l) = &b.preferred_locale { set!("preferred_locale", l); }
     if let Some(p) = b.premium_progress_bar_enabled { set!("premium_progress_bar_enabled", p); }
     if let Some(v) = &b.icon { set!("icon", crate::storage::store_image(&state, "icon", &format!("icons/{}", g.id), v.as_deref()).await?); }
@@ -463,7 +486,7 @@ async fn create_channel(
     }
     let name = validate_channel_name(b.name.as_deref().unwrap_or(""), kind, cfg.limits.channel_name_max, &mut errs);
     let parent = match &b.parent_id {
-        Some(p) => opt_channel("parent_id", p)?,
+        Some(p) => opt_id("parent_id", p)?,
         None => None,
     };
     if let Some(p) = parent {
@@ -538,7 +561,8 @@ async fn channel_positions(
             sqlx::query("UPDATE channels SET position = $3 WHERE id = $1 AND guild_id = $2").bind(cid).bind(g.id).bind(p).execute(&mut *tx).await?;
         }
         if let Some(parent) = &it.parent_id {
-            let parent = opt_channel("parent_id", parent)?;
+            // Only a category of this guild: lock_permissions copies its overwrites.
+            let parent = opt_channel(&state, g.id, "parent_id", parent, &[channel_type::GUILD_CATEGORY]).await?;
             sqlx::query("UPDATE channels SET parent_id = $3 WHERE id = $1 AND guild_id = $2").bind(cid).bind(g.id).bind(parent).execute(&mut *tx).await?;
             if it.lock_permissions == Some(true) {
                 if let Some(p) = parent {

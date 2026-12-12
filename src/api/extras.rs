@@ -247,10 +247,57 @@ async fn get_onboarding(AxState(state): AxState<State>, Auth(me): Auth, Path(gui
     Ok(Json(doc(&state, g.id, "onboarding").await?.unwrap_or_else(|| default_onboarding(g.id))))
 }
 
+/// Role ids an onboarding document hands out through its prompt options.
+pub(crate) fn onboarding_roles(ob: &Value) -> Vec<i64> {
+    let mut out = vec![];
+    for p in ob["prompts"].as_array().into_iter().flatten() {
+        for o in p["options"].as_array().into_iter().flatten() {
+            out.extend(o["role_ids"].as_array().into_iter().flatten().filter_map(|r| r.as_str().and_then(|s| s.parse::<i64>().ok())));
+        }
+    }
+    out
+}
+
 async fn put_onboarding(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
-    let gid = managed(&state, &guild_id, me.id).await?;
+    let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
+    if !ctx.has(perm::MANAGE_GUILD) {
+        return Err(ApiError::missing_permissions());
+    }
+    let gid = g.id;
     let mut cur = doc(&state, gid, "onboarding").await?.unwrap_or_else(|| default_onboarding(gid));
+    let before = onboarding_roles(&cur);
     merge(&mut cur, &b, &["prompts", "default_channel_ids", "enabled", "mode"]);
+    let prompts = cur["prompts"].as_array().map(Vec::len).unwrap_or(0);
+    let options = cur["prompts"].as_array().into_iter().flatten().map(|p| p["options"].as_array().map(Vec::len).unwrap_or(0)).max().unwrap_or(0);
+    if prompts > 15 || options > 50 {
+        return Err(ApiError::field("prompts", "BASE_TYPE_MAX_LENGTH", "Too many prompts or options."));
+    }
+    // Members pick these roles for themselves, so whoever adds a role to an
+    // option must be able to hand it out: MANAGE_ROLES and a role below their own.
+    let added: Vec<i64> = onboarding_roles(&cur).into_iter().filter(|r| !before.contains(r)).collect();
+    if !added.is_empty() {
+        if !ctx.has(perm::MANAGE_ROLES) {
+            return Err(ApiError::missing_permissions());
+        }
+        let roles = crate::db::roles(&state.db, gid).await?;
+        let top = ctx.top_position(&roles);
+        for rid in added {
+            let role = roles.iter().find(|r| r.id == rid).ok_or_else(ApiError::unknown_role)?;
+            if rid == gid || role.managed || role.position >= top {
+                return Err(ApiError::missing_permissions());
+            }
+        }
+    }
+    let channels: Vec<i64> = cur["default_channel_ids"].as_array().into_iter().flatten().filter_map(|c| c.as_str().and_then(|s| s.parse().ok())).collect();
+    if channels.len() > 500 {
+        return Err(ApiError::field("default_channel_ids", "BASE_TYPE_MAX_LENGTH", "Too many channels."));
+    }
+    if !channels.is_empty() {
+        let ours: i64 = sqlx::query_scalar("SELECT count(*) FROM channels WHERE guild_id = $1 AND id = ANY($2)").bind(gid).bind(&channels).fetch_one(&state.db).await?;
+        if ours != channels.len() as i64 {
+            return Err(ApiError::field("default_channel_ids", "CHANNEL_INVALID", "Unknown channel."));
+        }
+    }
     put_doc(&state, gid, "onboarding", &cur).await?;
     state.dispatch_guild(gid, "GUILD_ONBOARDING_UPDATE", cur.clone());
     Ok(Json(cur))

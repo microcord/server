@@ -4366,6 +4366,26 @@ async fn friend_invites_and_voice_public_keys() {
 }
 
 #[tokio::test]
+async fn guild_settings_only_point_at_own_channels() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("gs_owner").await;
+    let (gid, general) = s.guild(&a).await;
+    let (_, other) = s.guild(&a).await;
+    let (_, cat) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "cat", "type": 4})).await;
+    for (field, ch) in [("system_channel_id", other.as_str()), ("rules_channel_id", other.as_str()), ("afk_channel_id", general.as_str()), ("system_channel_id", cat["id"].as_str().unwrap())] {
+        let (st, v) = s.req(M::PATCH, &format!("/guilds/{gid}"), Some(&a), Some(json!({field: ch}))).await;
+        assert_eq!(st, 400, "{field} {v}");
+    }
+    let (st, v) = s.req(M::PATCH, &format!("/guilds/{gid}"), Some(&a), Some(json!({"system_channel_id": general}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["system_channel_id"], general.as_str());
+    // A channel can't be moved under another guild's channel.
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}/channels"), Some(&a), Some(json!([{"id": general, "parent_id": other, "lock_permissions": true}]))).await;
+    assert_eq!(st, 400);
+}
+
+#[tokio::test]
 async fn member_profile_onboarding_and_server_guide() {
     use reqwest::Method as M;
     let Some(s) = server().await else { return };
@@ -4401,6 +4421,22 @@ async fn member_profile_onboarding_and_server_guide() {
     assert_eq!(st, 200);
     let (_, m) = s.get(&format!("/guilds/{gid}/members/{b_id}"), &a).await;
     assert!(!m["roles"].as_array().unwrap().contains(&json!(rid)), "{m}");
+    // Someone with Manage Server but not Manage Roles can't add a role to an
+    // option (members would then hand it to themselves).
+    let (_, mods) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "mods", "permissions": "32"})).await;
+    let mods_id = mods["id"].as_str().unwrap().to_string();
+    let (st, _) = s.req(M::PUT, &format!("/guilds/{gid}/members/{b_id}/roles/{mods_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (_, admin) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "admin", "permissions": "8"})).await;
+    let grab = json!({"prompts": [{"id": "100", "title": "Pick", "required": true, "options": [
+        {"id": "200", "title": "Games", "role_ids": [rid, admin["id"]], "channel_ids": []}]}]});
+    let (st, _) = s.req(M::PUT, &format!("/guilds/{gid}/onboarding"), Some(&b), Some(grab)).await;
+    assert_eq!(st, 403);
+    // Editing other fields without new roles still works for them.
+    let (st, v) = s.req(M::PUT, &format!("/guilds/{gid}/onboarding"), Some(&b), Some(json!({"mode": 1}))).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, _) = s.req(M::DELETE, &format!("/guilds/{gid}/members/{b_id}/roles/{mods_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
 
     // Server guide: needs 3 actions to enable, members complete actions.
     let mut chans = vec![general.clone()];

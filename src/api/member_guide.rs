@@ -173,7 +173,8 @@ async fn onboarding_responses(AxState(state): AxState<State>, Auth(me): Auth, Pa
     let prompts = ob["prompts"].as_array().cloned().unwrap_or_default();
 
     // Roles from chosen options are added; roles only reachable through unchosen options go.
-    let guild_roles: Vec<i64> = sqlx::query_scalar("SELECT id FROM roles WHERE guild_id = $1").bind(gid).fetch_all(&state.db).await?;
+    // Integration-managed roles are never handed out this way.
+    let guild_roles: Vec<i64> = sqlx::query_scalar("SELECT id FROM roles WHERE guild_id = $1 AND NOT managed").bind(gid).fetch_all(&state.db).await?;
     let ids = |o: &Value, k: &str| -> Vec<i64> {
         o[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().and_then(|s| s.parse().ok())).collect()).unwrap_or_default()
     };
