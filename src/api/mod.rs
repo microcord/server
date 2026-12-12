@@ -170,7 +170,7 @@ async fn authenticate_token(state: &State, token: &str) -> Result<Option<UserRow
     let Some(user) = crate::db::user(&state.db, claims.user_id).await? else {
         return Ok(None);
     };
-    if user.disabled || user.deleted || claims.issued_at < user.tokens_valid_after.timestamp() {
+    if user.disabled || user.deleted || claims.issued_at_ms() < user.tokens_valid_after.timestamp_millis() {
         return Ok(None);
     }
     Ok(Some(user))

@@ -13,8 +13,25 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TokenClaims {
     pub user_id: i64,
-    /// Unix seconds.
+    /// Unix milliseconds (seconds in tokens made before 2026-12; see `issued_at_ms`).
     pub issued_at: i64,
+}
+
+impl TokenClaims {
+    /// When the token was made, in Unix milliseconds. Older tokens carry seconds.
+    pub fn issued_at_ms(&self) -> i64 {
+        if self.issued_at < 100_000_000_000 {
+            self.issued_at.saturating_mul(1000)
+        } else {
+            self.issued_at
+        }
+    }
+}
+
+/// The `tokens_valid_after` value that ends every token made before `now`. Tokens carry
+/// milliseconds, so one made earlier in the same second no longer passes.
+pub fn cutoff(now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap_or(now)
 }
 
 pub fn create_token(secret: &str, user_id: i64, issued_at: i64) -> String {
@@ -119,5 +136,16 @@ mod tests {
         let h = hash_password("hunter22".into()).await.unwrap();
         assert!(verify_password("hunter22".into(), h.clone()).await);
         assert!(!verify_password("hunter23".into(), h).await);
+    }
+
+    #[test]
+    fn token_times_are_milliseconds_and_old_ones_still_read() {
+        let old = TokenClaims { user_id: 1, issued_at: 1_700_000_000 };
+        assert_eq!(old.issued_at_ms(), 1_700_000_000_000);
+        let new = TokenClaims { user_id: 1, issued_at: 1_700_000_000_123 };
+        assert_eq!(new.issued_at_ms(), 1_700_000_000_123);
+        let now = chrono::DateTime::from_timestamp_millis(1_700_000_000_456).unwrap();
+        assert!(old.issued_at_ms() < cutoff(now).timestamp_millis());
+        assert!(new.issued_at_ms() < cutoff(now).timestamp_millis(), "a token from earlier in the same second is cut off");
     }
 }

@@ -136,7 +136,7 @@ async fn login(AxState(state): AxState<State>, Json(b): Json<LoginBody>) -> ApiR
     let (key, uid) = row.ok_or_else(invalid)?;
     let uid = uid.ok_or_else(invalid)?;
     crate::db::user(&state.db, uid).await?.filter(|u| !u.disabled && !u.deleted).ok_or_else(invalid)?;
-    let token = crate::auth::create_token(&state.cfg.security.token_secret, uid, chrono::Utc::now().timestamp());
+    let token = crate::auth::create_token(&state.cfg.security.token_secret, uid, chrono::Utc::now().timestamp_millis());
     Ok(Json(json!({"encrypted_token": encrypt(&key, token.as_bytes())?})))
 }
 

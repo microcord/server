@@ -199,7 +199,7 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
         let hash = crate::auth::hash_password(p).await?;
         let now = Utc::now();
         // Invalidate every older token; tokens carry whole seconds, so round down.
-        let cutoff = chrono::DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now);
+        let cutoff = crate::auth::cutoff(now);
         sqlx::query("UPDATE users SET password_hash = $2, tokens_valid_after = $3 WHERE id = $1")
             .bind(me.id)
             .bind(hash)
@@ -207,7 +207,7 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
             .execute(&mut *tx)
             .await?;
         super::email::drop_sign_in_links(&mut tx, me.id).await?;
-        new_token = Some(crate::auth::create_token(&cfg.security.token_secret, me.id, now.timestamp()));
+        new_token = Some(crate::auth::create_token(&cfg.security.token_secret, me.id, now.timestamp_millis()));
     }
     tx.commit().await?;
     if let Some(e) = &body.email {

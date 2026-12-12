@@ -294,12 +294,12 @@ async fn make_bot(state: &State, app_id: i64, name: &str) -> ApiResult<i64> {
 }
 
 fn bot_token(state: &State, bot_id: i64) -> String {
-    crate::auth::create_token(&state.cfg.security.token_secret, bot_id, Utc::now().timestamp())
+    crate::auth::create_token(&state.cfg.security.token_secret, bot_id, Utc::now().timestamp_millis())
 }
 
 async fn rotate_bot_token(state: &State, bot_id: i64) -> ApiResult<String> {
     let n = Utc::now();
-    let cutoff = DateTime::from_timestamp(n.timestamp(), 0).unwrap_or(n);
+    let cutoff = crate::auth::cutoff(n);
     sqlx::query("UPDATE users SET tokens_valid_after = $2 WHERE id = $1").bind(bot_id).bind(cutoff).execute(&state.db).await?;
     Ok(bot_token(state, bot_id))
 }

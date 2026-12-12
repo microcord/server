@@ -81,7 +81,7 @@ pub(crate) async fn reset_phone(state: &State, token: &str, password: String, me
     };
     let hash = crate::auth::hash_password(password).await?;
     let now = chrono::Utc::now();
-    let cutoff = chrono::DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now);
+    let cutoff = crate::auth::cutoff(now);
     sqlx::query("UPDATE users SET password_hash = $2, tokens_valid_after = $3 WHERE id = $1").bind(user_id).bind(hash).bind(cutoff).execute(&state.db).await?;
     let user = crate::db::user(&state.db, user_id).await?.ok_or_else(bad_token)?;
     super::auth::finish_login(state, &user, false).await

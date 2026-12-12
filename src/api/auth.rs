@@ -201,7 +201,7 @@ async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>
     if let (Some(email), true) = (&body.email, cfg.mail.verify_on_register) {
         super::email::send_verification(&state, id, email).await?;
     }
-    let token = crate::auth::create_token(&cfg.security.token_secret, id, Utc::now().timestamp());
+    let token = crate::auth::create_token(&cfg.security.token_secret, id, Utc::now().timestamp_millis());
     Ok(Json(json!({ "token": token, "show_verification_form": false })))
 }
 
@@ -271,14 +271,14 @@ pub async fn finish_login(state: &State, user: &crate::models::UserRow, undelete
         if !(undelete && user.self_disabled) {
             return Err(ApiError::coded(axum::http::StatusCode::BAD_REQUEST, 20013, "This account is disabled."));
         }
-        let cutoff = chrono::DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now);
+        let cutoff = crate::auth::cutoff(now);
         sqlx::query("UPDATE users SET disabled = false, self_disabled = false, deletion_scheduled_at = NULL, tokens_valid_after = $2 WHERE id = $1")
             .bind(user.id)
             .bind(cutoff)
             .execute(&state.db)
             .await?;
     }
-    let token = crate::auth::create_token(&state.cfg.security.token_secret, user.id, now.timestamp());
+    let token = crate::auth::create_token(&state.cfg.security.token_secret, user.id, now.timestamp_millis());
     Ok(Json(json!({
         "user_id": user.id.to_string(),
         "token": token,
@@ -474,7 +474,7 @@ async fn exchange_handoff(AxState(state): AxState<State>, headers: axum::http::H
         return Err(invalid());
     }
     let user = crate::db::user(&state.db, uid).await?.filter(|u| !u.disabled && !u.deleted).ok_or_else(invalid)?;
-    let token = crate::auth::create_token(&state.cfg.security.token_secret, uid, Utc::now().timestamp());
+    let token = crate::auth::create_token(&state.cfg.security.token_secret, uid, Utc::now().timestamp_millis());
     Ok(Json(json!({"token": token, "user": user.public_json()})))
 }
 

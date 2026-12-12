@@ -137,9 +137,9 @@ pub(crate) fn wrong_password() -> ApiError {
 /// Moves `tokens_valid_after` to now and returns a fresh token.
 async fn rotate_tokens(state: &State, user_id: i64) -> ApiResult<String> {
     let n = Utc::now();
-    let cutoff = chrono::DateTime::from_timestamp(n.timestamp(), 0).unwrap_or(n);
+    let cutoff = crate::auth::cutoff(n);
     sqlx::query("UPDATE users SET tokens_valid_after = $2 WHERE id = $1").bind(user_id).bind(cutoff).execute(&state.db).await?;
-    Ok(crate::auth::create_token(secret(state), user_id, n.timestamp()))
+    Ok(crate::auth::create_token(secret(state), user_id, n.timestamp_millis()))
 }
 
 /// Counts an attempt on a ticket; refuses used or over-tried ones.

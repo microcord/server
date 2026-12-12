@@ -196,7 +196,7 @@ async fn reset(AxState(state): AxState<State>, Json(b): Json<Reset>) -> ApiResul
     }
     let hash = crate::auth::hash_password(b.password).await?;
     let now = Utc::now();
-    let cutoff = chrono::DateTime::from_timestamp(now.timestamp(), 0).unwrap_or(now);
+    let cutoff = crate::auth::cutoff(now);
     let mut tx = state.db.begin().await?;
     sqlx::query("UPDATE users SET password_hash = $2, tokens_valid_after = $3 WHERE id = $1").bind(user_id).bind(hash).bind(cutoff).execute(&mut *tx).await?;
     // The link proved the mailbox is theirs.
@@ -262,7 +262,7 @@ async fn verify(AxState(state): AxState<State>, auth: Option<Auth>, Json(b): Jso
     state.dispatch_user(user_id, "USER_UPDATE", user.private_json(state.cfg.features.premium_type));
     let signed_in_as_them = auth.is_some_and(|Auth(me)| me.id == user_id);
     let token = if !user.mfa_enabled || signed_in_as_them {
-        Some(crate::auth::create_token(&state.cfg.security.token_secret, user_id, Utc::now().timestamp()))
+        Some(crate::auth::create_token(&state.cfg.security.token_secret, user_id, Utc::now().timestamp_millis()))
     } else {
         None
     };
