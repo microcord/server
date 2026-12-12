@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod bus;
 pub mod cdn;
+pub mod client_ip;
 pub mod config;
 pub mod db;
 pub mod error;

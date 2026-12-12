@@ -56,7 +56,15 @@ pub fn verify_token(secret: &str, token: &str) -> Option<TokenClaims> {
     Some(TokenClaims { user_id, issued_at })
 }
 
+/// Argon2 takes about 19 MiB and tens of milliseconds per call, so only a few run at
+/// once; the rest wait their turn instead of piling up threads and memory.
+fn argon2_permits() -> &'static tokio::sync::Semaphore {
+    static S: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    S.get_or_init(|| tokio::sync::Semaphore::new(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(2)))
+}
+
 pub async fn hash_password(password: String) -> anyhow::Result<String> {
+    let _permit = argon2_permits().acquire().await?;
     tokio::task::spawn_blocking(move || {
         use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
         let salt = SaltString::generate(&mut OsRng);
@@ -69,6 +77,7 @@ pub async fn hash_password(password: String) -> anyhow::Result<String> {
 }
 
 pub async fn verify_password(password: String, hash: String) -> bool {
+    let Ok(_permit) = argon2_permits().acquire().await else { return false };
     tokio::task::spawn_blocking(move || {
         use argon2::password_hash::{PasswordHash, PasswordVerifier};
         match PasswordHash::new(&hash) {

@@ -304,6 +304,16 @@ fn major_param(path: &str) -> &str {
     ""
 }
 
+/// Routes that check a password or code, or create an account (see `rate_limits.auth_per_minute`).
+const AUTH_ROUTES: &[&str] = &[
+    "/auth/login",
+    "/auth/register",
+    "/auth/mfa/{kind}",
+    "/auth/handoff/exchange",
+    "/users/@me/remote-auth/login",
+    "/unique-username/username-attempt-unauthed",
+];
+
 async fn rate_limit(AxState(state): AxState<State>, req: Request, next: Next) -> Response {
     let rl = &state.cfg.rate_limits;
     if !rl.enabled || req.method() == Method::OPTIONS {
@@ -320,13 +330,7 @@ async fn rate_limit(AxState(state): AxState<State>, req: Request, next: Next) ->
         .and_then(|v| v.to_str().ok())
         .and_then(|t| crate::auth::verify_token(&state.cfg.security.token_secret, t))
         .map(|c| c.user_id.to_string())
-        .or_else(|| {
-            req.headers()
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.split(',').next().unwrap_or("").trim().to_string())
-        })
-        .unwrap_or_else(|| "anon".into());
+        .unwrap_or_else(|| state.client_ip(req.headers(), req.extensions()));
 
     let is_message_send = req.method() == Method::POST && template == "/channels/{channel_id}/messages";
     let (limit, window) = if is_message_send {
@@ -335,13 +339,23 @@ async fn rate_limit(AxState(state): AxState<State>, req: Request, next: Next) ->
         (rl.default_limit, Duration::from_millis(rl.default_window_ms))
     };
     let bucket = format!("{} {} {}", req.method(), template, major_param(req.uri().path()));
-    let mut checked = state
-        .ratelimit
-        .check_all(&[
-            crate::ratelimit::Ask { bucket: "global", key: &key, limit: rl.global_per_second, window: Duration::from_secs(1) },
-            crate::ratelimit::Ask { bucket: &bucket, key: &key, limit, window },
-        ])
-        .await;
+    let mut asks = vec![
+        crate::ratelimit::Ask { bucket: "global", key: &key, limit: rl.global_per_second, window: Duration::from_secs(1) },
+        crate::ratelimit::Ask { bucket: &bucket, key: &key, limit, window },
+    ];
+    // Routes that check passwords or codes, or create accounts, get a tight per-address
+    // budget on top, whoever the caller claims to be.
+    let ip;
+    if AUTH_ROUTES.contains(&template.as_str()) && req.method() == Method::POST {
+        ip = state.client_ip(req.headers(), req.extensions());
+        asks.push(crate::ratelimit::Ask { bucket: "auth", key: &ip, limit: rl.auth_per_minute, window: Duration::from_secs(60) });
+    }
+    let mut checked = state.ratelimit.check_all(&asks).await;
+    if asks.len() > 2 {
+        if let Some(Err(retry)) = checked.pop() {
+            return ApiError::RateLimited { retry_after: retry, global: false }.into_response();
+        }
+    }
     let route = checked.pop().expect("two asks");
     if let Some(Err(retry)) = checked.pop() {
         return ApiError::RateLimited { retry_after: retry, global: true }.into_response();

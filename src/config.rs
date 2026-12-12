@@ -424,6 +424,15 @@ pub struct RateLimitConfig {
     /// Bucket for sending messages, per channel.
     pub message_limit: u32,
     pub message_window_ms: u64,
+    /// Requests per minute per address to the routes that check passwords or codes and
+    /// create accounts (login, register, two-factor, handoff and QR login).
+    pub auth_per_minute: u32,
+    /// Login attempts per account per 10 minutes, whatever address they come from.
+    pub login_per_account: u32,
+    /// Reverse proxies (addresses or `address/prefix` networks) whose
+    /// `X-Forwarded-For` header is believed. Requests from anywhere else are keyed on
+    /// the connection's own address, so the header can't be used to dodge limits.
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for RateLimitConfig {
@@ -436,6 +445,9 @@ impl Default for RateLimitConfig {
             default_window_ms: 1_000,
             message_limit: 5,
             message_window_ms: 5_000,
+            auth_per_minute: 10,
+            login_per_account: 10,
+            trusted_proxies: vec![],
         }
     }
 }

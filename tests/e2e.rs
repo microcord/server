@@ -72,9 +72,9 @@ async fn server_with(tweak: impl FnOnce(&mut dcb::config::Config)) -> Option<Ser
     let state = Arc::new(dcb::state::AppState::new(cfg, db).unwrap());
 
     let api_app = dcb::api::router(state.clone());
-    tokio::spawn(async move { axum::serve(api_l, api_app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(api_l, api_app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let gw_app = dcb::gateway::router(state.clone());
-    tokio::spawn(async move { axum::serve(gw_l, gw_app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(gw_l, gw_app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
     let cdn_app = dcb::cdn::router(state.clone());
     tokio::spawn(async move { axum::serve(cdn_l, cdn_app).await.unwrap() });
     let (voice_app, _) = dcb::voice::start(state.clone()).await.unwrap();
@@ -516,6 +516,51 @@ async fn gateway_limits_floods_and_bad_frames() {
     let mut c = Gw::connect(&s, "v=9&encoding=json").await;
     c.identify(&tok, MODERN_CAPS).await;
     assert_eq!(a.close_code().await, 4009);
+}
+
+#[tokio::test]
+async fn login_limits_ignore_spoofed_forwarded_for() {
+    let Some(s) = server_with(|c| {
+        c.rate_limits.enabled = true;
+        c.rate_limits.auth_per_minute = 3;
+    })
+    .await
+    else {
+        return;
+    };
+    let mut codes = vec![];
+    for i in 0..4 {
+        let res = s
+            .http
+            .post(format!("{}/api/v9/auth/login", s.api))
+            .header("x-forwarded-for", format!("10.0.0.{i}"))
+            .json(&json!({"login": "nobody@example.com", "password": "wrong"}))
+            .send()
+            .await
+            .unwrap();
+        codes.push(res.status().as_u16());
+    }
+    assert_eq!(codes, vec![400, 400, 400, 429], "a made-up X-Forwarded-For must not reset the limit");
+}
+
+#[tokio::test]
+async fn login_attempts_per_account_are_limited() {
+    let Some(s) = server_with(|c| {
+        c.rate_limits.enabled = true;
+        c.rate_limits.auth_per_minute = 1000;
+        c.rate_limits.login_per_account = 2;
+    })
+    .await
+    else {
+        return;
+    };
+    let login = format!("{}@example.com", unique("victim"));
+    let mut codes = vec![];
+    for _ in 0..3 {
+        let (st, _) = s.req(reqwest::Method::POST, "/auth/login", None, Some(json!({"login": login, "password": "guess"}))).await;
+        codes.push(st.as_u16());
+    }
+    assert_eq!(codes, vec![400, 400, 429]);
 }
 
 #[tokio::test]

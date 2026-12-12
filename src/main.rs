@@ -134,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
                 tokio::net::TcpListener::bind(&cfg.gateway.bind).await.with_context(|| format!("binding gateway to {}", cfg.gateway.bind))?;
             tracing::info!("gateway listening on {} (public {})", cfg.gateway.bind, cfg.gateway.public_url);
             tasks.spawn(async move {
-                axum::serve(listener, app).await.unwrap();
+                axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
             });
         }
     }
@@ -146,7 +146,7 @@ async fn main() -> anyhow::Result<()> {
             let listener = tokio::net::TcpListener::bind(&cfg.cdn.bind).await.with_context(|| format!("binding cdn to {}", cfg.cdn.bind))?;
             tracing::info!("cdn listening on {} (public {})", cfg.cdn.bind, cfg.cdn.public_url);
             tasks.spawn(async move {
-                axum::serve(listener, app).await.unwrap();
+                axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
             });
         }
     }
@@ -159,7 +159,7 @@ async fn main() -> anyhow::Result<()> {
             let listener = tokio::net::TcpListener::bind(&cfg.voice.bind).await.with_context(|| format!("binding voice to {}", cfg.voice.bind))?;
             tracing::info!("voice listening on {} (udp {}, public {}:{})", cfg.voice.bind, cfg.voice.udp_bind, _server.public_ip, _server.public_port);
             tasks.spawn(async move {
-                axum::serve(listener, app).await.unwrap();
+                axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
             });
         }
     }

@@ -208,6 +208,13 @@ async fn login(AxState(state): AxState<State>, Json(body): Json<LoginBody>) -> A
         f.add("password", "INVALID_LOGIN", "Login or password is invalid.");
         ApiError::Form(f)
     };
+    // Guessing one account's password from many addresses still runs into this.
+    if state.cfg.rate_limits.enabled {
+        let key = body.login.trim().to_lowercase();
+        if let Err(retry_after) = state.ratelimit.check("login_account", &key, state.cfg.rate_limits.login_per_account, std::time::Duration::from_secs(600)).await {
+            return Err(ApiError::RateLimited { retry_after, global: false });
+        }
+    }
     let Some((user, hash)) = crate::db::user_for_login(&state.db, body.login.trim()).await? else {
         // Spend comparable time to avoid telling which logins exist.
         let _ = crate::auth::verify_password(body.password, "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()).await;
@@ -391,15 +398,6 @@ impl axum::extract::OptionalFromRequestParts<State> for Auth {
 }
 
 
-/// The caller's address as the reverse proxy reports it (empty when there is none).
-fn client_ip(headers: &axum::http::HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("").trim().to_string())
-        .unwrap_or_default()
-}
-
 fn sha256_hex(s: &str) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
@@ -411,7 +409,7 @@ struct HandoffBody {
 }
 
 /// POST /auth/handoff: a one-time token another client can trade for a login.
-async fn create_handoff(AxState(state): AxState<State>, Auth(me): Auth, headers: axum::http::HeaderMap, Json(b): Json<HandoffBody>) -> ApiResult<Json<Value>> {
+async fn create_handoff(AxState(state): AxState<State>, Auth(me): Auth, headers: axum::http::HeaderMap, ext: axum::http::Extensions, Json(b): Json<HandoffBody>) -> ApiResult<Json<Value>> {
     if me.bot {
         return Err(ApiError::coded(axum::http::StatusCode::FORBIDDEN, 20001, "Bots cannot use this endpoint"));
     }
@@ -428,7 +426,7 @@ async fn create_handoff(AxState(state): AxState<State>, Auth(me): Auth, headers:
         .bind(sha256_hex(&token))
         .bind(&b.key)
         .bind(me.id)
-        .bind(client_ip(&headers))
+        .bind(state.client_ip(&headers, &ext))
         .execute(&state.db)
         .await?;
     Ok(Json(json!({"handoff_token": token})))
@@ -441,7 +439,7 @@ struct ExchangeBody {
 }
 
 /// POST /auth/handoff/exchange: trades a handoff token (once, same address, same key) for a login token.
-async fn exchange_handoff(AxState(state): AxState<State>, headers: axum::http::HeaderMap, Json(b): Json<ExchangeBody>) -> ApiResult<Json<Value>> {
+async fn exchange_handoff(AxState(state): AxState<State>, headers: axum::http::HeaderMap, ext: axum::http::Extensions, Json(b): Json<ExchangeBody>) -> ApiResult<Json<Value>> {
     let row: Option<(String, i64, String)> = sqlx::query_as(
         "DELETE FROM auth_handoffs WHERE token_hash = $1 AND expires_at > now() RETURNING key, user_id, ip",
     )
@@ -450,7 +448,7 @@ async fn exchange_handoff(AxState(state): AxState<State>, headers: axum::http::H
     .await?;
     let invalid = || ApiError::field("handoff_token", "INVALID_HANDOFF_TOKEN", "Invalid handoff token.");
     let (key, uid, ip) = row.ok_or_else(invalid)?;
-    if key != b.key || ip != client_ip(&headers) {
+    if key != b.key || ip != state.client_ip(&headers, &ext) {
         return Err(invalid());
     }
     let user = crate::db::user(&state.db, uid).await?.filter(|u| !u.disabled && !u.deleted).ok_or_else(invalid)?;

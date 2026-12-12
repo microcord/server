@@ -144,6 +144,12 @@ default_limit = 50
 default_window_ms = 1000
 message_limit = 5                      # messages per channel per user...
 message_window_ms = 5000               # ...in this window
+auth_per_minute = 10                   # per address: login, register, two-factor codes, handoff, QR login
+login_per_account = 10                 # login attempts per account per 10 minutes, from any address
+# Reverse proxies whose X-Forwarded-For header is believed, as addresses or networks
+# ("10.0.0.0/8"). Leave empty when clients connect directly; with a proxy in front, list
+# it, or every client shares the proxy's address. Never list addresses clients can use.
+trusted_proxies = []
 
 [features]
 premium_type = 0                       # Nitro level shown to clients: 0 none, 1 classic, 2 nitro, 3 basic
