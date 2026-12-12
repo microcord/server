@@ -91,8 +91,7 @@ own `voice.this_endpoint`; a channel always lands on the same one. Set
 `wss://<endpoint>`, so put TLS in front of the voice WebSocket (any reverse proxy).
 
 Not yet: end-to-end encryption (DAVE is not offered; discord.py accepts that, the official
-client is untested), voice
-in DMs and group DMs, Go Live streams, and RTCP passthrough. `scripts/compat/dpy_voice.py`
+client is untested), voice in DMs and group DMs, Go Live streams, and RTCP passthrough. `scripts/compat/dpy_voice.py`
 checks that two discord.py clients can join a channel and hear each other.
 
 ## Tests
