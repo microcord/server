@@ -527,7 +527,13 @@ async fn create_message(
         // DMs with a recipient who left (deleted account) cannot receive messages.
         let other = a.recipients.iter().find(|r| **r != me.id).copied();
         if let Some(o) = other {
-            if crate::db::user(&state.db, o).await?.is_none_or(|u| u.deleted) {
+            // Nor can someone who blocked the sender.
+            let blocked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM relationships WHERE user_id = $1 AND target_id = $2 AND type = 2)")
+                .bind(o)
+                .bind(me.id)
+                .fetch_one(&state.db)
+                .await?;
+            if blocked || crate::db::user(&state.db, o).await?.is_none_or(|u| u.deleted) {
                 return Err(ApiError::coded(StatusCode::FORBIDDEN, 50007, "Cannot send messages to this user"));
             }
         }

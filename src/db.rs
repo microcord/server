@@ -187,6 +187,9 @@ pub struct PermContext {
     pub member_roles: Vec<i64>,
     /// Hasn't passed the member verification gate yet: can look, not act.
     pub pending: bool,
+    /// Timed out or quarantined: like Discord, can look but not act, unless an
+    /// administrator.
+    pub silenced: bool,
 }
 
 /// What a member who hasn't passed member verification may still do.
@@ -194,13 +197,27 @@ pub const PENDING_MASK: u64 = permissions::VIEW_CHANNEL | permissions::READ_MESS
 
 impl PermContext {
     pub fn base(&self) -> u64 {
-        let p = permissions::base_permissions(self.guild_id, self.owner_id, self.user_id, &self.roles, &self.member_roles);
-        if self.pending && self.user_id != self.owner_id { p & PENDING_MASK } else { p }
+        self.mask(permissions::base_permissions(self.guild_id, self.owner_id, self.user_id, &self.roles, &self.member_roles))
     }
 
     pub fn channel(&self, ch: &ChannelRow) -> u64 {
-        let p = permissions::channel_permissions(self.base(), self.guild_id, self.user_id, &self.member_roles, ch.overwrites());
-        if self.pending && self.user_id != self.owner_id { p & PENDING_MASK } else { p }
+        self.mask(permissions::channel_permissions(self.base(), self.guild_id, self.user_id, &self.member_roles, ch.overwrites()))
+    }
+
+    /// Cuts permissions down to looking for members who are pending
+    /// verification, timed out or quarantined (who may also fix their nickname). Never applies to the owner,
+    /// and timeouts don't apply to administrators.
+    fn mask(&self, p: u64) -> u64 {
+        if self.user_id == self.owner_id {
+            p
+        } else if self.pending {
+            p & PENDING_MASK
+        } else if self.silenced && p & permissions::ADMINISTRATOR == 0 {
+            // A quarantined name has to be changeable, or there's no way out.
+            p & (PENDING_MASK | permissions::CHANGE_NICKNAME)
+        } else {
+            p
+        }
     }
 
     pub fn has(&self, perm: u64) -> bool {
@@ -291,13 +308,15 @@ pub async fn perm_context(db: &PgPool, guild_id: i64, user_id: i64) -> sqlx::Res
         .fetch_optional(db)
         .await?;
     let Some(owner_id) = owner else { return Ok(None) };
-    let member: Option<(Vec<i64>, bool)> =
-        sqlx::query_as("SELECT roles, pending FROM members WHERE guild_id = $1 AND user_id = $2")
+    let member: Option<(Vec<i64>, bool, bool)> = sqlx::query_as(
+        "SELECT roles, pending, (communication_disabled_until > now() OR flags & $3 <> 0) IS TRUE FROM members WHERE guild_id = $1 AND user_id = $2",
+    )
             .bind(guild_id)
             .bind(user_id)
+            .bind(crate::api::automod::QUARANTINED_NAME)
             .fetch_optional(db)
             .await?;
-    let Some((member_roles, pending)) = member else { return Ok(None) };
+    let Some((member_roles, pending, silenced)) = member else { return Ok(None) };
     let roles: Vec<(i64, i64)> = sqlx::query_as("SELECT id, permissions FROM roles WHERE guild_id = $1")
         .bind(guild_id)
         .fetch_all(db)
@@ -309,6 +328,7 @@ pub async fn perm_context(db: &PgPool, guild_id: i64, user_id: i64) -> sqlx::Res
         roles: roles.into_iter().map(|(id, p)| RolePerm { id, permissions: p as u64 }).collect(),
         member_roles,
         pending,
+        silenced,
     }))
 }
 

@@ -4527,7 +4527,29 @@ async fn moderation_needs_the_matching_permission_and_rank() {
     // Prune can't reach members whose role sits above the caller's.
     let (st, _) = s.req(M::GET, &format!("/guilds/{gid}/prune?days=1&include_roles={hid}"), Some(&b), None).await;
     assert_eq!(st, 403);
-    let _ = c;
+
+    // A timed-out member can read but not act anywhere, not only in new messages.
+    let (_, msg) = s.post(&format!("/channels/{general}/messages"), &a, json!({"content": "hello"})).await;
+    let mid = msg["id"].as_str().unwrap().to_string();
+    s.req(M::PATCH, &m, Some(&b), Some(json!({"communication_disabled_until": soon}))).await;
+    let react = format!("/channels/{general}/messages/{mid}/reactions/%F0%9F%91%8D/@me");
+    let (st, _) = s.req(M::PUT, &react, Some(&c), None).await;
+    assert_eq!(st, 403, "timed out members can't react");
+    let (st, _) = s.get(&format!("/channels/{general}/messages"), &c).await;
+    assert_eq!(st, 200, "but can still read");
+    s.req(M::PATCH, &m, Some(&b), Some(json!({"communication_disabled_until": null}))).await;
+    let (st, _) = s.req(M::PUT, &react, Some(&c), None).await;
+    assert_eq!(st, 204);
+
+    // Someone who blocked you can't be sent DMs.
+    let (_, dm) = s.post("/users/@me/channels", &b, json!({"recipient_id": c_id})).await;
+    let dm = dm["id"].as_str().unwrap().to_string();
+    let (st, _) = s.post(&format!("/channels/{dm}/messages"), &b, json!({"content": "hi"})).await;
+    assert_eq!(st, 200);
+    let (st, _) = s.req(M::PUT, &format!("/users/@me/relationships/{b_id}"), Some(&c), Some(json!({"type": 2}))).await;
+    assert_eq!(st, 204);
+    let (st, e) = s.post(&format!("/channels/{dm}/messages"), &b, json!({"content": "hi again"})).await;
+    assert_eq!((st, e["code"].clone()), (StatusCode::FORBIDDEN, json!(50007)));
 }
 
 #[tokio::test]
