@@ -111,17 +111,7 @@ pub async fn log_with(state: &State, guild_id: i64, user_id: i64, action: i16, t
 
 /// Members who hold VIEW_AUDIT_LOG (or ADMINISTRATOR) through a role, plus the owner.
 async fn viewers(state: &State, guild_id: i64) -> sqlx::Result<Vec<i64>> {
-    let bits = (perm::VIEW_AUDIT_LOG | perm::ADMINISTRATOR) as i64;
-    sqlx::query_scalar(
-        "SELECT m.user_id FROM members m WHERE m.guild_id = $1 AND (
-            m.user_id = (SELECT owner_id FROM guilds WHERE id = $1)
-            OR EXISTS (SELECT 1 FROM roles r WHERE r.guild_id = $1 AND (r.permissions & $2) <> 0 AND (r.id = $1 OR r.id = ANY(m.roles)))
-         )",
-    )
-    .bind(guild_id)
-    .bind(bits)
-    .fetch_all(&state.db)
-    .await
+    crate::db::members_with_any(&state.db, guild_id, perm::VIEW_AUDIT_LOG | perm::ADMINISTRATOR).await
 }
 
 pub fn routes() -> Router<State> {

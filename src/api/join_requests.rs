@@ -108,15 +108,7 @@ fn unknown_request() -> ApiError {
 
 /// Members who may review join requests.
 async fn moderators(state: &State, gid: i64) -> ApiResult<Vec<i64>> {
-    Ok(sqlx::query_scalar(
-        "SELECT m.user_id FROM members m JOIN guilds g ON g.id = m.guild_id
-         WHERE m.guild_id = $1 AND NOT m.pending AND (m.user_id = g.owner_id OR EXISTS (
-            SELECT 1 FROM roles r WHERE r.guild_id = $1 AND (r.id = $1 OR r.id = ANY(m.roles)) AND (r.permissions & $2) <> 0))",
-    )
-    .bind(gid)
-    .bind((perm::KICK_MEMBERS | perm::ADMINISTRATOR) as i64)
-    .fetch_all(&state.db)
-    .await?)
+    Ok(crate::db::members_with_any(&state.db, gid, perm::KICK_MEMBERS | perm::ADMINISTRATOR).await?)
 }
 
 /// Sends a join request event to its user and, once submitted, to the moderators.

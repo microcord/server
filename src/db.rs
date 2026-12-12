@@ -269,6 +269,22 @@ pub async fn active_threads(db: &PgPool, guild_id: i64) -> sqlx::Result<Vec<Chan
 }
 
 /// Returns `None` when the user is not a member of the guild.
+/// Members whose roles grant any of `bits` (pass ADMINISTRATOR along with the
+/// permission you need), plus the owner. Members who haven't passed member
+/// verification are left out, as their permissions are masked. One query, so
+/// it is cheap even for large guilds.
+pub async fn members_with_any(db: &PgPool, guild_id: i64, bits: u64) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar(
+        "SELECT m.user_id FROM members m JOIN guilds g ON g.id = m.guild_id
+         WHERE m.guild_id = $1 AND (m.user_id = g.owner_id OR (NOT m.pending AND EXISTS (
+            SELECT 1 FROM roles r WHERE r.guild_id = $1 AND (r.id = $1 OR r.id = ANY(m.roles)) AND (r.permissions & $2) <> 0)))",
+    )
+    .bind(guild_id)
+    .bind(bits as i64)
+    .fetch_all(db)
+    .await
+}
+
 pub async fn perm_context(db: &PgPool, guild_id: i64, user_id: i64) -> sqlx::Result<Option<PermContext>> {
     let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM guilds WHERE id = $1")
         .bind(guild_id)

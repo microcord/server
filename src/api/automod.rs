@@ -86,7 +86,7 @@ fn check_metadata(trigger: i64, m: Option<&Value>) -> ApiResult<Value> {
             out["keyword_filter"] = json!(strings(m.and_then(|m| m.get("keyword_filter")), "trigger_metadata.keyword_filter", 1000, 60)?);
             let patterns = strings(m.and_then(|m| m.get("regex_patterns")), "trigger_metadata.regex_patterns", 10, 260)?;
             for p in &patterns {
-                if regex_automata::meta::Regex::new(&format!("(?i){p}")).is_err() {
+                if compiled(p).is_none() {
                     return Err(bad("trigger_metadata.regex_patterns", "Invalid regex pattern"));
                 }
             }
@@ -255,9 +255,9 @@ async fn remove(AxState(state): AxState<State>, Auth(me): Auth, Path((gid, rid))
     Ok(no_content())
 }
 
-/// Quarantining members takes Moderate Members as well as Manage Server.
+/// Timeout and quarantine actions take Moderate Members as well as Manage Server.
 async fn quarantine_allowed(state: &State, gid: i64, me: i64, d: &Value) -> ApiResult<()> {
-    if d["actions"].as_array().is_some_and(|a| a.iter().any(|x| x["type"] == 4)) {
+    if d["actions"].as_array().is_some_and(|a| a.iter().any(|x| x["type"] == 3 || x["type"] == 4)) {
         let (_, ctx) = guild_access(state, &gid.to_string(), me).await?;
         if !ctx.has(perm::MODERATE_MEMBERS) {
             return Err(ApiError::missing_permissions());
@@ -268,15 +268,7 @@ async fn quarantine_allowed(state: &State, gid: i64, me: i64, d: &Value) -> ApiR
 
 /// Rule events only go to people who can see the rules.
 async fn dispatch_managers(state: &State, gid: i64, name: &str, v: Value) -> ApiResult<()> {
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT user_id FROM members WHERE guild_id = $1").bind(gid).fetch_all(&state.db).await?;
-    let mut to = vec![];
-    for u in ids {
-        if let Ok((_, ctx)) = guild_access(state, &gid.to_string(), u).await {
-            if ctx.has(perm::MANAGE_GUILD) {
-                to.push(u);
-            }
-        }
-    }
+    let to = crate::db::members_with_any(&state.db, gid, perm::MANAGE_GUILD | perm::ADMINISTRATOR).await?;
     if !to.is_empty() {
         state.dispatch(Target::Users(to), name, v);
     }
@@ -332,6 +324,30 @@ fn find_keyword(text: &str, keyword: &str) -> Option<String> {
     None
 }
 
+/// A rule's regex pattern, compiled once and shared. Patterns that would build
+/// an oversized automaton are refused, so a rule can't make every message slow.
+fn compiled(pattern: &str) -> Option<std::sync::Arc<regex_automata::meta::Regex>> {
+    use dashmap::DashMap;
+    use regex_automata::meta::Regex;
+    use std::sync::{Arc, OnceLock};
+    static CACHE: OnceLock<DashMap<String, Option<Arc<Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(DashMap::new);
+    if let Some(hit) = cache.get(pattern) {
+        return hit.clone();
+    }
+    let re = Regex::builder()
+        .configure(Regex::config().nfa_size_limit(Some(1 << 20)).onepass_size_limit(Some(1 << 20)).hybrid_cache_capacity(1 << 21))
+        .syntax(regex_automata::util::syntax::Config::new().case_insensitive(true).nest_limit(32))
+        .build(pattern)
+        .ok()
+        .map(Arc::new);
+    if cache.len() >= 10_000 {
+        cache.clear();
+    }
+    cache.insert(pattern.to_string(), re.clone());
+    re
+}
+
 /// The first keyword or pattern of a keyword-style rule that matches some
 /// text, with the matched text.
 fn keyword_match(m: &Value, text: &str) -> Option<(String, String)> {
@@ -344,7 +360,7 @@ fn keyword_match(m: &Value, text: &str) -> Option<(String, String)> {
         }
     }
     for p in m["regex_patterns"].as_array().into_iter().flatten().filter_map(|k| k.as_str()) {
-        let Ok(re) = regex_automata::meta::Regex::new(&format!("(?i){p}")) else { continue };
+        let Some(re) = compiled(p) else { continue };
         if let Some(hit) = re.find(text) {
             let word = text[hit.range()].to_string();
             if !allowed(&word) {
@@ -893,7 +909,17 @@ async fn clear_mention_raid(AxState(state): AxState<State>, Auth(me): Auth, Path
 
 #[cfg(test)]
 mod tests {
-    use super::find_keyword;
+    use super::{compiled, find_keyword};
+
+    #[test]
+    fn regex_rules_are_compiled_once_and_bounded() {
+        let a = compiled("bad+word").unwrap();
+        let b = compiled("bad+word").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert!(a.is_match("BADDDword"));
+        assert!(compiled("(\\w{100}){100}").is_none(), "a pattern this large is refused");
+        assert!(compiled("(").is_none());
+    }
 
     #[test]
     fn wildcards_follow_discord() {
