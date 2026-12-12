@@ -290,6 +290,7 @@ pub fn router(state: State) -> Router {
         app = app.nest(&format!("/api/v{v}"), routes());
     }
     app = app.nest("/api", routes());
+    app = app.route("/.well-known/spacebar", axum::routing::get(misc::well_known_spacebar));
 
     let cors = {
         let any_origin = cfg.cors_origins.iter().any(|o| o == "*");

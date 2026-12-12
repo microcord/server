@@ -1,4 +1,4 @@
-//! Every role on one port: requests under `/api` go to the API, WebSocket
+//! Every role on one port: requests under `/api` and `/.well-known` go to the API, WebSocket
 //! upgrades to the gateway or the voice server, everything else to the CDN.
 //!
 //! Gateway and voice both connect to `/`; the query tells them apart. Gateway
@@ -25,7 +25,7 @@ pub fn router(api: Router, gateway: Option<Router>, cdn: Option<Router>, voice: 
 
 fn pick(req: &Request<Body>, api: &Router, gateway: Option<&Router>, cdn: Option<&Router>, voice: Option<&Router>) -> Option<Router> {
     let path = req.uri().path();
-    if path == "/api" || path.starts_with("/api/") {
+    if path == "/api" || path.starts_with("/api/") || path.starts_with("/.well-known/") {
         return Some(api.clone());
     }
     let upgrade = req.headers().get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
@@ -57,5 +57,23 @@ mod tests {
         assert!(super::is_gateway(""));
         assert!(!super::is_gateway("v=8"));
         assert!(!super::is_gateway("v=4"));
+    }
+
+    #[tokio::test]
+    async fn well_known_goes_to_the_api_not_the_cdn() {
+        use axum::body::Body;
+        use axum::extract::Request;
+        use axum::routing::get;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let api = Router::new().fallback(get(|| async { "api" }));
+        let cdn = Router::new().fallback(get(|| async { "cdn" }));
+        let app = super::router(api, None, Some(cdn), None);
+        for (path, want) in [("/.well-known/spacebar", "api"), ("/api/v9/gateway", "api"), ("/avatars/1/a.png", "cdn")] {
+            let res = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+            let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            assert_eq!(body, want, "{path}");
+        }
     }
 }

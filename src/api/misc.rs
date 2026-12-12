@@ -19,6 +19,7 @@ pub fn routes() -> Router<State> {
         .route("/gateway", get(gateway))
         .route("/gateway/bot", get(gateway_bot))
         .route("/instance", get(instance))
+        .route("/policies/instance/domains", get(instance_domains))
         .route("/users/@me/relationships", get(list_relationships).post(send_request).delete(bulk_remove))
         .route("/users/@me/relationships/bulk", post(bulk_add))
         .route("/users/@me/relationships/{user_id}", put(put_relationship).delete(delete_relationship).patch(patch_relationship))
@@ -76,7 +77,7 @@ async fn instance(AxState(state): AxState<State>) -> Json<Value> {
     Json(json!({
         "name": c.instance.name,
         "description": c.instance.description,
-        "api_endpoint": format!("{}/api", c.api.public_url.trim_end_matches('/')),
+        "api_endpoint": api_root(&state),
         "gateway": c.gateway.public_url,
         "remote_auth": format!("{}/remote-auth", c.gateway.public_url.trim_end_matches('/')),
         "cdn": c.cdn.public_url,
@@ -84,6 +85,27 @@ async fn instance(AxState(state): AxState<State>) -> Json<Value> {
         "default_api_version": c.api.default_version,
         "registration": c.registration.mode,
     }))
+}
+
+/// Where the API, CDN and gateway live, in Spacebar's shape, so clients that discover an
+/// instance from its address alone (Spacebar clients, microcord) can find them.
+async fn instance_domains(AxState(state): AxState<State>) -> Json<Value> {
+    let c = &state.cfg;
+    Json(json!({
+        "cdn": c.cdn.public_url.trim_end_matches('/'),
+        "gateway": c.gateway.public_url.trim_end_matches('/'),
+        "apiEndpoint": api_root(&state),
+        "defaultApiVersion": c.api.default_version.to_string(),
+    }))
+}
+
+/// `GET /.well-known/spacebar` at the instance's origin: names the API root, without a version.
+pub async fn well_known_spacebar(AxState(state): AxState<State>) -> Json<Value> {
+    Json(json!({ "api": api_root(&state) }))
+}
+
+fn api_root(state: &State) -> String {
+    format!("{}/api", state.cfg.api.public_url.trim_end_matches('/'))
 }
 
 async fn country_code(AxState(state): AxState<State>) -> Json<Value> {

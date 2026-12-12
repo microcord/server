@@ -282,6 +282,45 @@ impl Gw {
 const MODERN_CAPS: u64 = 1734653;
 
 #[tokio::test]
+async fn instance_discovery_from_the_address_alone() {
+    let Some(s) = server().await else { return };
+    let get = |url: String| {
+        let http = s.http.clone();
+        async move {
+            let res = http.get(&url).send().await.unwrap();
+            let status = res.status();
+            (status, res.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+
+    // The client's discovery, step by step: the well-known document names the API root,
+    // and the API root's domains policy names the CDN and the gateway.
+    let (st, wk) = get(format!("{}/.well-known/spacebar", s.api)).await;
+    assert_eq!(st, 200, "{wk}");
+    let api_root = wk["api"].as_str().unwrap().to_string();
+    assert_eq!(api_root, format!("{}/api", s.api));
+    let (st, d) = get(format!("{api_root}/policies/instance/domains")).await;
+    assert_eq!(st, 200, "{d}");
+    assert_eq!(d["cdn"], s.cdn.as_str());
+    assert_eq!(d["gateway"], s.gw.as_str());
+    assert_eq!(d["apiEndpoint"], api_root.as_str());
+    assert_eq!(d["defaultApiVersion"], "9");
+
+    // Versioned prefixes answer the same, and need no token.
+    for v in ["v9", "v10"] {
+        let (st, dv) = get(format!("{}/api/{v}/policies/instance/domains", s.api)).await;
+        assert_eq!((st, &dv), (StatusCode::OK, &d));
+    }
+
+    // The older instance document is unchanged.
+    let (st, i) = get(format!("{}/api/v9/instance", s.api)).await;
+    assert_eq!(st, 200);
+    assert_eq!(i["api_endpoint"], api_root.as_str());
+    assert_eq!(i["cdn"], s.cdn.as_str());
+    assert_eq!(i["gateway"], s.gw.as_str());
+}
+
+#[tokio::test]
 async fn auth_errors_look_like_discord() {
     let Some(s) = server().await else { return };
     let (t, _) = s.user("errs").await;
