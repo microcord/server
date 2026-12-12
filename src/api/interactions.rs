@@ -744,10 +744,14 @@ async fn post_signed(state: &State, a: &AppRow, url: &str, payload: &Value, corr
         .await
         .map_err(|e| format!("Request failed: {}", e.without_url()))?;
     let status = res.status().as_u16();
-    let text = res.bytes().await.map_err(|e| e.to_string())?;
+    let text = crate::unfurl::read_capped(res, MAX_RESPONSE_BYTES).await.ok_or("The response was too large")?;
     let v = serde_json::from_slice(&text).unwrap_or(Value::Null);
     Ok((status, v))
 }
+
+/// The most an interactions endpoint may send back. Responses are JSON
+/// messages, so this is far above anything legitimate.
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// Like Discord: the endpoint must answer a signed PING with a PONG and turn away a bad signature.
 pub async fn verify_endpoint(state: &State, a: &AppRow, url: &str) -> Result<(), String> {

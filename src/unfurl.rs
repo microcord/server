@@ -134,6 +134,23 @@ pub fn outbound_client(allow_private: bool, timeout_ms: u64) -> reqwest::Client 
         .expect("http client")
 }
 
+/// Reads a response body, counting bytes after any decompression, and gives
+/// up once it passes `max`. Keeps a hostile server from sending a huge or
+/// highly compressed body into memory.
+pub async fn read_capped(mut res: reqwest::Response, max: usize) -> Option<Vec<u8>> {
+    if res.content_length().is_some_and(|l| l as usize > max) {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.ok()? {
+        if body.len() + chunk.len() > max {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
 /// URLs in message content that Discord would preview: http(s) links not
 /// wrapped in `<...>`, with trailing punctuation trimmed. Deduplicated.
 pub fn extract_urls(content: &str, max: usize) -> Vec<String> {
@@ -171,13 +188,16 @@ pub fn extract_urls(content: &str, max: usize) -> Vec<String> {
     out
 }
 
+const MAX_META_TAGS: usize = 256;
+
 /// Pulls `<meta>` properties and `<title>` out of an HTML head. Not a full
 /// parser, but tolerant of attribute order, quoting and case.
 fn meta_tags(html: &str) -> (Map<String, Value>, Option<String>) {
     let lower = html.to_ascii_lowercase();
     let mut meta = Map::new();
+    let head_end = lower.find("</head").unwrap_or(lower.len());
     let mut pos = 0;
-    while let Some(i) = lower[pos..].find("<meta") {
+    while let Some(i) = lower[pos..head_end].find("<meta") {
         let start = pos + i;
         let end = lower[start..].find('>').map(|e| start + e).unwrap_or(lower.len());
         let attrs = parse_attrs(&html[start + 5..end]);
@@ -185,8 +205,8 @@ fn meta_tags(html: &str) -> (Map<String, Value>, Option<String>) {
         if let (Some(k), Some(v)) = (key, attrs.get("content")) {
             meta.entry(k).or_insert_with(|| Value::String(html_unescape(v)));
         }
-        pos = end;
-        if lower[pos..].starts_with("></head") || lower[..pos].contains("</head>") {
+        pos = end.min(head_end);
+        if meta.len() >= MAX_META_TAGS {
             break;
         }
     }
@@ -523,6 +543,63 @@ pub fn spawn(state: &State, target: Target, guild_id: Option<i64>, channel_id: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves one canned HTTP response per connection.
+    async fn serve(body: Vec<u8>, chunked: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let head = if chunked {
+                        "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".to_string()
+                    } else {
+                        format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len())
+                    };
+                    let _ = s.write_all(head.as_bytes()).await;
+                    if chunked {
+                        for part in body.chunks(8192) {
+                            let _ = s.write_all(format!("{:x}\r\n", part.len()).as_bytes()).await;
+                            let _ = s.write_all(part).await;
+                            let _ = s.write_all(b"\r\n").await;
+                        }
+                        let _ = s.write_all(b"0\r\n\r\n").await;
+                    } else {
+                        let _ = s.write_all(&body).await;
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn response_bodies_are_capped() {
+        let client = outbound_client(true, 5000);
+        for chunked in [false, true] {
+            let big = serve(vec![b' '; 300 * 1024], chunked).await;
+            assert!(read_capped(client.get(&big).send().await.unwrap(), 64 * 1024).await.is_none(), "chunked={chunked}");
+            let small = serve(b"{\"type\":1}".to_vec(), chunked).await;
+            assert_eq!(read_capped(client.get(&small).send().await.unwrap(), 64 * 1024).await.unwrap(), b"{\"type\":1}");
+        }
+    }
+
+    #[test]
+    fn meta_tags_stop_at_the_head() {
+        let mut html = String::from("<html><head><meta property=\"og:title\" content=\"Hi\">");
+        for i in 0..2000 {
+            html.push_str(&format!("<meta name=\"k{i}\" content=\"v\">"));
+        }
+        html.push_str("</head><body><meta property=\"og:description\" content=\"late\"></body>");
+        let (meta, _) = meta_tags(&html);
+        assert_eq!(meta["og:title"], "Hi");
+        assert!(meta.len() <= MAX_META_TAGS);
+        assert!(!meta.contains_key("og:description"));
+    }
 
     #[test]
     fn finds_urls() {

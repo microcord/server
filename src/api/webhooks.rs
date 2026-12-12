@@ -453,8 +453,13 @@ async fn avatar_override(state: &State, h: &WebhookRow, url: &str) -> Option<Str
             return Some(hit.1.clone());
         }
     }
+    // Each new picture is fetched and stored, so a webhook token can't be used
+    // to fill storage or to make the server fetch URLs without end.
+    if state.ratelimit.check("webhook_avatar_url", &h.id.to_string(), 30, Duration::from_secs(3600)).await.is_err() {
+        return None;
+    }
     let unfurler = state.unfurler.clone()?;
-    let (ctype, data) = unfurler.fetch_media(url, state.cfg.limits.image_max_bytes).await?;
+    let (ctype, data) = unfurler.fetch_media(url, state.cfg.limits.image_max_bytes.min(2 * 1024 * 1024)).await?;
     if !ctype.starts_with("image/") {
         return None;
     }
