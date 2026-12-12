@@ -1,5 +1,4 @@
-//! Message reactions. Unicode emoji only until custom emojis arrive with the rest
-//! of stage 2; a custom emoji answers Unknown Emoji.
+//! Message reactions, with unicode or custom emojis.
 
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::StatusCode;
@@ -50,9 +49,10 @@ fn parse_emoji(raw: &str) -> ApiResult<Emoji> {
     if raw.is_empty() || raw.chars().count() > 32 {
         return Err(unknown_emoji());
     }
-    if raw.contains(':') {
-        // name:id is a custom emoji; none exist yet.
-        return Err(unknown_emoji());
+    if let Some((name, id)) = raw.split_once(':') {
+        // name:id is a custom emoji. Whether it exists is checked when adding.
+        let id: i64 = id.parse().map_err(|_| unknown_emoji())?;
+        return Ok(Emoji { key: id.to_string(), id: Some(id), name: name.to_string() });
     }
     // A unicode emoji: no letters or digits on their own.
     if raw.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -81,8 +81,19 @@ fn event(a: &Access, mid: i64, e: &Emoji) -> Value {
 }
 
 async fn add(state: State, me: i64, channel_id: String, message_id: String, emoji: String) -> ApiResult<Response> {
-    let e = parse_emoji(&emoji)?;
+    let mut e = parse_emoji(&emoji)?;
     let (a, mid, author) = load(&state, me, &channel_id, &message_id).await?;
+    if let Some(id) = e.id {
+        let row = super::emojis::emoji(&state.db, id).await?.ok_or_else(unknown_emoji)?;
+        if a.ch.guild_id != Some(row.guild_id) {
+            // An emoji from another guild: the user must be in it and allowed external emojis.
+            a.require(perm::USE_EXTERNAL_EMOJIS)?;
+            if crate::db::member(&state.db, row.guild_id, me).await?.is_none() {
+                return Err(unknown_emoji());
+            }
+        }
+        e.name = row.name;
+    }
     let existing: (i64, bool) = sqlx::query_as("SELECT count(DISTINCT emoji_key), bool_or(emoji_key = $2) FROM reactions WHERE message_id = $1")
         .bind(mid)
         .bind(&e.key)
@@ -238,7 +249,8 @@ mod tests {
         assert_eq!(parse_emoji("👍").unwrap().name, "👍");
         assert_eq!(parse_emoji("🏳️‍🌈").unwrap().key, "🏳️‍🌈");
         assert!(parse_emoji("abc").is_err());
-        assert!(parse_emoji("blob:123").is_err());
+        assert_eq!(parse_emoji("blob:123").unwrap().key, "123");
+        assert!(parse_emoji("blob:abc").is_err());
         assert!(parse_emoji("").is_err());
     }
 }

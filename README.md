@@ -8,8 +8,9 @@ The API reference used throughout is Discord Userdoccers.
 permissions, members, bans, invites, messages, replies, mentions, pins, typing, read
 states, DMs and group DMs, friends and blocks, presence, the lazy member list, RESUME, and
 JSON/ETF with zlib-stream or zstd-stream compression. From stage 2: avatars, banners,
-guild and group DM icons, attachments (both the upload-slot flow and multipart), and
-unicode reactions. Custom emojis, stickers and embeds are next; voice is stage 5.
+guild and group DM icons, attachments (both the upload-slot flow and multipart), custom
+emojis, and reactions. Stickers, link embeds and per-guild member avatars are next; voice
+is stage 5.
 
 ## Run it
 
@@ -78,7 +79,7 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 ## Roadmap
 
 1. Text MVP (this)
-2. Avatars, icons, attachments and reactions (done); custom emojis, stickers, embeds, member avatars
+2. Avatars, icons, attachments, reactions and custom emojis (done); stickers, link embeds, member avatars
 3. Threads, forums, webhooks, audit log, search, scheduled events
 4. Shared event bus and horizontal scaling, Redis-backed rate limits
 5. Voice and video

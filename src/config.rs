@@ -250,6 +250,10 @@ pub struct LimitsConfig {
     pub attachment_max_bytes: usize,
     /// Most attachments on one message.
     pub attachments_per_message: usize,
+    /// Largest emoji image, in bytes.
+    pub emoji_max_bytes: usize,
+    /// Most static emojis per guild (and, separately, most animated ones).
+    pub emojis_per_guild: i64,
 }
 
 impl Default for LimitsConfig {
@@ -268,6 +272,8 @@ impl Default for LimitsConfig {
             image_max_bytes: 10 * 1024 * 1024,
             attachment_max_bytes: 25 * 1024 * 1024,
             attachments_per_message: 10,
+            emoji_max_bytes: 256 * 1024,
+            emojis_per_guild: 50,
         }
     }
 }

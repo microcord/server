@@ -53,6 +53,7 @@ async fn guild_update_payload(state: &State, gid: i64) -> ApiResult<Value> {
     let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
     let roles = crate::db::roles(&state.db, gid).await?;
     let mut v = g.rest_json(&roles, &state.cfg.features.guild_features);
+    v["emojis"] = super::emojis::guild_emojis_json(&state.db, gid).await?;
     v["guild_id"] = json!(gid.to_string());
     Ok(v)
 }
@@ -152,6 +153,7 @@ async fn get_guild(
     let (g, _ctx) = guild_access(&state, &guild_id, me.id).await?;
     let roles = crate::db::roles(&state.db, g.id).await?;
     let mut v = g.rest_json(&roles, &state.cfg.features.guild_features);
+    v["emojis"] = super::emojis::guild_emojis_json(&state.db, g.id).await?;
     if q.with_counts.as_deref() == Some("true") {
         let count = crate::db::member_count(&state.db, g.id).await?;
         v["approximate_member_count"] = json!(count);

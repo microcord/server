@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod channels;
+pub mod emojis;
 pub mod guilds;
 pub mod invites;
 pub mod misc;
@@ -72,6 +73,7 @@ fn routes() -> Router<State> {
         .merge(invites::routes())
         .merge(misc::routes())
         .merge(reactions::routes())
+        .merge(emojis::routes())
 }
 
 pub fn router(state: State) -> Router {

@@ -13,6 +13,7 @@ pub fn router(state: State) -> Router {
     Router::new()
         .route("/embed/avatars/{file}", get(default_avatar))
         .route("/{kind}/{id}/{file}", get(image))
+        .route("/emojis/{file}", get(emoji_image))
         .route("/attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/ephemeral-attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/_upload/{token}", axum::routing::put(crate::api::uploads::receive))
@@ -51,6 +52,14 @@ async fn image(AxState(state): AxState<State>, Path((kind, id, file)): Path<(Str
         return not_found();
     }
     match state.storage.get(&format!("{kind}/{id}/{hash}")).await {
+        Ok(Some(d)) => serve(d),
+        _ => not_found(),
+    }
+}
+
+async fn emoji_image(AxState(state): AxState<State>, Path(file): Path<String>) -> Response {
+    let Ok(id) = file.split('.').next().unwrap_or("").parse::<u64>() else { return not_found() };
+    match state.storage.get(&format!("emojis/{id}")).await {
         Ok(Some(d)) => serve(d),
         _ => not_found(),
     }

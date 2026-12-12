@@ -80,6 +80,8 @@ invite_max_age_secs = 604800
 image_max_bytes = 10485760             # avatars, icons, banners
 attachment_max_bytes = 26214400        # each attachment
 attachments_per_message = 10
+emoji_max_bytes = 262144               # each custom emoji image
+emojis_per_guild = 50                  # static, and separately animated
 
 [rate_limits]
 enabled = true

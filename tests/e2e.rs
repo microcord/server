@@ -637,3 +637,56 @@ async fn reactions_flow() {
     let (_, got) = s.get(&format!("/channels/{ch}/messages/{mid}"), &a).await;
     assert!(got.get("reactions").is_none());
 }
+
+#[tokio::test]
+async fn custom_emojis() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("emo_owner").await;
+    let (b, _) = s.user("emo_member").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+
+    let uri = format!("data:image/png;base64,{PNG_1X1}");
+    let (st, e) = s.post(&format!("/guilds/{gid}/emojis"), &a, json!({"name": "dot", "image": uri})).await;
+    assert_eq!(st, 200, "{e}");
+    let eid = e["id"].as_str().unwrap().to_string();
+    assert_eq!(e["user"]["username"].as_str().unwrap().starts_with("emo_owner"), true);
+    let upd = gb.wait("GUILD_EMOJIS_UPDATE").await;
+    assert_eq!(upd["emojis"][0]["name"], "dot");
+    assert_eq!(s.http.get(format!("{}/emojis/{eid}.webp?size=48", s.cdn)).send().await.unwrap().status(), 200);
+    let (st, bad) = s.post(&format!("/guilds/{gid}/emojis"), &a, json!({"name": "no spaces", "image": uri})).await;
+    assert_eq!(st, 400, "{bad}");
+    // Members may add their own (CREATE_GUILD_EXPRESSIONS is in @everyone's defaults)
+    // but not edit or delete other people's.
+    let (st, mine) = s.post(&format!("/guilds/{gid}/emojis"), &b, json!({"name": "bdot", "image": uri})).await;
+    assert_eq!(st, 200, "{mine}");
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/guilds/{gid}/emojis/{eid}"), Some(&b), None).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/guilds/{gid}/emojis/{}", mine["id"].as_str().unwrap()), Some(&b), None).await;
+    assert_eq!(st, 204);
+
+    // New sessions see it in READY.
+    let mut gb2 = Gw::connect(&s, "v=9").await;
+    let ready = gb2.identify(&b, 0).await;
+    let g = ready["guilds"].as_array().unwrap().iter().find(|g| g["id"] == gid).unwrap().clone();
+    assert_eq!(g["emojis"][0]["id"], eid);
+
+    // React with it.
+    let (_, m) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "nice"})).await;
+    let mid = m["id"].as_str().unwrap();
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/channels/{ch}/messages/{mid}/reactions/dot:{eid}/@me"), Some(&b), None).await;
+    assert_eq!(st, 204);
+    let ev = gb.wait("MESSAGE_REACTION_ADD").await;
+    assert_eq!(ev["emoji"], json!({"id": eid, "name": "dot"}));
+    let (_, got) = s.get(&format!("/channels/{ch}/messages/{mid}"), &a).await;
+    assert_eq!(got["reactions"][0]["emoji"]["id"], eid);
+
+    let (st, e2) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/emojis/{eid}"), Some(&a), Some(json!({"name": "dotty"}))).await;
+    assert_eq!((st, e2["name"].clone()), (StatusCode::OK, json!("dotty")));
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/guilds/{gid}/emojis/{eid}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (_, list) = s.get(&format!("/guilds/{gid}/emojis"), &b).await;
+    assert_eq!(list, json!([]));
+}
