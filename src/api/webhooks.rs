@@ -145,7 +145,7 @@ async fn service_execute(
         }
         _ => return Err(unknown_service()),
     };
-    let payload: Execute = serde_json::from_value(body).map_err(|e| ApiError::coded(axum::http::StatusCode::BAD_REQUEST, 50109, format!("The request body contains invalid JSON. ({e})")))?;
+    let payload: Execute = crate::error::from_value(body)?;
     execute(AxState(state), Path((id, token)), Query(q), super::uploads::MessageBody { payload, files: vec![] }).await
 }
 

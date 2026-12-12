@@ -228,7 +228,7 @@ async fn delete_rp_asset(AxState(state): AxState<State>, Auth(me): Auth, Path((a
     let id = parse_id("asset_id", &asset_id)?;
     let r = sqlx::query("DELETE FROM application_assets WHERE id = $1 AND application_id = $2 AND kind = 0").bind(id).bind(a.id).execute(&state.db).await?;
     if r.rows_affected() == 0 {
-        return Err(ApiError::coded(StatusCode::NOT_FOUND, 10049, "Unknown Asset"));
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, 10021, "Unknown Asset"));
     }
     let _ = state.storage.delete(&format!("app-assets/{}/{id}", a.id)).await;
     Ok(no_content())
@@ -350,7 +350,7 @@ async fn create_asset(AxState(state): AxState<State>, Auth(me): Auth, Path(appli
 }
 
 fn unknown_asset() -> ApiError {
-    ApiError::coded(StatusCode::NOT_FOUND, 10049, "Unknown Asset")
+    ApiError::coded(StatusCode::NOT_FOUND, 10021, "Unknown Asset")
 }
 
 async fn patch_asset(AxState(state): AxState<State>, Auth(me): Auth, Path((application_id, key)): Path<(String, String)>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {

@@ -109,7 +109,7 @@ async fn create(AxState(state): AxState<State>, Auth(me): Auth, AuditReason(reas
     if !ctx.has(perm::CREATE_GUILD_EXPRESSIONS) && !ctx.has(perm::MANAGE_GUILD_EXPRESSIONS) {
         return Err(ApiError::missing_permissions());
     }
-    let bad = |e: axum::extract::multipart::MultipartError| ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("Invalid form body ({e})"));
+    let bad = |e: axum::extract::multipart::MultipartError| ApiError::multipart(e);
     let (mut name, mut description, mut tags, mut file) = (String::new(), None, String::new(), None);
     let max = state.cfg.limits.sticker_max_bytes;
     while let Some(mut f) = mp.next_field().await.map_err(bad)? {

@@ -30,7 +30,7 @@ pub fn routes() -> Router<State> {
         .route("/channels/{channel_id}/messages/{message_id}/threads", post(from_message))
         .route("/channels/{channel_id}/threads", post(create))
         .route("/channels/{channel_id}/thread-members", get(list_members))
-        .route("/channels/{channel_id}/thread-members/{user_id}", put(add_member).delete(remove_member).get(get_member))
+        .route("/channels/{channel_id}/thread-members/{user_id}", put(add_member).post(add_member).delete(remove_member).get(get_member))
         .route("/guilds/{guild_id}/threads/active", get(active))
         .route("/channels/{channel_id}/threads/active", get(active_in_channel))
         .route("/channels/{channel_id}/threads/archived/public", get(archived_public))

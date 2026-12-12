@@ -33,6 +33,7 @@ pub fn routes() -> Router<State> {
         .route("/users/@me/mfa/webauthn/credentials/{id}", patch(rename_key).delete(delete_key))
         .route("/auth/verify/view-backup-codes-challenge", post(backup_challenge))
         .route("/users/@me/mfa/codes-verification", post(backup_codes))
+        .route("/users/@me/mfa/codes", post(legacy_backup_codes))
         .route("/users/@me/disable", post(disable_account))
         .route("/users/@me/delete", post(delete_account))
 }
@@ -669,6 +670,32 @@ async fn backup_codes(AxState(state): AxState<State>, Auth(me): Auth, Json(body)
     // A nonce gets one try, so the mailed key can't be guessed.
     consume(&state, &body.nonce, t.expires).await?;
     if backup_key_mailbox(&state, &me).is_some() && body.key.as_deref().map(str::trim) != Some(backup_key(&state, me.id, t.expires).as_str()) {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 60011, "Invalid key"));
+    }
+    if body.regenerate {
+        new_backup_codes(&state, me.id, true).await?;
+    }
+    Ok(Json(json!({"backup_codes": backup_list(&state, me.id).await?})))
+}
+
+#[derive(Deserialize)]
+struct LegacyCodesBody {
+    password: Option<String>,
+    #[serde(default)]
+    regenerate: bool,
+}
+
+/// The older backup-codes call that takes only the password. Where the server
+/// mails a key for viewing codes, that key is required, so this call is refused
+/// there and the client has to use the challenge flow.
+async fn legacy_backup_codes(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Json<LegacyCodesBody>) -> ApiResult<Json<Value>> {
+    if !me.mfa_enabled {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, 60002, "Two-factor is disabled"));
+    }
+    if !password_ok(&state, me.id, body.password).await? {
+        return Err(wrong_password());
+    }
+    if backup_key_mailbox(&state, &me).is_some() {
         return Err(ApiError::coded(StatusCode::BAD_REQUEST, 60011, "Invalid key"));
     }
     if body.regenerate {

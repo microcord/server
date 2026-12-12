@@ -3,7 +3,7 @@
 use axum::extract::{Path, State as AxState};
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,7 +16,8 @@ use crate::state::State;
 
 pub fn routes() -> Router<State> {
     Router::new()
-        .route("/stage-instances", post(create))
+        .route("/stage-instances", get(recommended).post(create))
+        .route("/stage-instances/extra", get(extra))
         .route("/stage-instances/{channel_id}", get(get_one).patch(modify).delete(remove))
 }
 
@@ -40,6 +41,47 @@ fn instance_json(r: &Row) -> Value {
 pub async fn guild_instances_json(db: &sqlx::PgPool, guild_id: i64) -> sqlx::Result<Vec<Value>> {
     let rows: Vec<Row> = sqlx::query_as(&format!("SELECT {COLS} FROM stage_instances WHERE guild_id = $1")).bind(guild_id).fetch_all(db).await?;
     Ok(rows.iter().map(instance_json).collect())
+}
+
+/// The stage discovery feed. Stages here are never listed publicly, so it's empty.
+async fn recommended(Auth(_me): Auth) -> Json<Value> {
+    Json(json!([]))
+}
+
+/// Running stages for the channels in `channel_ids` that the caller can see, in
+/// the discovery feed's shape (Get Stage Instances Extra).
+async fn extra(AxState(state): AxState<State>, Auth(me): Auth, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> ApiResult<Json<Value>> {
+    let mut ids = vec![];
+    for (k, v) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+        if k == "channel_ids" || k == "channel_ids[]" {
+            for part in v.split(',').filter(|p| !p.is_empty()) {
+                ids.push(parse_id("channel_ids", part)?);
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut out = vec![];
+    for cid in ids.into_iter().take(100) {
+        let Ok(a) = channel_access(&state, &cid.to_string(), me.id).await else { continue };
+        let Some(gid) = a.ch.guild_id else { continue };
+        let row: Option<Row> = sqlx::query_as(&format!("SELECT {COLS} FROM stage_instances WHERE channel_id = $1")).bind(cid).fetch_optional(&state.db).await?;
+        let Some(row) = row else { continue };
+        let Some(g) = crate::db::guild(&state.db, gid).await? else { continue };
+        let speakers: Vec<i64> =
+            sqlx::query_scalar("SELECT user_id FROM voice_states WHERE channel_id = $1 AND NOT suppress ORDER BY user_id LIMIT 50").bind(cid).fetch_all(&state.db).await?;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM voice_states WHERE channel_id = $1").bind(cid).fetch_one(&state.db).await?;
+        out.push(json!({
+            "guild": {"id": gid.to_string(), "name": g.name, "icon": g.icon, "features": g.features},
+            "instance": instance_json(&row),
+            "speakers": speakers.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "sample_speaker_members": [],
+            "participant_count": count,
+            "source": 0,
+            "score": 0.0,
+        }));
+    }
+    Ok(Json(Value::Array(out)))
 }
 
 /// A stage moderator: may manage the channel, or mute or move people in it.

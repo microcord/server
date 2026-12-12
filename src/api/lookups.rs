@@ -285,6 +285,9 @@ async fn guild_if_member(state: &State, gid: i64, user_id: i64) -> ApiResult<Opt
 
 async fn mutual_friends(AxState(state): AxState<State>, Auth(me): Auth, Path(user_id): Path<String>) -> ApiResult<Json<Value>> {
     let uid = parse_id("user_id", &user_id)?;
+    if uid != me.id && crate::db::user(&state.db, uid).await?.is_none() {
+        return Err(ApiError::unknown_user());
+    }
     if me.bot || uid == me.id {
         return Ok(Json(json!([])));
     }

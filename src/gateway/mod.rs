@@ -66,13 +66,17 @@ pub mod op {
 
 pub mod close {
     pub const UNKNOWN_ERROR: u16 = 4000;
+    pub const UNKNOWN_OPCODE: u16 = 4001;
     pub const DECODE_ERROR: u16 = 4002;
     pub const NOT_AUTHENTICATED: u16 = 4003;
     pub const AUTHENTICATION_FAILED: u16 = 4004;
     pub const ALREADY_AUTHENTICATED: u16 = 4005;
+    pub const INVALID_SEQ: u16 = 4007;
     pub const RATE_LIMITED: u16 = 4008;
     pub const SESSION_TIMED_OUT: u16 = 4009;
+    pub const INVALID_SHARD: u16 = 4010;
     pub const INVALID_API_VERSION: u16 = 4012;
+    pub const INVALID_INTENTS: u16 = 4013;
 }
 
 /// Gateway-wide state: live sessions and presences.
@@ -535,6 +539,45 @@ struct Conn {
 
 type CloseErr = (u16, &'static str);
 
+/// The `client_info.client` Discord gives a session: mobile apps are "mobile",
+/// the desktop app "desktop", anything else "web".
+fn client_kind(props: &Value) -> &'static str {
+    let os = props.get("os").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    let browser = props.get("browser").and_then(|v| v.as_str()).unwrap_or("");
+    if matches!(os.as_str(), "android" | "ios") || browser.starts_with("Discord Android") || browser.starts_with("Discord iOS") {
+        "mobile"
+    } else if browser == "Discord Client" {
+        "desktop"
+    } else {
+        "web"
+    }
+}
+
+/// The highest opcode Discord's clients send; anything above it closes with 4001.
+const MAX_CLIENT_OPCODE: u64 = 50;
+
+/// Every intent bit Discord defines (bits 0 to 25); other bits close with 4013.
+const KNOWN_INTENTS: u64 = (1 << 26) - 1;
+
+/// Checks the optional `shard` and `intents` fields of an Identify the way
+/// Discord does: a bad shard pair closes with 4010, unknown intent bits with 4013.
+pub(crate) fn check_identify_fields(d: &Value) -> Result<(), CloseErr> {
+    if let Some(sh) = d.get("shard").filter(|v| !v.is_null()) {
+        let pair = sh.as_array().filter(|a| a.len() == 2).and_then(|a| Some((a[0].as_u64()?, a[1].as_u64()?)));
+        match pair {
+            Some((id, count)) if count > 0 && id < count => {}
+            _ => return Err((close::INVALID_SHARD, "Invalid shard.")),
+        }
+    }
+    if let Some(i) = d.get("intents").filter(|v| !v.is_null()) {
+        match i.as_u64() {
+            Some(bits) if bits & !KNOWN_INTENTS == 0 => {}
+            _ => return Err((close::INVALID_INTENTS, "Invalid intent(s).")),
+        }
+    }
+    Ok(())
+}
+
 impl Conn {
     fn session(&self) -> Result<&Arc<Session>, CloseErr> {
         self.session.as_ref().ok_or((close::NOT_AUTHENTICATED, "Not authenticated."))
@@ -649,8 +692,13 @@ impl Conn {
                     }
                 }
             }
+            op::DISPATCH | op::RECONNECT | op::INVALID_SESSION | op::HELLO | op::HEARTBEAT_ACK => {
+                // Opcodes only the server sends.
+                return Err((close::UNKNOWN_OPCODE, "Unknown opcode."));
+            }
+            n if n > MAX_CLIENT_OPCODE => return Err((close::UNKNOWN_OPCODE, "Unknown opcode.")),
             _ => {
-                // Unknown or unimplemented client opcodes are ignored rather than fatal.
+                // Discord client opcodes this server doesn't act on are ignored rather than fatal.
                 tracing::debug!(target: "dcb::compat", opcode, "unhandled gateway opcode");
             }
         }
@@ -661,6 +709,7 @@ impl Conn {
         if self.session.is_some() {
             return Err((close::ALREADY_AUTHENTICATED, "You're already authenticated."));
         }
+        check_identify_fields(&d)?;
         let token = d.get("token").and_then(|v| v.as_str()).unwrap_or_default();
         let p = d.get("properties");
         let prop = |k: &str| p.and_then(|p| p.get(k)).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(|s| s.chars().take(64).collect::<String>());
@@ -679,7 +728,7 @@ impl Conn {
         let activities = clean_activities(presence.get("activities"));
         let props = d.get("properties").cloned().unwrap_or(json!({}));
         let client_info = json!({
-            "client": if props.get("browser").and_then(|b| b.as_str()) == Some("Discord Client") { "desktop" } else { "web" },
+            "client": client_kind(&props),
             "os": props.get("os").and_then(|v| v.as_str()).unwrap_or("unknown").to_lowercase(),
             "version": 0,
         });
@@ -690,6 +739,7 @@ impl Conn {
         let bus_rx = self.state.bus.subscribe();
         sess.attach(self.conn_id, self.tx.clone()).await;
         sess.set_info(Some(client_info.clone()), &status, activities.clone());
+        let platform = presence::platform_of(&client_info);
         *sess.auth_hash.lock().unwrap() = auth_hash.clone();
         let built = ready::build(&self.state, &user, &session_id, caps, client_info, &status)
             .await
@@ -724,7 +774,7 @@ impl Conn {
                 sess.push("LOBBY_CREATE", l, cap).await;
             }
         }
-        self.state.gateway.presences.connect(user.id, &status, activities);
+        self.state.gateway.presences.connect_on(user.id, &status, activities, platform);
         cluster::publish_presence(&self.state, user.id);
         broadcast_presence(&self.state, &sess);
         sessions_replace(&self.state, user.id);
@@ -744,6 +794,10 @@ impl Conn {
         let sid = d.get("session_id").and_then(|v| v.as_str()).unwrap_or_default();
         let client_seq = d.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
         let user = crate::api::authenticate(&self.state, token).await.ok().flatten();
+        // Discord closes with 4004 when a resume carries a token that no longer works.
+        if user.is_none() {
+            return Err((close::AUTHENTICATION_FAILED, "Authentication failed."));
+        }
         if let Some(u) = &user {
             let limit = self.state.cfg.gateway.identifies_per_minute;
             if self.state.ratelimit.check("gateway_resume", &u.id.to_string(), limit, Duration::from_secs(60)).await.is_err() {
@@ -767,7 +821,11 @@ impl Conn {
         {
             let mut i = sess.inner.lock().await;
             let oldest = i.buffer.front().map(|b| b.seq).unwrap_or(i.seq + 1);
-            if client_seq > i.seq || client_seq + 1 < oldest {
+            if client_seq > i.seq {
+                // A sequence the server never sent: Discord closes with 4007.
+                return Err((close::INVALID_SEQ, "Invalid seq."));
+            }
+            if client_seq + 1 < oldest {
                 drop(i);
                 invalid(&self.tx);
                 return Ok(());
@@ -827,7 +885,9 @@ impl Conn {
             None => ("online".to_string(), json!([])),
         };
         sess.set_info(st.get("client_info").filter(|c| c.is_object()).cloned(), &status, activities.clone());
-        self.state.gateway.presences.connect(user_id, &status, activities);
+        let platform = sess.info.lock().unwrap().client_info.clone();
+        let platform = presence::platform_of(&platform);
+        self.state.gateway.presences.connect_on(user_id, &status, activities, platform);
         cluster::publish_presence(&self.state, user_id);
         tokio::spawn(pump(self.state.clone(), sess.clone(), bus_rx));
         let trace = json!({"_trace": [format!("[\"{}\",{{\"micros\":0}}]", self.state.cfg.instance.name)]});
@@ -954,7 +1014,9 @@ async fn pump(state: State, sess: Arc<Session>, mut rx: broadcast::Receiver<Even
         }
     }
     state.gateway.sessions.remove(&sess.id);
-    let changed = state.gateway.presences.disconnect(sess.user_id);
+    let platform = sess.info.lock().unwrap().client_info.clone();
+    let platform = presence::platform_of(&platform);
+    let changed = state.gateway.presences.disconnect_on(sess.user_id, platform);
     cluster::publish_presence(&state, sess.user_id);
     let handed_off = sess.handed_off.load(Ordering::SeqCst);
     if !handed_off {
@@ -1155,6 +1217,9 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
         debounce_reaction(state, sess, (*data).clone());
         return;
     }
+    if matches!(name, "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI") {
+        flush_reactions(state, sess, &data).await;
+    }
     // Don't echo a user's own presence back as a guild presence update.
     if !(name == "PRESENCE_UPDATE" && data["user"]["id"].as_str() == Some(&uid.to_string())) {
         sess.push(name, data, cap).await;
@@ -1279,32 +1344,46 @@ fn debounce_reaction(state: &State, sess: &Arc<Session>, d: Value) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(state.cfg.gateway.reaction_debounce_ms)).await;
         let Some(list) = sess.reactions.lock().unwrap().remove(&key) else { return };
-        let cap = state.cfg.gateway.resume_buffer;
-        if list.len() == 1 {
-            let one = list.into_iter().next().unwrap();
-            sess.push("MESSAGE_REACTION_ADD", one, cap).await;
-            return;
-        }
-        // One entry per emoji, with everyone who used it.
-        let mut groups: Vec<(Value, Vec<Value>)> = vec![];
-        for r in &list {
-            let emoji = json!({"id": r["emoji"]["id"], "name": r["emoji"]["name"]});
-            let user = r["user_id"].clone();
-            match groups.iter_mut().find(|(e, _)| *e == emoji) {
-                Some((_, users)) => users.push(user),
-                None => groups.push((emoji, vec![user])),
-            }
-        }
-        let mut v = json!({
-            "channel_id": key.0,
-            "message_id": key.1,
-            "reactions": groups.into_iter().map(|(emoji, users)| json!({"users": users, "emoji": emoji})).collect::<Vec<_>>(),
-        });
-        if let Some(g) = list[0].get("guild_id") {
-            v["guild_id"] = g.clone();
-        }
-        sess.push("MESSAGE_REACTION_ADD_MANY", v, cap).await;
+        send_held_reactions(&state, &sess, &key, list).await;
     });
+}
+
+/// Sends the reactions held back for one message now, so that a removal that
+/// follows can never reach the client before the add it undoes.
+async fn flush_reactions(state: &State, sess: &Arc<Session>, data: &Value) {
+    let key = (data["channel_id"].as_str().unwrap_or_default().to_string(), data["message_id"].as_str().unwrap_or_default().to_string());
+    let held = sess.reactions.lock().unwrap().remove(&key);
+    if let Some(list) = held {
+        send_held_reactions(state, sess, &key, list).await;
+    }
+}
+
+async fn send_held_reactions(state: &State, sess: &Arc<Session>, key: &(String, String), list: Vec<Value>) {
+    let cap = state.cfg.gateway.resume_buffer;
+    if list.len() == 1 {
+        let one = list.into_iter().next().unwrap();
+        sess.push("MESSAGE_REACTION_ADD", one, cap).await;
+        return;
+    }
+    // One entry per emoji, with everyone who used it.
+    let mut groups: Vec<(Value, Vec<Value>)> = vec![];
+    for r in &list {
+        let emoji = json!({"id": r["emoji"]["id"], "name": r["emoji"]["name"]});
+        let user = r["user_id"].clone();
+        match groups.iter_mut().find(|(e, _)| *e == emoji) {
+            Some((_, users)) => users.push(user),
+            None => groups.push((emoji, vec![user])),
+        }
+    }
+    let mut v = json!({
+        "channel_id": key.0,
+        "message_id": key.1,
+        "reactions": groups.into_iter().map(|(emoji, users)| json!({"users": users, "emoji": emoji})).collect::<Vec<_>>(),
+    });
+    if let Some(g) = list[0].get("guild_id") {
+        v["guild_id"] = g.clone();
+    }
+    sess.push("MESSAGE_REACTION_ADD_MANY", v, cap).await;
 }
 
 async fn chunk_from(
@@ -1416,6 +1495,25 @@ async fn request_members(state: &State, sess: &Session, d: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identify_fields_close_like_discord() {
+        assert!(check_identify_fields(&json!({})).is_ok());
+        assert!(check_identify_fields(&json!({"shard": [0, 1], "intents": 3276799})).is_ok());
+        assert_eq!(check_identify_fields(&json!({"shard": [2, 2]})).unwrap_err().0, close::INVALID_SHARD);
+        assert_eq!(check_identify_fields(&json!({"shard": [0, 0]})).unwrap_err().0, close::INVALID_SHARD);
+        assert_eq!(check_identify_fields(&json!({"shard": "x"})).unwrap_err().0, close::INVALID_SHARD);
+        assert_eq!(check_identify_fields(&json!({"intents": 1u64 << 30})).unwrap_err().0, close::INVALID_INTENTS);
+        assert_eq!(check_identify_fields(&json!({"intents": -1})).unwrap_err().0, close::INVALID_INTENTS);
+    }
+
+    #[test]
+    fn client_kinds() {
+        assert_eq!(client_kind(&json!({"os": "Android", "browser": "Discord Android"})), "mobile");
+        assert_eq!(client_kind(&json!({"os": "iOS"})), "mobile");
+        assert_eq!(client_kind(&json!({"os": "Windows", "browser": "Discord Client"})), "desktop");
+        assert_eq!(client_kind(&json!({"os": "Linux", "browser": "Chrome"})), "web");
+    }
 
     #[test]
     fn presences_are_trimmed() {

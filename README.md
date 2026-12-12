@@ -135,9 +135,10 @@ the settings that keep it safe and how to report a security problem.
 The default `bus.kind = "memory"` is for one process. For several, see "Run several
 processes" below.
 
-`api.stub_unknown_routes = true` answers routes dcb doesn't know with `200 {}` instead of
-a 404. The official app calls many store, analytics and experiment routes on start; with
-this on, it doesn't stop at one of those.
+Routes dcb doesn't know answer Discord's `404 {"message": "404: Not Found", "code": 0}`,
+and a missing channel, guild, message or user answers its own code (10003, 10004, ...).
+The old `api.stub_unknown_routes` setting is ignored: it answered unknown routes with
+`200 []`, which clients read as an empty result and which hid real misses.
 
 ## Point a client at it
 

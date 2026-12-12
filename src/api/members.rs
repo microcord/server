@@ -27,6 +27,7 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/members/{user_id}", get(get_member).patch(patch_member).put(add_guild_member).delete(kick_member))
         .route("/guilds/{guild_id}/members/{user_id}/roles/{role_id}", put(add_member_role).delete(remove_member_role))
         .route("/guilds/{guild_id}/bans", get(list_bans))
+        .route("/guilds/{guild_id}/bans/search", get(search_bans))
         .route("/guilds/{guild_id}/bans/{user_id}", get(get_ban).put(ban).delete(unban))
         .route("/guilds/{guild_id}/bulk-ban", post(bulk_ban))
         .route("/guilds/{guild_id}/bulk-ban/v2", post(bulk_ban_v2))
@@ -260,7 +261,7 @@ async fn patch_me_nick(
     if let Some(n) = b.get("nick") {
         body["nick"] = n.clone();
     }
-    let body: PatchMember = serde_json::from_value(body).map_err(|_| ApiError::field("nick", "BASE_TYPE_STRING", "Must be a string."))?;
+    let body: PatchMember = crate::error::from_value(body)?;
     let m = patch_member(state, auth, reason, Path((guild_id, "@me".to_string())), Json(body)).await?;
     Ok(Json(json!({ "nick": m.0.get("nick").cloned().unwrap_or(Value::Null) })))
 }
@@ -335,11 +336,12 @@ async fn add_guild_member(
 }
 
 /// PUT /guilds/{id}/members/@me: join a discoverable guild without an invite.
+/// Answers the guild, 201 on joining and 200 when already a member, as Discord does.
 async fn join_guild(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>) -> ApiResult<Response> {
     let gid = parse_id("guild_id", &guild_id)?;
     let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
     if crate::db::member(&state.db, gid, me.id).await?.is_some() {
-        return Ok(no_content());
+        return Ok((StatusCode::OK, Json(joined_guild_json(&state, &g, me.id).await?)).into_response());
     }
     if !g.features.iter().any(|f| f == "DISCOVERABLE") {
         return Err(ApiError::unknown_guild());
@@ -351,18 +353,22 @@ async fn join_guild(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_i
         return Err(ApiError::max_guilds(state.cfg.limits.guilds_per_user));
     }
     if !add_member(&state, gid, &me).await? {
-        return Ok(no_content());
+        return Ok((StatusCode::OK, Json(joined_guild_json(&state, &g, me.id).await?)).into_response());
     }
     super::invites::post_join_message(&state, gid, me.id).await?;
-    let roles = crate::db::roles(&state.db, gid).await?;
+    Ok((StatusCode::CREATED, Json(joined_guild_json(&state, &g, me.id).await?)).into_response())
+}
+
+async fn joined_guild_json(state: &State, g: &GuildRow, me: i64) -> ApiResult<Value> {
+    let roles = crate::db::roles(&state.db, g.id).await?;
     let mut v = g.rest_json(&roles, &state.cfg.features.guild_features);
-    v["emojis"] = super::emojis::guild_emojis_json(&state.db, gid).await?;
-    v["stickers"] = super::stickers::guild_stickers_json(&state.db, gid).await?;
-    let welcome = super::guild_pages::doc(&state, gid, "welcome-screen").await?;
+    v["emojis"] = super::emojis::guild_emojis_json(&state.db, g.id).await?;
+    v["stickers"] = super::stickers::guild_stickers_json(&state.db, g.id).await?;
+    let welcome = super::guild_pages::doc(state, g.id, "welcome-screen").await?;
     v["welcome_screen"] = welcome.unwrap_or(Value::Null);
-    let pending = crate::db::member(&state.db, gid, me.id).await?.map(|m| m.pending).unwrap_or(false);
+    let pending = crate::db::member(&state.db, g.id, me).await?.map(|m| m.pending).unwrap_or(false);
     v["show_verification_form"] = json!(pending);
-    Ok((StatusCode::CREATED, Json(v)).into_response())
+    Ok(v)
 }
 
 async fn change_member_role(state: &State, me: &UserRow, guild_id: &str, user_id: &str, role_id: &str, add: bool) -> ApiResult<Response> {
@@ -434,22 +440,89 @@ async fn kick_member(
     Ok(no_content())
 }
 
-async fn list_bans(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>) -> ApiResult<Json<Value>> {
+#[derive(Deserialize)]
+struct BanPage {
+    limit: Option<i64>,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+fn bans_json(state_users: &std::collections::HashMap<i64, UserRow>, rows: &[(i64, Option<String>)]) -> Value {
+    Value::Array(
+        rows.iter()
+            .map(|(id, reason)| json!({"reason": reason, "user": state_users.get(id).map(|u| u.public_json()).unwrap_or_else(|| deleted_user_json(*id))}))
+            .collect(),
+    )
+}
+
+/// The guild's bans by user id: `after` pages up, `before` pages down, and
+/// `limit` is 1 to 1000 (1000 when missing), as on Discord.
+async fn list_bans(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>, Query(q): Query<BanPage>) -> ApiResult<Json<Value>> {
     let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
     require(&ctx, perm::BAN_MEMBERS)?;
-    let rows: Vec<(i64, Option<String>)> = sqlx::query_as("SELECT user_id, reason FROM bans WHERE guild_id = $1 ORDER BY user_id LIMIT 1000")
-        .bind(g.id)
-        .fetch_all(&state.db)
-        .await?;
+    let limit = q.limit.unwrap_or(1000).clamp(1, 1000);
+    let before = q.before.as_deref().map(|v| parse_id("before", v)).transpose()?;
+    let after = q.after.as_deref().map(|v| parse_id("after", v)).transpose()?;
+    let mut rows: Vec<(i64, Option<String>)> = if let (Some(b), None) = (before, after) {
+        sqlx::query_as("SELECT user_id, reason FROM bans WHERE guild_id = $1 AND user_id < $2 ORDER BY user_id DESC LIMIT $3")
+            .bind(g.id)
+            .bind(b)
+            .bind(limit)
+            .fetch_all(&state.db)
+            .await?
+    } else {
+        sqlx::query_as("SELECT user_id, reason FROM bans WHERE guild_id = $1 AND user_id > $2 AND user_id < $3 ORDER BY user_id LIMIT $4")
+            .bind(g.id)
+            .bind(after.unwrap_or(0))
+            .bind(before.unwrap_or(i64::MAX))
+            .bind(limit)
+            .fetch_all(&state.db)
+            .await?
+    };
+    rows.sort_by_key(|r| r.0);
     let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
     let users = crate::db::users(&state.db, &ids).await?;
-    Ok(Json(Value::Array(
-        rows.iter()
-            .map(|(id, reason)| {
-                json!({"reason": reason, "user": users.get(id).map(|u| u.public_json()).unwrap_or_else(|| deleted_user_json(*id))})
-            })
-            .collect(),
-    )))
+    Ok(Json(bans_json(&users, &rows)))
+}
+
+/// Search Guild Bans: bans whose user's username or display name starts with
+/// `query`, or whose id is in `user_ids`; `limit` is 1 to 10.
+async fn search_bans(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> ApiResult<Json<Value>> {
+    let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
+    require(&ctx, perm::BAN_MEMBERS)?;
+    let (mut query, mut ids, mut limit) = (None::<String>, vec![], 10i64);
+    for (k, v) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+        match &*k {
+            "query" => query = Some(v.trim().to_string()).filter(|s| !s.is_empty()),
+            "user_ids" | "user_ids[]" => {
+                for part in v.split(',').filter(|p| !p.is_empty()) {
+                    ids.push(parse_id("user_ids", part)?);
+                }
+            }
+            "limit" => limit = v.parse::<i64>().map_err(|_| ApiError::field("limit", "NUMBER_TYPE_COERCE", format!("Value \"{v}\" is not int.")))?,
+            _ => {}
+        }
+    }
+    let limit = limit.clamp(1, 10);
+    ids.truncate(10);
+    if query.is_none() && ids.is_empty() {
+        return Err(ApiError::field("query", "BASE_TYPE_REQUIRED", "This field is required"));
+    }
+    let pattern = query.map(|q| format!("{}%", q.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT b.user_id, b.reason FROM bans b LEFT JOIN users u ON u.id = b.user_id WHERE b.guild_id = $1 AND ( \
+           b.user_id = ANY($2) OR ($3::text IS NOT NULL AND (lower(u.username) LIKE $3 OR lower(coalesce(u.global_name, '')) LIKE $3))) \
+         ORDER BY b.user_id LIMIT $4",
+    )
+    .bind(g.id)
+    .bind(&ids)
+    .bind(&pattern)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await?;
+    let found: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let users = crate::db::users(&state.db, &found).await?;
+    Ok(Json(bans_json(&users, &rows)))
 }
 
 async fn get_ban(

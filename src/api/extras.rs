@@ -210,34 +210,70 @@ async fn dm_with(AxState(state): AxState<State>, Auth(me): Auth, Path(uid): Path
 
 // ---- saved messages -----------------------------------------------------------------
 
+/// One saved message the way Discord sends it: `save_data` plus the message,
+/// which is null when the caller can no longer see it.
+async fn saved_json(state: &State, me: i64, cid: i64, mid: i64, at: chrono::DateTime<chrono::Utc>) -> ApiResult<Value> {
+    let (ch, msg) = match channel_access(state, &cid.to_string(), me).await {
+        Ok(a) => {
+            let msg = match state.messages.get(cid, mid).await? {
+                Some(m) => crate::views::messages_json(state, &[m]).await?.pop(),
+                None => None,
+            };
+            (Some(a.ch), msg)
+        }
+        Err(_) => (None, None),
+    };
+    let author = msg.as_ref().map(|m| m["author"].clone()).unwrap_or(Value::Null);
+    let author_id = author["id"].as_str().unwrap_or("0").to_string();
+    let author_summary = author["global_name"].as_str().or_else(|| author["username"].as_str()).unwrap_or("").to_string();
+    let message_summary: String = msg.as_ref().and_then(|m| m["content"].as_str()).unwrap_or("").chars().take(200).collect();
+    let channel_summary = ch.as_ref().and_then(|c| c.name.clone()).unwrap_or_default();
+    let guild_id = ch.as_ref().and_then(|c| c.guild_id).map(|g| g.to_string());
+    Ok(json!({
+        "save_data": {
+            "channel_id": cid.to_string(),
+            "message_id": mid.to_string(),
+            "guild_id": guild_id,
+            "author_id": author_id,
+            "saved_at": at.to_rfc3339(),
+            "author_summary": author_summary,
+            "channel_summary": channel_summary,
+            "message_summary": message_summary,
+            "notes": "",
+            "due_at": null,
+        },
+        "message": msg,
+    }))
+}
+
 async fn list_saved(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Json<Value>> {
     let rows: Vec<(i64, i64, chrono::DateTime<chrono::Utc>)> =
         sqlx::query_as("SELECT channel_id, message_id, saved_at FROM saved_messages WHERE user_id = $1 ORDER BY saved_at DESC LIMIT 200").bind(me.id).fetch_all(&state.db).await?;
     let mut out = vec![];
     for (cid, mid, at) in rows {
-        let msg = match channel_access(&state, &cid.to_string(), me.id).await {
-            Ok(_) => match state.messages.get(cid, mid).await? {
-                Some(m) => crate::views::messages_json(&state, &[m]).await?.pop(),
-                None => None,
-            },
-            Err(_) => None,
-        };
-        out.push(json!({
-            "save_data": {"channel_id": cid.to_string(), "message_id": mid.to_string(), "guild_id": null, "saved_at": at.to_rfc3339(), "notes": "", "due_at": null},
-            "message": msg,
-        }));
+        out.push(saved_json(&state, me.id, cid, mid, at).await?);
     }
     // `results` is what the client reads; `saved_messages` stays for anything built on the docs.
     Ok(Json(json!({"saved_messages": out, "results": out})))
 }
 
-async fn save(AxState(state): AxState<State>, Auth(me): Auth, Path((cid, mid)): Path<(String, String)>) -> ApiResult<Response> {
+/// Saves a message and answers the saved message, which SAVED_MESSAGE_CREATE also carries.
+async fn save(AxState(state): AxState<State>, Auth(me): Auth, Path((cid, mid)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     let a = channel_access(&state, &cid, me.id).await?;
     let mid = parse_id("message_id", &mid)?;
     state.messages.get(a.ch.id, mid).await?.ok_or_else(ApiError::unknown_message)?;
-    sqlx::query("INSERT INTO saved_messages (user_id, channel_id, message_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING").bind(me.id).bind(a.ch.id).bind(mid).execute(&state.db).await?;
-    state.dispatch_user(me.id, "SAVED_MESSAGE_CREATE", json!({"channel_id": a.ch.id.to_string(), "message_id": mid.to_string()}));
-    Ok(no_content())
+    let at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "INSERT INTO saved_messages (user_id, channel_id, message_id) VALUES ($1, $2, $3) \
+         ON CONFLICT (user_id, message_id) DO UPDATE SET channel_id = EXCLUDED.channel_id RETURNING saved_at",
+    )
+    .bind(me.id)
+    .bind(a.ch.id)
+    .bind(mid)
+    .fetch_one(&state.db)
+    .await?;
+    let v = saved_json(&state, me.id, a.ch.id, mid, at).await?;
+    state.dispatch_user(me.id, "SAVED_MESSAGE_CREATE", v.clone());
+    Ok(Json(v))
 }
 
 async fn unsave(AxState(state): AxState<State>, Auth(me): Auth, Path((cid, mid)): Path<(String, String)>) -> ApiResult<Response> {
@@ -367,10 +403,10 @@ pub async fn gateway_request(state: &State, user_id: i64, op: u64, d: &Value) ->
             }
             let mut v = json!({"guild_id": gid.to_string()});
             for (field, hash_key, sql) in [
-                ("channels", "channel_ids_hash", "SELECT id FROM channels WHERE guild_id = $1 ORDER BY id"),
-                ("roles", "role_ids_hash", "SELECT id FROM roles WHERE guild_id = $1 ORDER BY id"),
-                ("emojis", "emoji_ids_hash", "SELECT id FROM emojis WHERE guild_id = $1 ORDER BY id"),
-                ("stickers", "sticker_ids_hash", "SELECT id FROM stickers WHERE guild_id = $1 ORDER BY id"),
+                ("channel_ids", "channel_ids_hash", "SELECT id FROM channels WHERE guild_id = $1 ORDER BY id"),
+                ("role_ids", "role_ids_hash", "SELECT id FROM roles WHERE guild_id = $1 ORDER BY id"),
+                ("emoji_ids", "emoji_ids_hash", "SELECT id FROM emojis WHERE guild_id = $1 ORDER BY id"),
+                ("sticker_ids", "sticker_ids_hash", "SELECT id FROM stickers WHERE guild_id = $1 ORDER BY id"),
             ] {
                 let ids: Vec<i64> = sqlx::query_scalar(sql).bind(gid).fetch_all(&state.db).await?;
                 let joined = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");

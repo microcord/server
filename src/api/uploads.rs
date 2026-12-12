@@ -163,7 +163,7 @@ pub struct MessageBody<T> {
 }
 
 fn bad_body(e: impl std::fmt::Display) -> ApiError {
-    ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("The request body contains invalid JSON. ({e})"))
+    ApiError::multipart(e)
 }
 
 impl<T: DeserializeOwned + Send> FromRequest<State> for MessageBody<T> {
@@ -175,7 +175,7 @@ impl<T: DeserializeOwned + Send> FromRequest<State> for MessageBody<T> {
             let bytes = axum::body::to_bytes(req.into_body(), 1 << 20)
                 .await
                 .map_err(|_| ApiError::coded(StatusCode::PAYLOAD_TOO_LARGE, 40005, "Request entity too large"))?;
-            let payload = serde_json::from_slice(&bytes).map_err(bad_body)?;
+            let payload = crate::error::from_slice(&bytes)?;
             return Ok(MessageBody { payload, files: vec![] });
         }
         let cfg = &state.cfg.limits;
@@ -200,7 +200,7 @@ impl<T: DeserializeOwned + Send> FromRequest<State> for MessageBody<T> {
                 return Err(ApiError::coded(StatusCode::PAYLOAD_TOO_LARGE, 40005, "Request entity too large"));
             }
             if name == "payload_json" {
-                payload = Some(serde_json::from_slice(&data).map_err(bad_body)?);
+                payload = Some(crate::error::from_slice(&data)?);
                 continue;
             }
             // files[0], file, file1, ...: the number is what attachments[].id refers to.
@@ -227,7 +227,7 @@ impl<T: DeserializeOwned + Send> FromRequest<State> for MessageBody<T> {
                 obj.entry(k).or_insert(v);
             }
         }
-        let payload = serde_json::from_value(merged).map_err(bad_body)?;
+        let payload = crate::error::from_value(merged)?;
         Ok(MessageBody { payload, files })
     }
 }

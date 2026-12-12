@@ -2342,10 +2342,16 @@ async fn settings_pages_and_tools() {
     // Saved messages.
     let (_, m) = s.post(&format!("/channels/{general}/messages"), &b, json!({"content": "remember me"})).await;
     let mid = m["id"].as_str().unwrap().to_string();
-    let (st, _) = s.req(M::PUT, &format!("/users/@me/saved-messages/{general}/{mid}"), Some(&a), None).await;
-    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, saved) = s.req(M::PUT, &format!("/users/@me/saved-messages/{general}/{mid}"), Some(&a), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(saved["message"]["content"], "remember me");
+    assert_eq!(saved["save_data"]["message_id"], mid.as_str());
+    assert_eq!(saved["save_data"]["guild_id"], gid.as_str());
+    assert_eq!(saved["save_data"]["author_id"], saved["message"]["author"]["id"]);
+    assert_eq!(saved["save_data"]["message_summary"], "remember me");
     let (_, v) = s.get("/users/@me/saved-messages", &a).await;
     assert_eq!(v["saved_messages"][0]["message"]["content"], "remember me");
+    assert_eq!(v["results"][0]["save_data"]["channel_id"], general.as_str());
     s.req(M::DELETE, &format!("/users/@me/saved-messages/{general}/{mid}"), Some(&a), None).await;
     let (_, v) = s.get("/users/@me/saved-messages", &a).await;
     assert_eq!(v["saved_messages"], json!([]));
@@ -3764,10 +3770,10 @@ async fn gateway_requests_remote_commands_and_reaction_batches() {
     let hash = dcb::api::extras::murmur3_32(joined.as_bytes(), 0).to_string();
     ga.send(json!({"op": 30, "d": {"guild_id": gid, "channel_ids_hash": hash, "role_ids_hash": "1", "emoji_ids_hash": "5", "sticker_ids_hash": "0"}})).await;
     let del = ga.wait("DELETED_ENTITY_IDS").await;
-    assert!(del.get("channels").is_none(), "{del}");
-    assert_eq!(del["roles"], json!([gid]));
-    assert_eq!(del["emojis"], json!([]));
-    assert!(del.get("stickers").is_none(), "an empty list hashes to 0");
+    assert!(del.get("channel_ids").is_none(), "{del}");
+    assert_eq!(del["role_ids"], json!([gid]));
+    assert_eq!(del["emoji_ids"], json!([]));
+    assert!(del.get("sticker_ids").is_none(), "an empty list hashes to 0");
 
     // Opcode 35: newest members first, then paging back from the earliest seen.
     ga.send(json!({"op": 35, "d": {"guild_id": gid, "query": "", "continuation_token": null, "nonce": "n1"}})).await;
@@ -4162,8 +4168,8 @@ async fn bots_add_members_and_users_join_discoverable_guilds() {
     assert_eq!((g["id"].clone(), g["show_verification_form"].clone()), (json!(gid), json!(false)), "{g}");
     let (st, m) = s.get(&format!("/guilds/{gid}/members/{c_id}"), &a).await;
     assert_eq!((st, m["user"]["id"].clone()), (StatusCode::OK, json!(c_id)));
-    let (st, _) = s.req(M::PUT, &me_path, Some(&c), None).await;
-    assert_eq!(st, 204);
+    let (st, g) = s.req(M::PUT, &me_path, Some(&c), None).await;
+    assert_eq!((st, g["id"].clone()), (StatusCode::OK, json!(gid)), "already a member: the guild comes back");
 }
 
 #[tokio::test]
@@ -5057,7 +5063,7 @@ async fn commerce_routes_are_empty() {
     let (st, v) = s.get("/users/@me/virtual-currency/balance", &a).await;
     assert_eq!((st.as_u16(), v["balance"].clone()), (200, json!(0)));
     let (st, v) = s.get("/store/skus/123", &a).await;
-    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10032)));
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10027)));
     let (st, _) = s.post("/store/skus/123/purchase", &a, json!({})).await;
     assert_eq!(st, 400);
     let (st, _) = s.post("/users/@me/billing/subscriptions", &a, json!({})).await;
@@ -6999,9 +7005,9 @@ async fn role_connection_delete_and_sku_subscriptions() {
     assert_eq!(v["platform_name"], Value::Null, "{v}");
 
     let (st, v) = s.get("/skus/1/subscriptions?user_id=1", &a).await;
-    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10032)));
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10027)));
     let (st, v) = s.get("/skus/1/subscriptions/2", &a).await;
-    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10032)));
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10027)));
 }
 
 #[tokio::test]
@@ -7137,7 +7143,7 @@ async fn app_skus_and_test_entitlements() {
     assert_eq!(st, 404);
     oauth_token(&s, &a, &app_id, &b, "identify").await;
     let (st, v) = s.post(&base, &a, json!({"sku_id": "1", "owner_id": b_id, "owner_type": 2})).await;
-    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10032)));
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10027)));
     let (st, e) = s.post(&base, &a, json!({"sku_id": sku_id, "owner_id": b_id, "owner_type": 2})).await;
     assert_eq!(st, 200, "{e}");
     assert_eq!((e["type"].clone(), e["user_id"].clone()), (json!(4), json!(b_id)));
@@ -7273,4 +7279,224 @@ async fn phone_number_logs_in_when_phones_are_on() {
     sqlx::query("UPDATE users SET phone = '+15555550143' WHERE id = $1").bind(uid.parse::<i64>().unwrap()).execute(&off.state.db).await.unwrap();
     let (st, _) = off.req(M::POST, "/auth/login", None, Some(json!({"login": "+15555550143", "password": "correct horse battery"}))).await;
     assert_eq!(st, 400, "no phone login while phone numbers are off");
+}
+
+#[tokio::test]
+async fn errors_and_404s_match_discord() {
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("errfmt").await;
+    let (b, _) = s.user("errfmt_b").await;
+    let (gid, ch) = s.guild(&a).await;
+    let fake = "1100000000000000000";
+
+    // Unknown routes are Discord's 404 with code 0, never 200 [].
+    let (st, v) = s.get("/this/route/does/not/exist", &a).await;
+    assert_eq!((st, v), (StatusCode::NOT_FOUND, json!({"message": "404: Not Found", "code": 0})));
+    let (st, v) = s.req(reqwest::Method::POST, "/no/such/thing", Some(&a), Some(json!({}))).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::NOT_FOUND, json!(0)));
+    let (st, v) = s.req(reqwest::Method::PUT, "/users/@me/settings", Some(&a), Some(json!({}))).await;
+    assert_eq!((st, v["message"].clone(), v["code"].clone()), (StatusCode::METHOD_NOT_ALLOWED, json!("405: Method Not Allowed"), json!(0)));
+
+    // Resources that don't exist are coded 404s, not empty lists.
+    let (st, v) = s.get(&format!("/users/{fake}/relationships"), &a).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::NOT_FOUND, json!(10013)), "{v}");
+    let (st, v) = s.get(&format!("/users/{a_id}/relationships"), &a).await;
+    assert_eq!((st, v), (StatusCode::OK, json!([])));
+    let (st, v) = s.get(&format!("/guilds/{fake}/regions"), &a).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::NOT_FOUND, json!(10004)), "{v}");
+    let (st, v) = s.get(&format!("/guilds/{gid}/regions"), &b).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::NOT_FOUND, json!(10004)), "not a member: {v}");
+    let (st, v) = s.get(&format!("/guilds/{gid}/regions"), &a).await;
+    assert_eq!((st, v[0]["id"].clone()), (StatusCode::OK, json!("local")));
+
+    // Body errors: bad JSON is 50109, bad fields are 50035 with a field path.
+    let raw = |body: &'static str, ctype: Option<&'static str>| {
+        let mut r = s.http.post(format!("{}/api/v9/channels/{ch}/messages", s.api)).header("authorization", a.as_str()).body(body);
+        if let Some(c) = ctype {
+            r = r.header("content-type", c);
+        }
+        r
+    };
+    let res = raw("{not json", Some("application/json")).send().await.unwrap();
+    assert_eq!(res.status(), 400);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v, json!({"message": "The request body contains invalid JSON.", "code": 50109}));
+    let res = s.http.post(format!("{}/api/v9/guilds", s.api)).header("authorization", a.as_str()).header("content-type", "text/plain").body(r#"{"name": "x"}"#).send().await.unwrap();
+    assert_eq!(res.status(), 400);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["code"], 50035, "{v}");
+    assert_eq!(v["errors"]["_errors"][0]["code"], "CONTENT_TYPE_INVALID", "{v}");
+    let (st, v) = s.post("/guilds", &a, json!({})).await;
+    assert_eq!((st, v["code"].clone(), v["message"].clone()), (StatusCode::BAD_REQUEST, json!(50035), json!("Invalid Form Body")), "{v}");
+    assert_eq!(v["errors"]["name"]["_errors"][0]["code"], "BASE_TYPE_REQUIRED", "{v}");
+    let (st, v) = s.post("/guilds", &a, json!({"name": ["x"]})).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(50035)), "{v}");
+    assert!(v["errors"]["name"]["_errors"][0]["code"].is_string(), "{v}");
+    let (st, v) = s.get("/channels/notanid", &a).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(50035)), "{v}");
+    assert_eq!(v["errors"]["channel_id"]["_errors"][0]["code"], "NUMBER_TYPE_COERCE", "{v}");
+    let (st, v) = s.get(&format!("/guilds/{gid}/bans?limit=abc"), &a).await;
+    assert_eq!((st, v["errors"]["limit"]["_errors"][0]["code"].clone()), (StatusCode::BAD_REQUEST, json!("NUMBER_TYPE_COERCE")), "{v}");
+}
+
+#[tokio::test]
+async fn bans_page_and_search() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("banner").await;
+    let (gid, _) = s.guild(&a).await;
+    let mut banned = vec![];
+    for n in ["bana", "banb", "banc"] {
+        let (_, id) = s.user(n).await;
+        let (st, _) = s.req(reqwest::Method::PUT, &format!("/guilds/{gid}/bans/{id}"), Some(&a), Some(json!({}))).await;
+        assert_eq!(st, 204);
+        banned.push(id);
+    }
+    banned.sort_by_key(|i| i.parse::<i64>().unwrap());
+    let ids = |v: &Value| v.as_array().unwrap().iter().map(|b| b["user"]["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (_, page) = s.get(&format!("/guilds/{gid}/bans?limit=2"), &a).await;
+    assert_eq!(ids(&page), banned[..2].to_vec());
+    let (_, page) = s.get(&format!("/guilds/{gid}/bans?limit=2&after={}", banned[1]), &a).await;
+    assert_eq!(ids(&page), banned[2..].to_vec());
+    let (_, page) = s.get(&format!("/guilds/{gid}/bans?before={}", banned[2]), &a).await;
+    assert_eq!(ids(&page), banned[..2].to_vec());
+
+    let (_, user) = s.get(&format!("/users/{}", banned[0]), &a).await;
+    let name = user["username"].as_str().unwrap().to_string();
+    let (st, found) = s.get(&format!("/guilds/{gid}/bans/search?query={}&limit=10", &name[..name.len() - 2]), &a).await;
+    assert_eq!(st, 200, "{found}");
+    assert_eq!(ids(&found), vec![banned[0].clone()]);
+    let (_, found) = s.get(&format!("/guilds/{gid}/bans/search?user_ids={}&user_ids={}", banned[1], banned[2]), &a).await;
+    assert_eq!(ids(&found), banned[1..].to_vec());
+    let (st, v) = s.get(&format!("/guilds/{gid}/bans/search"), &a).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(50035)));
+}
+
+#[tokio::test]
+async fn adding_to_a_dm_makes_a_group() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("dmgrp_a").await;
+    let (_, b_id) = s.user("dmgrp_b").await;
+    let (_, c_id) = s.user("dmgrp_c").await;
+    let (_, dm) = s.post("/users/@me/channels", &a, json!({"recipient_id": b_id})).await;
+    let dm_id = dm["id"].as_str().unwrap();
+    let (st, g) = s.req(reqwest::Method::PUT, &format!("/channels/{dm_id}/recipients/{c_id}"), Some(&a), None).await;
+    assert_eq!(st, 200, "{g}");
+    assert_eq!(g["type"], 3);
+    assert_ne!(g["id"], dm["id"]);
+    let mut got: Vec<&str> = g["recipients"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap()).collect();
+    got.sort();
+    let mut want = vec![b_id.as_str(), c_id.as_str()];
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[tokio::test]
+async fn gateway_close_codes_match_discord() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("gwcodes").await;
+    let props = json!({"os": "Linux", "browser": "Chrome"});
+
+    // Opcodes only the server sends, and ones past Discord's range, close with 4001.
+    let mut g = Gw::connect(&s, "v=9").await;
+    g.identify(&a, 0).await;
+    g.send(json!({"op": 11, "d": null})).await;
+    assert_eq!(g.close_code().await, 4001);
+    let mut g = Gw::connect(&s, "v=9").await;
+    g.identify(&a, 0).await;
+    g.send(json!({"op": 99, "d": null})).await;
+    assert_eq!(g.close_code().await, 4001);
+
+    let mut g = Gw::connect(&s, "v=9").await;
+    g.send(json!({"op": 2, "d": {"token": a, "properties": props, "shard": [1, 1]}})).await;
+    assert_eq!(g.close_code().await, 4010);
+    let mut g = Gw::connect(&s, "v=9").await;
+    g.send(json!({"op": 2, "d": {"token": a, "properties": props, "intents": 1u64 << 40}})).await;
+    assert_eq!(g.close_code().await, 4013);
+    let mut g = Gw::connect(&s, "v=9").await;
+    g.send(json!({"op": 2, "d": {"token": a, "properties": props, "shard": [0, 1], "intents": 513}})).await;
+    let ready = g.wait("READY").await;
+    let session_id = ready["session_id"].as_str().unwrap().to_string();
+    let seq = g.seq;
+    drop(g);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // A resume with a dead token is 4004, and one ahead of the server's sequence is 4007.
+    let mut g = Gw::connect(&s, "v=9").await;
+    g.send(json!({"op": 6, "d": {"token": "not a token", "session_id": session_id, "seq": seq}})).await;
+    assert_eq!(g.close_code().await, 4004);
+    let mut g = Gw::connect(&s, "v=9").await;
+    g.send(json!({"op": 6, "d": {"token": a, "session_id": session_id, "seq": seq + 1000}})).await;
+    assert_eq!(g.close_code().await, 4007);
+}
+
+#[tokio::test]
+async fn android_sessions_show_as_mobile() {
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("droid").await;
+    let (b, _) = s.user("droid_watcher").await;
+    let (_, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.send(json!({"op": 2, "d": {"token": a, "capabilities": 0, "properties": {"os": "Android", "browser": "Discord Android"}, "presence": {"status": "online", "activities": []}}})).await;
+    let ready = ga.wait("READY").await;
+    let mine = ready["sessions"].as_array().map(|v| v.iter().any(|x| x["client_info"]["client"] == "mobile"));
+    assert_ne!(mine, Some(false), "{}", ready["sessions"]);
+    loop {
+        let p = gb.wait("PRESENCE_UPDATE").await;
+        if p["user"]["id"] == a_id.as_str() {
+            assert_eq!(p["client_status"], json!({"mobile": "online"}), "{p}");
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn held_reactions_arrive_before_their_removal() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("rxorder_a").await;
+    let (b, _) = s.user("rxorder_b").await;
+    let (_, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, MODERN_CAPS).await;
+    let (_, m) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "quick"})).await;
+    let mid = m["id"].as_str().unwrap();
+    let thumbs = "%F0%9F%91%8D";
+    let path = format!("/channels/{ch}/messages/{mid}/reactions/{thumbs}/@me");
+    s.req(reqwest::Method::PUT, &path, Some(&b), None).await;
+    s.req(reqwest::Method::DELETE, &path, Some(&b), None).await;
+    let mut seen = vec![];
+    while seen.len() < 2 {
+        let v = ga.recv().await;
+        let t = v["t"].as_str().unwrap_or("");
+        if t.starts_with("MESSAGE_REACTION_") {
+            seen.push(t.to_string());
+        }
+    }
+    assert_eq!(seen, vec!["MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE"]);
+}
+
+#[tokio::test]
+async fn client_compat_routes_answer() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("compat").await;
+    let (gid, ch) = s.guild(&a).await;
+    let (st, v) = s.get("/users/@me/custom-themes", &a).await;
+    assert_eq!((st, v), (StatusCode::OK, json!({"custom_themes": []})));
+    let (st, v) = s.get(&format!("/channels/{ch}/follower-stats"), &a).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(50024)), "a text channel has no followers");
+    let (st, v) = s.get(&format!("/stage-instances/extra?channel_ids={ch}"), &a).await;
+    assert_eq!((st, v), (StatusCode::OK, json!([])));
+    let (st, v) = s.get("/stage-instances", &a).await;
+    assert_eq!((st, v), (StatusCode::OK, json!([])));
+    let (st, v) = s.get(&format!("/guilds/{gid}/application-commands/1100000000000000000"), &a).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::NOT_FOUND, json!(10002)), "{v}");
+    let (st, _) = s.req(reqwest::Method::POST, "/users/@me/captcha/verify", Some(&a), Some(json!({"captcha_key": "x"}))).await;
+    assert_eq!(st, 204);
+    let (st, v) = s.req(reqwest::Method::POST, "/users/@me/mfa/codes", Some(&a), Some(json!({"password": "correct horse battery", "regenerate": false}))).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(60002)), "{v}");
+    let (st, v) = s.req(reqwest::Method::POST, &format!("/channels/{ch}/thread-members/@me"), Some(&a), None).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(50024)), "not a thread: {v}");
 }

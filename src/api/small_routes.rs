@@ -34,7 +34,7 @@ pub fn routes() -> Router<State> {
         .route("/messages/explicit-media", patch(|| async { no_content() }))
         .route("/attachments/report-false-positive", post(|| async { no_content() }))
         .route("/attachments/sender-report-false-positive", post(|| async { no_content() }))
-        .route("/sticker-packs/{pack_id}", axum::routing::get(|| async { ApiError::coded(StatusCode::NOT_FOUND, 10022, "Unknown Sticker Pack").into_response() }))
+        .route("/sticker-packs/{pack_id}", axum::routing::get(|| async { ApiError::coded(StatusCode::NOT_FOUND, 10061, "Unknown Sticker Pack").into_response() }))
 }
 
 #[derive(Deserialize)]

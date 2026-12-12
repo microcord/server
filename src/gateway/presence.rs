@@ -13,6 +13,17 @@ pub struct Presence {
     pub status: String,
     pub activities: Value,
     pub sessions: u32,
+    /// Open sessions per platform, in the order of `PLATFORMS`.
+    pub platforms: [u32; 4],
+}
+
+/// The keys of Discord's `client_status`.
+pub const PLATFORMS: [&str; 4] = ["desktop", "mobile", "web", "embedded"];
+
+/// The `client_status` key for a session's `client_info`.
+pub fn platform_of(client_info: &Value) -> usize {
+    let c = client_info.get("client").and_then(|v| v.as_str()).unwrap_or("desktop");
+    PLATFORMS.iter().position(|p| *p == c).unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -35,10 +46,16 @@ pub fn visible_status(s: &str) -> &str {
 impl Presences {
     /// Registers a session. Returns true if the user's visible presence changed.
     pub fn connect(&self, user_id: i64, status: &str, activities: Value) -> bool {
+        self.connect_on(user_id, status, activities, 0)
+    }
+
+    /// Registers a session on a platform (an index into `PLATFORMS`).
+    pub fn connect_on(&self, user_id: i64, status: &str, activities: Value, platform: usize) -> bool {
         let before = self.effective(user_id).0;
         {
-            let mut e = self.map.entry(user_id).or_insert(Presence { status: "offline".into(), activities: json!([]), sessions: 0 });
+            let mut e = self.map.entry(user_id).or_insert(Presence { status: "offline".into(), activities: json!([]), sessions: 0, platforms: [0; 4] });
             e.sessions += 1;
+            e.platforms[platform.min(3)] += 1;
             e.status = status.to_string();
             e.activities = activities;
         }
@@ -47,10 +64,17 @@ impl Presences {
 
     /// Removes a session. Returns true when what others see changed.
     pub fn disconnect(&self, user_id: i64) -> bool {
+        self.disconnect_on(user_id, 0)
+    }
+
+    /// Removes a session that was registered with `connect_on`.
+    pub fn disconnect_on(&self, user_id: i64, platform: usize) -> bool {
         let before = self.effective(user_id).0;
         let mut gone = false;
         if let Some(mut e) = self.map.get_mut(&user_id) {
             e.sessions = e.sessions.saturating_sub(1);
+            let i = platform.min(3);
+            e.platforms[i] = e.platforms[i].saturating_sub(1);
             gone = e.sessions == 0;
         }
         if gone {
@@ -165,7 +189,24 @@ impl Presences {
     /// Presence object as other users see it.
     pub fn json(&self, user_id: i64, guild_id: Option<i64>) -> Value {
         let (status, activities) = self.effective(user_id);
-        let client_status = if status == "offline" { json!({}) } else { json!({ "desktop": status }) };
+        let client_status = if status == "offline" {
+            json!({})
+        } else {
+            // Each platform the user has a session on here; a user seen only
+            // through another node shows as desktop.
+            let mut m = serde_json::Map::new();
+            if let Some(p) = self.map.get(&user_id).filter(|p| visible_status(&p.status) != "offline") {
+                for (i, n) in p.platforms.iter().enumerate() {
+                    if *n > 0 {
+                        m.insert(PLATFORMS[i].to_string(), json!(status));
+                    }
+                }
+            }
+            if m.is_empty() {
+                m.insert("desktop".to_string(), json!(status));
+            }
+            Value::Object(m)
+        };
         let mut v = json!({
             "user": {"id": user_id.to_string()},
             "status": status,
@@ -187,6 +228,19 @@ impl Presences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_status_follows_platforms() {
+        let p = Presences::default();
+        p.connect_on(9, "online", json!([]), 1);
+        assert_eq!(p.json(9, None)["client_status"], json!({"mobile": "online"}));
+        p.connect_on(9, "online", json!([]), 0);
+        assert_eq!(p.json(9, None)["client_status"], json!({"desktop": "online", "mobile": "online"}));
+        p.disconnect_on(9, 1);
+        assert_eq!(p.json(9, None)["client_status"], json!({"desktop": "online"}));
+        assert_eq!(platform_of(&json!({"client": "mobile"})), 1);
+        assert_eq!(platform_of(&json!({})), 0);
+    }
 
     #[test]
     fn sessions_are_counted() {

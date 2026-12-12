@@ -70,6 +70,7 @@ pub mod computed_perms;
 pub mod app_identities;
 pub mod invite_targets;
 pub mod entitlements;
+pub mod client_compat;
 
 use std::time::Duration;
 
@@ -244,6 +245,7 @@ fn routes() -> Router<State> {
         .merge(small_routes::routes())
         .merge(commerce::routes())
         .merge(unsupported::routes())
+        .merge(client_compat::routes())
         .merge(forum_extras::routes())
         .merge(integrations::routes())
         .merge(phone::routes())
@@ -339,9 +341,10 @@ async fn fallback(AxState(state): AxState<State>, method: Method, uri: axum::htt
             }
         }
     }
-    if state.cfg.api.stub_unknown_routes && path.starts_with("/api") {
-        return if method == Method::GET { Json(json!([])).into_response() } else { StatusCode::NO_CONTENT.into_response() };
-    }
+    // Unknown routes are always Discord's 404. The old `stub_unknown_routes` answered
+    // every unknown GET with `[]`, which clients parsed as an empty result (or failed to
+    // parse where they expect an object) and which hid real misses.
+    let _ = method;
     ApiError::NotFound.into_response()
 }
 
@@ -462,7 +465,8 @@ async fn log_errors(AxState(state): AxState<State>, req: Request, next: Next) ->
     discord_shaped(res).await
 }
 
-/// The framework rejects bad bodies and query strings with plain text. Clients expect Discord's JSON errors.
+/// The framework rejects bad bodies, paths and query strings with plain text. Clients
+/// expect Discord's JSON errors, with the field that was wrong.
 async fn discord_shaped(res: Response) -> Response {
     let status = res.status();
     let plain = res
@@ -470,29 +474,81 @@ async fn discord_shaped(res: Response) -> Response {
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/plain"));
-    if !status.is_client_error() || !plain {
+    // The router's own 405 comes with no body at all.
+    let bare = res.headers().get(axum::http::header::CONTENT_TYPE).is_none()
+        && matches!(status, StatusCode::METHOD_NOT_ALLOWED | StatusCode::PAYLOAD_TOO_LARGE);
+    if !status.is_client_error() || !(plain || bare) {
         return res;
     }
     let (parts, body) = res.into_parts();
     let text = axum::body::to_bytes(body, 64 * 1024).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    let body = match status {
-        StatusCode::METHOD_NOT_ALLOWED => serde_json::json!({"message": "405: Method Not Allowed", "code": 0}),
-        StatusCode::NOT_FOUND => serde_json::json!({"message": "404: Not Found", "code": 0}),
-        StatusCode::PAYLOAD_TOO_LARGE => serde_json::json!({"message": "Request entity too large", "code": 40005}),
-        _ => serde_json::json!({
-            "message": "Invalid Form Body",
-            "code": 50035,
-            "errors": {"_errors": [{"code": "BASE_TYPE_INVALID", "message": text}]},
-        }),
-    };
-    let status = if status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::UNSUPPORTED_MEDIA_TYPE { StatusCode::BAD_REQUEST } else { status };
-    let mut res = (status, Json(body)).into_response();
+    let mut res = rejection_error(status, &text).into_response();
     for (k, v) in parts.headers.iter() {
         if k != axum::http::header::CONTENT_TYPE && k != axum::http::header::CONTENT_LENGTH {
             res.headers_mut().insert(k.clone(), v.clone());
         }
     }
     res
+}
+
+/// Discord's error for one of the framework's plain-text rejections.
+fn rejection_error(status: StatusCode, text: &str) -> ApiError {
+    use crate::error::{describe_data_error, dotted_path};
+    match status {
+        StatusCode::METHOD_NOT_ALLOWED => return ApiError::MethodNotAllowed,
+        StatusCode::NOT_FOUND => return ApiError::NotFound,
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            return ApiError::coded(StatusCode::PAYLOAD_TOO_LARGE, 40005, "Request entity too large");
+        }
+        _ => {}
+    }
+    if text.starts_with("Expected request with `Content-Type") {
+        return ApiError::field(
+            "",
+            "CONTENT_TYPE_INVALID",
+            "Expected \"Content-Type\" header to be one of {'application/json'}.",
+        );
+    }
+    if text.starts_with("Failed to parse the request body as JSON") {
+        return ApiError::invalid_json();
+    }
+    // "Failed to deserialize the JSON body into the target type: {path}: {serde message}"
+    // and "Failed to deserialize query string: {path}: {serde message}".
+    for prefix in ["Failed to deserialize the JSON body into the target type: ", "Failed to deserialize query string: ", "Failed to deserialize form: "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let (path, msg) = split_serde_path(rest);
+            let (path, code, message) = describe_data_error(&dotted_path(&path), msg);
+            return ApiError::field(&path, code, message);
+        }
+    }
+    // Path segments: "Invalid URL: Cannot parse `channel_id` with value `abc` to a `i64`",
+    // or without the key name for tuple paths.
+    if let Some(rest) = text.strip_prefix("Invalid URL: ") {
+        let ticks: Vec<&str> = rest.split('`').skip(1).step_by(2).collect();
+        let (key, value) = match ticks.as_slice() {
+            [k, v, _ty] if rest.contains(" with value ") => (k.to_string(), v.to_string()),
+            [v, _ty] => (String::new(), v.to_string()),
+            _ => (String::new(), String::new()),
+        };
+        let snowflake = key.is_empty() || key == "id" || key.ends_with("_id");
+        let what = if snowflake { "snowflake" } else { "int" };
+        return ApiError::field(&key, "NUMBER_TYPE_COERCE", format!("Value \"{value}\" is not {what}."));
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        return ApiError::Unauthorized;
+    }
+    ApiError::field("", "BASE_TYPE_INVALID", text.to_string())
+}
+
+/// serde_path_to_error prints "path: message"; the root has no path.
+fn split_serde_path(s: &str) -> (String, &str) {
+    // A path is identifiers, indices and dots, never spaces.
+    if let Some((p, m)) = s.split_once(": ") {
+        if !p.is_empty() && !p.contains(' ') && !p.contains('`') {
+            return (p.to_string(), m);
+        }
+    }
+    (String::new(), s)
 }
 
 /// 204 No Content.
@@ -503,6 +559,28 @@ pub fn no_content() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shaped(status: StatusCode, text: &str) -> serde_json::Value {
+        let res = rejection_error(status, text).into_response();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let body = rt.block_on(axum::body::to_bytes(res.into_body(), 1 << 16)).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[test]
+    fn framework_rejections_become_discord_errors() {
+        assert_eq!(shaped(StatusCode::NOT_FOUND, ""), serde_json::json!({"message": "404: Not Found", "code": 0}));
+        assert_eq!(shaped(StatusCode::METHOD_NOT_ALLOWED, "")["code"], 0);
+        assert_eq!(shaped(StatusCode::PAYLOAD_TOO_LARGE, "")["code"], 40005);
+        let v = shaped(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected request with `Content-Type: application/json`");
+        assert_eq!(v["errors"]["_errors"][0]["code"], "CONTENT_TYPE_INVALID", "{v}");
+        let v = shaped(StatusCode::BAD_REQUEST, "Failed to parse the request body as JSON: key must be a string at line 1 column 2");
+        assert_eq!(v["code"], 50109, "{v}");
+        let v = shaped(StatusCode::UNPROCESSABLE_ENTITY, "Failed to deserialize the JSON body into the target type: name: missing field `name` at line 1 column 2");
+        assert_eq!(v["code"], 50035, "{v}");
+        let v = shaped(StatusCode::BAD_REQUEST, "Failed to deserialize query string: limit: invalid digit found in string");
+        assert_eq!(v["code"], 50035, "{v}");
+    }
 
     #[test]
     fn templates_and_major() {

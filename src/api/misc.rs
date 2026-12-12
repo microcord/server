@@ -32,7 +32,7 @@ pub fn routes() -> Router<State> {
         .route("/friend-suggestions/{user_id}", axum::routing::delete(|| async { no_content() }))
         .route("/read-states/ack-bulk", post(ack_bulk))
         .route("/voice/regions", get(voice_regions))
-        .route("/guilds/{guild_id}/regions", get(voice_regions))
+        .route("/guilds/{guild_id}/regions", get(guild_voice_regions))
         .route("/science", post(|| async { no_content() }))
         .route("/track", post(|| async { no_content() }))
         .route("/metrics", post(|| async { no_content() }))
@@ -114,6 +114,13 @@ async fn country_code(AxState(state): AxState<State>) -> Json<Value> {
 
 async fn voice_regions() -> Json<Value> {
     Json(json!([{ "id": "local", "name": "Local", "optimal": true, "deprecated": false, "custom": false }]))
+}
+
+/// The guild's voice regions; like Discord, an unknown guild or one the caller
+/// isn't in is 404 Unknown Guild rather than the region list.
+async fn guild_voice_regions(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>) -> ApiResult<Json<Value>> {
+    super::guilds::guild_access(&state, &guild_id, me.id).await?;
+    Ok(voice_regions().await)
 }
 
 /// All of the user's notes as {user_id: note}, which READY also carries.

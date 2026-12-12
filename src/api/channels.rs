@@ -127,12 +127,11 @@ async fn patch_channel(
     Json(raw): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let a = channel_access(&state, &channel_id, me.id).await?;
-    let bad = |e: serde_json::Error| ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("The request body contains invalid JSON. ({e})"));
     if channel_type::is_thread(a.ch.kind) {
-        let b: super::threads::ThreadPatch = serde_json::from_value(raw).map_err(bad)?;
+        let b: super::threads::ThreadPatch = crate::error::from_value(raw)?;
         return super::threads::patch(&state, me.id, &a, b, reason.as_deref()).await;
     }
-    let b: PatchChannel = serde_json::from_value(raw).map_err(bad)?;
+    let b: PatchChannel = crate::error::from_value(raw)?;
     let cid = a.ch.id;
     let b_icon = b.icon;
     let b = b.base;
@@ -292,6 +291,15 @@ async fn add_recipient(
     Path((channel_id, user_id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let a = channel_access(&state, &channel_id, me.id).await?;
+    // Adding someone to a 1:1 DM starts a new group DM with all three, which
+    // comes back as the answer; the DM itself stays as it was.
+    if a.ch.kind == channel_type::DM {
+        let uid = parse_id("user_id", &user_id)?;
+        let mut targets: Vec<i64> = a.recipients.iter().copied().filter(|r| *r != me.id).collect();
+        targets.push(uid);
+        let ch = super::users::create_private(&state, &me, targets, true).await?;
+        return Ok(axum::response::IntoResponse::into_response(Json(ch)));
+    }
     if a.ch.kind != channel_type::GROUP_DM {
         return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50024, "Cannot execute action on this channel type"));
     }
@@ -421,16 +429,15 @@ struct CreateInvite {
 async fn invite_body(state: &State, req: axum::extract::Request) -> ApiResult<Result<(CreateInvite, Option<Vec<i64>>), Response>> {
     use axum::extract::FromRequest;
     let multipart = req.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("multipart/form-data"));
-    let bad_json = |e: serde_json::Error| ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("The request body contains invalid JSON. ({e})"));
     if !multipart {
-        let bytes = axum::body::Bytes::from_request(req, state).await.map_err(|_| ApiError::coded(StatusCode::BAD_REQUEST, 50109, "The request body contains invalid JSON."))?;
+        let bytes = axum::body::Bytes::from_request(req, state).await.map_err(|_| ApiError::invalid_json())?;
         if bytes.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(Ok((CreateInvite::default(), None)));
         }
-        return Ok(Ok((serde_json::from_slice(&bytes).map_err(bad_json)?, None)));
+        return Ok(Ok((crate::error::from_slice(&bytes)?, None)));
     }
-    let mut mp = axum::extract::Multipart::from_request(req, state).await.map_err(|e| ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("Invalid form body ({e})")))?;
-    let bad = |e: axum::extract::multipart::MultipartError| ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("Invalid form body ({e})"));
+    let mut mp = axum::extract::Multipart::from_request(req, state).await.map_err(ApiError::multipart)?;
+    let bad = |e: axum::extract::multipart::MultipartError| ApiError::multipart(e);
     let (mut body, mut file) = (CreateInvite::default(), None);
     while let Some(mut f) = mp.next_field().await.map_err(bad)? {
         let name = f.name().unwrap_or("").to_string();
@@ -442,7 +449,7 @@ async fn invite_body(state: &State, req: axum::extract::Request) -> ApiResult<Re
             }
         }
         match name.as_str() {
-            "payload_json" => body = serde_json::from_slice(&data).map_err(bad_json)?,
+            "payload_json" => body = crate::error::from_slice(&data)?,
             "target_users_file" => match super::invite_targets::parse_csv(&String::from_utf8_lossy(&data)) {
                 Ok(ids) => file = Some(ids),
                 Err(errs) => return Ok(Err(super::invite_targets::csv_error(errs))),

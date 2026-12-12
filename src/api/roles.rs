@@ -58,7 +58,7 @@ async fn create_role(
         return Err(ApiError::max_roles(state.cfg.limits.roles_per_guild));
     }
     let has_perms = raw.get("permissions").is_some();
-    let b: RoleBody = serde_json::from_value(raw).map_err(|e| ApiError::field("", "BASE_TYPE_INVALID", e.to_string()))?;
+    let b: RoleBody = crate::error::from_value(raw)?;
     let base = ctx.base();
     let permissions = if has_perms { b.permissions } else { 0 };
     // You cannot grant permissions you do not have.
@@ -105,7 +105,7 @@ async fn patch_role(
         return Err(ApiError::missing_permissions());
     }
     let has_perms = raw.get("permissions").is_some();
-    let b: RoleBody = serde_json::from_value(raw).map_err(|e| ApiError::field("", "BASE_TYPE_INVALID", e.to_string()))?;
+    let b: RoleBody = crate::error::from_value(raw)?;
     if has_perms && (b.permissions & !ctx.base()) & !(role.permissions as u64) != 0 {
         return Err(ApiError::missing_permissions());
     }

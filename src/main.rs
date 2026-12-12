@@ -198,6 +198,9 @@ async fn main() -> anyhow::Result<()> {
         let api = dcb::api::router(state.clone());
         let app = if single { dcb::single_port::router(api, gateway_app, cdn_app, voice_app) } else { api };
         let listener = tokio::net::TcpListener::bind(&cfg.api.bind).await.with_context(|| format!("binding api to {}", cfg.api.bind))?;
+        if cfg.api.stub_unknown_routes {
+            tracing::warn!("api.stub_unknown_routes is ignored: unknown routes answer 404 like Discord");
+        }
         tracing::info!("api listening on {} (public {}){}", cfg.api.bind, cfg.api.public_url, if single { ", serving every role on this port" } else { "" });
         serve("api", listener, app);
     }

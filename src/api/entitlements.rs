@@ -129,7 +129,7 @@ impl EntitlementRow {
 }
 
 fn unknown_sku() -> ApiError {
-    ApiError::coded(StatusCode::NOT_FOUND, 10032, "Unknown SKU")
+    ApiError::coded(StatusCode::NOT_FOUND, 10027, "Unknown SKU")
 }
 
 fn unknown_entitlement() -> ApiError {

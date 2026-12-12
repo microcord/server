@@ -48,6 +48,7 @@ pub fn routes() -> Router<State> {
         .route(&format!("{app}/guilds/{{guild_id}}/commands/{{command_id}}/permissions"), get(get_permissions).put(put_permissions))
         .route(&format!("{app}/application-command-index"), get(app_index))
         .route("/guilds/{guild_id}/application-command-index", get(guild_index))
+        .route("/guilds/{guild_id}/application-commands/{application_id}", get(guild_app_commands))
         .route("/channels/{channel_id}/application-command-index", get(channel_index))
         .route("/users/@me/application-command-index", get(user_index))
         .route("/guilds/{guild_id}/applications", get(guild_applications))
@@ -1663,6 +1664,29 @@ async fn guild_index(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_
     let r = Runner { user_id: me.id, guild_id: Some(g.id), roles: &roles, perms, is_owner, channel_id: None, context: 0 };
     let apps = guild_apps(&state, g.id, me.id).await?;
     Ok(Json(build_index(&state, apps, Some(g.id), &r, true).await?))
+}
+
+/// One app's commands in a guild with their permission overrides, which the
+/// guild's Integrations page shows. Members who can't manage the guild see the
+/// commands without the overrides.
+async fn guild_app_commands(AxState(state): AxState<State>, Auth(me): Auth, Path((guild_id, application_id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+    let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
+    let app_id = parse_id("application_id", &application_id)?;
+    let (roles, perms, is_owner) = guild_runner_parts(&state, g.id, me.id).await?;
+    let r = Runner { user_id: me.id, guild_id: Some(g.id), roles: &roles, perms, is_owner, channel_id: None, context: 0 };
+    let apps: Vec<_> = guild_apps(&state, g.id, me.id).await?.into_iter().filter(|(a, _, _)| a.id == app_id).collect();
+    if apps.is_empty() {
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, 10002, "Unknown Application"));
+    }
+    let index = build_index(&state, apps, Some(g.id), &r, true).await?;
+    let permissions = if ctx.has(crate::permissions::MANAGE_GUILD) {
+        let rows: Vec<(i64, sqlx::types::Json<Value>)> =
+            sqlx::query_as("SELECT command_id, permissions FROM application_command_permissions WHERE guild_id = $1 AND application_id = $2").bind(g.id).bind(app_id).fetch_all(&state.db).await?;
+        rows.iter().map(|(c, p)| perms_json(app_id, g.id, *c, &p.0)).collect()
+    } else {
+        vec![]
+    };
+    Ok(Json(json!({"application_commands": index["application_commands"], "permissions": permissions})))
 }
 
 async fn channel_index(AxState(state): AxState<State>, Auth(me): Auth, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {

@@ -159,7 +159,7 @@ pub fn csv_error(errs: Vec<String>) -> Response {
 
 /// Reads `target_users_file` out of a multipart body: its ids, or the bad lines.
 pub async fn csv_from_multipart(mp: &mut Multipart) -> ApiResult<Option<Result<Vec<i64>, Vec<String>>>> {
-    let bad = |e: axum::extract::multipart::MultipartError| ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("Invalid form body ({e})"));
+    let bad = |e: axum::extract::multipart::MultipartError| ApiError::multipart(e);
     let mut out = None;
     while let Some(mut f) = mp.next_field().await.map_err(bad)? {
         if f.name() != Some("target_users_file") {

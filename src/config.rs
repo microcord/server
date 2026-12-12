@@ -106,7 +106,8 @@ pub struct ApiConfig {
     pub default_version: u8,
     /// Allowed CORS origins; `["*"]` allows any.
     pub cors_origins: Vec<String>,
-    /// Answer unknown routes with an empty 200 instead of 404 (keeps clients quiet).
+    /// Ignored. It used to answer unknown routes with `200 []`; unknown routes are
+    /// always a Discord-style 404 now. Kept so old config files still load.
     pub stub_unknown_routes: bool,
     /// Log every route that returned an error, to find gaps in compatibility.
     pub log_unhandled_routes: bool,
