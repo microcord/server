@@ -33,12 +33,24 @@ pub struct WebhookRow {
     pub name: String,
     pub avatar: Option<String>,
     pub token: String,
+    pub source_guild_id: Option<i64>,
+    pub source_channel_id: Option<i64>,
 }
 
-const COLUMNS: &str = "id, type, guild_id, channel_id, user_id, name, avatar, token";
+pub const COLUMNS: &str = "id, type, guild_id, channel_id, user_id, name, avatar, token, source_guild_id, source_channel_id";
 
 impl WebhookRow {
-    fn json(&self, state: &State, creator: Option<&UserRow>) -> Value {
+    pub fn json(&self, state: &State, creator: Option<&UserRow>) -> Value {
+        if self.kind == 2 {
+            // Follower webhooks have no token and point at what they follow.
+            return json!({
+                "id": self.id.to_string(), "type": 2, "guild_id": self.guild_id.to_string(),
+                "channel_id": self.channel_id.to_string(), "name": self.name, "avatar": self.avatar,
+                "application_id": null, "user": creator.map(|u| u.public_json()),
+                "source_guild": {"id": self.source_guild_id.map(|i| i.to_string())},
+                "source_channel": {"id": self.source_channel_id.map(|i| i.to_string())},
+            });
+        }
         let mut v = json!({
             "id": self.id.to_string(),
             "type": self.kind,
@@ -97,6 +109,9 @@ async fn hook(state: &State, id: &str) -> ApiResult<WebhookRow> {
 
 async fn hook_by_token(state: &State, id: &str, token: &str) -> ApiResult<WebhookRow> {
     let h = hook(state, id).await?;
+    if h.kind != 1 {
+        return Err(unknown());
+    }
     // Constant-time compare.
     let ok = h.token.len() == token.len() && h.token.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
     if !ok {

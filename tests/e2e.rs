@@ -2308,3 +2308,42 @@ async fn templates_and_client_lookups() {
     let (st, _) = s.get("/gifs/trending?provider=tenor", &a).await;
     assert_eq!(st, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn announcement_follow_and_publish() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("an").await;
+    let (src_gid, _) = s.guild(&a).await;
+    let (_dst_gid, dst) = s.guild(&a).await;
+    let (st, news) = s.post(&format!("/guilds/{src_gid}/channels"), &a, json!({"name": "news", "type": 5})).await;
+    assert_eq!(st, 200, "{news}");
+    let news = news["id"].as_str().unwrap().to_string();
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    ga.identify(&a, MODERN_CAPS).await;
+
+    // Only announcement channels can be followed.
+    let (st, _) = s.post(&format!("/channels/{dst}/followers"), &a, json!({"webhook_channel_id": dst})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, f) = s.post(&format!("/channels/{news}/followers"), &a, json!({"webhook_channel_id": dst})).await;
+    assert_eq!(st, 200, "{f}");
+    assert_eq!(f["channel_id"], news.as_str());
+    assert_eq!(ga.wait("MESSAGE_CREATE").await["type"], 12);
+    let (_, hooks) = s.get(&format!("/channels/{dst}/webhooks"), &a).await;
+    let hook = hooks.as_array().unwrap().iter().find(|h| h["type"] == 2).expect("follower webhook").clone();
+    assert_eq!(hook["source_channel"]["id"], news.as_str());
+    assert!(hook.get("token").is_none());
+
+    let (_, m) = s.post(&format!("/channels/{news}/messages"), &a, json!({"content": "Version 2 is out"})).await;
+    let mid = m["id"].as_str().unwrap().to_string();
+    ga.wait("MESSAGE_CREATE").await;
+    let (st, p) = s.post(&format!("/channels/{news}/messages/{mid}/crosspost"), &a, json!({})).await;
+    assert_eq!(st, 200, "{p}");
+    assert_eq!(p["flags"], 1);
+    assert_eq!(ga.wait("MESSAGE_UPDATE").await["flags"], 1);
+    let copy = ga.wait("MESSAGE_CREATE").await;
+    assert_eq!((copy["channel_id"].clone(), copy["content"].clone(), copy["flags"].clone()), (json!(dst), json!("Version 2 is out"), json!(2)));
+    assert_eq!(copy["message_reference"]["message_id"], mid.as_str());
+    assert_eq!(copy["webhook_id"], hook["id"]);
+    let (st, again) = s.post(&format!("/channels/{news}/messages/{mid}/crosspost"), &a, json!({})).await;
+    assert_eq!((st, again["code"].clone()), (StatusCode::BAD_REQUEST, json!(40033)));
+}

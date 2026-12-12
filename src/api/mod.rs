@@ -14,6 +14,7 @@ pub mod stage;
 pub mod automod;
 pub mod templates;
 pub mod lookups;
+pub mod announce;
 pub mod guilds;
 pub mod invites;
 pub mod misc;
@@ -104,6 +105,7 @@ fn routes() -> Router<State> {
         .merge(automod::routes())
         .merge(templates::routes())
         .merge(lookups::routes())
+        .merge(announce::routes())
         .merge(webhooks::routes())
         .merge(audit::routes())
 }
