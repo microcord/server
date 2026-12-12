@@ -83,6 +83,8 @@ pub struct Hub {
     pub cluster_started: std::sync::atomic::AtomicBool,
     /// Resumes waiting for another node to hand over a session, by request id.
     pub resume_waits: DashMap<String, tokio::sync::oneshot::Sender<Value>>,
+    /// Lazy member lists shared between sessions.
+    pub lists: memberlist::ListCache,
 }
 
 impl Hub {
@@ -167,6 +169,8 @@ pub struct Session {
     reactions: StdMutex<HashMap<(String, String), Vec<Value>>>,
     /// The auth session (token) this gateway session logged in with.
     auth_hash: StdMutex<String>,
+    /// Guilds whose member lists will be sent again shortly (changes are batched).
+    lists_pending: StdMutex<HashSet<i64>>,
 }
 
 /// Bus event (never sent to clients) that ends gateway sessions whose auth session was logged out.
@@ -194,6 +198,7 @@ impl Session {
             full_member_requests: StdMutex::new(HashMap::new()),
             reactions: StdMutex::new(HashMap::new()),
             auth_hash: StdMutex::new(String::new()),
+            lists_pending: StdMutex::new(HashSet::new()),
             info: StdMutex::new(SessionInfo { client_info: json!({"client": "web", "os": "unknown", "version": 0}), status: "online".into(), activities: json!([]) }),
         }
     }
@@ -268,6 +273,7 @@ impl Session {
 
 pub fn router(state: State) -> Router {
     cluster::start(state.clone());
+    memberlist::start(state.clone());
     Router::new()
         .route("/", get(upgrade))
         .route("/remote-auth", get(crate::api::remote_auth::upgrade))
@@ -875,16 +881,9 @@ fn broadcast_presence(state: &State, sess: &Session) {
 const VISIBILITY_EVENTS: &[&str] =
     &["GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE", "GUILD_ROLE_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE", "GUILD_MEMBER_UPDATE", "GUILD_UPDATE", "THREAD_CREATE", "THREAD_UPDATE", "THREAD_DELETE", "THREAD_MEMBERS_UPDATE"];
 
-/// Events that change a lazy member list.
-const LIST_EVENTS: &[&str] = &[
-    "GUILD_MEMBER_ADD",
-    "GUILD_MEMBER_REMOVE",
-    "GUILD_MEMBER_UPDATE",
-    "PRESENCE_UPDATE",
-    "GUILD_ROLE_UPDATE",
-    "GUILD_ROLE_DELETE",
-    "CHANNEL_UPDATE",
-];
+use memberlist::LIST_EVENTS;
+/// How long member-list changes are gathered before a session gets the new list.
+const LIST_BATCH: Duration = Duration::from_millis(250);
 
 async fn pump(state: State, sess: Arc<Session>, mut rx: broadcast::Receiver<Event>) {
     let timeout = Duration::from_secs(state.cfg.gateway.resume_timeout_secs);
@@ -1034,7 +1033,9 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
             }
             _ => {}
         }
-        if VISIBILITY_EVENTS.contains(&name) {
+        // Another member's roles don't change what this user can see.
+        let someone_else = name == "GUILD_MEMBER_UPDATE" && ev.data["user"]["id"].as_str().is_some_and(|u| u != uid.to_string());
+        if VISIBILITY_EVENTS.contains(&name) && !someone_else {
             if let Target::Guild { guild_id, .. } = &ev.target {
                 // Remember what was hidden, to tell the client about threads in channels it can now see.
                 let hidden: Vec<i64> = r.visible.iter().filter(|(_, v)| !**v).map(|(c, _)| *c).collect();
@@ -1123,25 +1124,42 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
             Target::Guild { guild_id, .. } => Some(guild_id),
             _ => None,
         } {
-            let subs = sess.routing.lock().unwrap().lists.get(&gid).cloned();
-            if let Some(subs) = subs {
-                for (cid, ranges) in subs {
-                    send_list(state, sess, gid, cid, &ranges).await;
-                }
-            }
+            schedule_lists(state, sess, gid);
         }
     }
 }
 
 async fn send_list(state: &State, sess: &Session, gid: i64, cid: i64, ranges: &[(usize, usize)]) {
-    let Ok(Some(ch)) = crate::db::channel(&state.db, cid).await else { return };
-    if ch.guild_id != Some(gid) || !can_view(state, sess, gid, cid).await {
+    let built = match memberlist::get(state, gid, cid).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return,
+        Err(e) => return tracing::warn!("member list failed: {e:?}"),
+    };
+    if !can_view(state, sess, gid, cid).await {
         return;
     }
-    match memberlist::build(state, gid, &ch, ranges).await {
-        Ok(v) => sess.push("GUILD_MEMBER_LIST_UPDATE", v, state.cfg.gateway.resume_buffer).await,
-        Err(e) => tracing::warn!("member list failed: {e:?}"),
+    sess.push("GUILD_MEMBER_LIST_UPDATE", built.payload(ranges), state.cfg.gateway.resume_buffer).await;
+}
+
+/// Sends a session its subscribed lists of a guild again after a short pause, so a burst
+/// of changes (say, many people coming online) becomes one update, and the event pump
+/// never waits on building lists.
+fn schedule_lists(state: &State, sess: &Arc<Session>, gid: i64) {
+    if !sess.routing.lock().unwrap().lists.contains_key(&gid) || !sess.lists_pending.lock().unwrap().insert(gid) {
+        return;
     }
+    let (state, sess) = (state.clone(), sess.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(LIST_BATCH).await;
+        sess.lists_pending.lock().unwrap().remove(&gid);
+        if sess.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let subs = sess.routing.lock().unwrap().lists.get(&gid).cloned();
+        for (cid, ranges) in subs.unwrap_or_default() {
+            send_list(&state, &sess, gid, cid, &ranges).await;
+        }
+    });
 }
 
 /// Channels whose member list one session may follow per guild.

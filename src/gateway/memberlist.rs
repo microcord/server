@@ -1,8 +1,13 @@
 //! Lazy member list (opcode 14 / 37 → GUILD_MEMBER_LIST_UPDATE).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
+use dashmap::DashMap;
 use serde_json::{json, Value};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::error::ApiResult;
 use crate::models::ChannelRow;
@@ -64,8 +69,147 @@ pub fn list_id(overwrites: &[Overwrite]) -> String {
     murmur3_32(parts.join(",").as_bytes(), 0).to_string()
 }
 
+/// Events that change a lazy member list.
+pub const LIST_EVENTS: &[&str] = &[
+    "GUILD_MEMBER_ADD",
+    "GUILD_MEMBER_REMOVE",
+    "GUILD_MEMBER_UPDATE",
+    "PRESENCE_UPDATE",
+    "GUILD_ROLE_UPDATE",
+    "GUILD_ROLE_DELETE",
+    "CHANNEL_UPDATE",
+];
+
+/// A built list is reused at most this long, even if nothing seemed to change.
+const MAX_AGE: Duration = Duration::from_secs(30);
+/// Range sets remembered per built list (clients mostly ask for the same few).
+const MAX_PAYLOADS: usize = 32;
+
+/// One channel's member list, built once and shared by every session that follows it.
+pub struct Built {
+    generation: u64,
+    built_at: Instant,
+    header: Value,
+    items: Vec<Value>,
+    payloads: StdMutex<HashMap<Vec<(usize, usize)>, Arc<Value>>>,
+}
+
+impl Built {
+    /// The GUILD_MEMBER_LIST_UPDATE for these ranges.
+    pub fn payload(&self, ranges: &[(usize, usize)]) -> Arc<Value> {
+        if let Some(p) = self.payloads.lock().unwrap().get(ranges) {
+            return p.clone();
+        }
+        let mut ops = vec![];
+        for (start, end) in ranges {
+            let end = (*end).min(start.saturating_add(199));
+            let slice: Vec<Value> = self.items.iter().skip(*start).take(end.saturating_sub(*start) + 1).cloned().collect();
+            ops.push(json!({"op": "SYNC", "range": [start, end], "items": slice}));
+        }
+        let mut v = self.header.clone();
+        v["ops"] = Value::Array(ops);
+        let v = Arc::new(v);
+        let mut p = self.payloads.lock().unwrap();
+        if p.len() < MAX_PAYLOADS {
+            p.insert(ranges.to_vec(), v.clone());
+        }
+        v
+    }
+}
+
+/// Member lists shared between sessions. Each guild has a generation that moves on
+/// every event that can change its lists, so a storm of presence changes costs one
+/// rebuild per list rather than one per watching session.
+#[derive(Default)]
+pub struct ListCache {
+    generations: DashMap<i64, u64>,
+    entries: DashMap<(i64, i64), Arc<tokio::sync::Mutex<Option<Arc<Built>>>>>,
+    watcher_started: AtomicBool,
+}
+
+impl ListCache {
+    fn generation(&self, guild_id: i64) -> u64 {
+        self.generations.get(&guild_id).map(|g| *g).unwrap_or(0)
+    }
+
+    fn bump(&self, guild_id: i64) {
+        *self.generations.entry(guild_id).or_insert(0) += 1;
+    }
+
+    fn bump_all(&self) {
+        for mut g in self.generations.iter_mut() {
+            *g += 1;
+        }
+        self.entries.clear();
+    }
+
+    /// Drops lists nobody asked for in a while.
+    fn sweep(&self) {
+        self.entries.retain(|_, slot| match slot.try_lock() {
+            Ok(b) => b.as_ref().is_some_and(|b| b.built_at.elapsed() < MAX_AGE),
+            Err(_) => true,
+        });
+    }
+}
+
+/// Starts the task that moves list generations on as events go by (once per process).
+pub fn start(state: State) {
+    if state.gateway.lists.watcher_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut rx = state.bus.subscribe();
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Ok(ev) => {
+                        if let crate::bus::Target::Guild { guild_id, .. } = ev.target {
+                            if LIST_EVENTS.contains(&ev.name.as_str()) {
+                                state.gateway.lists.bump(guild_id);
+                            }
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => state.gateway.lists.bump_all(),
+                    Err(RecvError::Closed) => break,
+                },
+                _ = tick.tick() => state.gateway.lists.sweep(),
+            }
+        }
+    });
+}
+
+/// A channel's member list, from the cache when nothing changed since it was built.
+/// `None` when the channel doesn't exist or isn't in that guild.
+pub async fn get(state: &State, guild_id: i64, channel_id: i64) -> ApiResult<Option<Arc<Built>>> {
+    let cache = &state.gateway.lists;
+    let generation = cache.generation(guild_id);
+    let slot = cache.entries.entry((guild_id, channel_id)).or_default().clone();
+    let mut slot = slot.lock().await;
+    if let Some(b) = slot.as_ref() {
+        if b.generation == generation && b.built_at.elapsed() < MAX_AGE {
+            return Ok(Some(b.clone()));
+        }
+    }
+    let ch = match crate::db::channel(&state.db, channel_id).await? {
+        Some(ch) if ch.guild_id == Some(guild_id) => ch,
+        _ => {
+            *slot = None;
+            return Ok(None);
+        }
+    };
+    let built = Arc::new(build_items(state, guild_id, &ch, generation).await?);
+    *slot = Some(built.clone());
+    Ok(Some(built))
+}
+
 /// Builds the SYNC operations for the requested ranges of a channel's member list.
 pub async fn build(state: &State, guild_id: i64, ch: &ChannelRow, ranges: &[(usize, usize)]) -> ApiResult<Value> {
+    let b = build_items(state, guild_id, ch, 0).await?;
+    Ok((*b.payload(ranges)).clone())
+}
+
+async fn build_items(state: &State, guild_id: i64, ch: &ChannelRow, generation: u64) -> ApiResult<Built> {
     let db = &state.db;
     let g = crate::db::guild(db, guild_id).await?.ok_or_else(crate::error::ApiError::unknown_guild)?;
     let roles = crate::db::roles(db, guild_id).await?;
@@ -136,20 +280,19 @@ pub async fn build(state: &State, guild_id: i64, ch: &ChannelRow, ranges: &[(usi
         }
     }
 
-    let mut ops = vec![];
-    for (start, end) in ranges {
-        let end = (*end).min(start.saturating_add(199));
-        let slice: Vec<Value> = items.iter().skip(*start).take(end.saturating_sub(*start) + 1).cloned().collect();
-        ops.push(json!({"op": "SYNC", "range": [start, end], "items": slice}));
-    }
-    Ok(json!({
-        "guild_id": guild_id.to_string(),
-        "id": list_id(ch.overwrites()),
-        "member_count": visible.len(),
-        "online_count": online_count,
-        "groups": group_counts,
-        "ops": ops,
-    }))
+    Ok(Built {
+        generation,
+        built_at: Instant::now(),
+        header: json!({
+            "guild_id": guild_id.to_string(),
+            "id": list_id(ch.overwrites()),
+            "member_count": visible.len(),
+            "online_count": online_count,
+            "groups": group_counts,
+        }),
+        items,
+        payloads: StdMutex::new(HashMap::new()),
+    })
 }
 
 /// Parses `channels: {id: [[0, 99], ...]}` from a subscription payload.
