@@ -193,6 +193,18 @@ async fn grant_with_nonce(state: &State, a: &AppRow, user_id: Option<i64>, scope
     Ok(v)
 }
 
+/// Scopes only a client that proved itself with its secret may hold. Anyone can act
+/// as a public client, so a token from one could set a user's own linked-roles data.
+const SECRET_ONLY_SCOPES: &[&str] = &["role_connections.write"];
+
+/// `scopes` without those a client that didn't send its secret may not hold.
+fn for_client(scopes: Vec<String>, authenticated: bool) -> Vec<String> {
+    if authenticated {
+        return scopes;
+    }
+    scopes.into_iter().filter(|s| !SECRET_ONLY_SCOPES.contains(&s.as_str())).collect()
+}
+
 async fn token(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form<TokenForm>) -> ApiResult<Response> {
     let Some((a, authenticated)) = client(&state, &headers, &f).await? else {
         return Ok((StatusCode::UNAUTHORIZED, Json(json!({"error": "invalid_client"}))).into_response());
@@ -222,6 +234,7 @@ async fn token(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form
             if challenge.is_none() && !authenticated {
                 return Ok(oauth_error("invalid_client", "A client secret or PKCE is required."));
             }
+            let scopes = for_client(scopes, authenticated);
             Ok(Json(grant_with_nonce(&state, &a, Some(uid), &scopes, true, nonce.as_deref()).await?).into_response())
         }
         "refresh_token" => {
@@ -238,6 +251,7 @@ async fn token(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form
             let Some((uid, scopes)) = row else {
                 return Ok(oauth_error("invalid_grant", "Invalid \"refresh_token\" in request."));
             };
+            let scopes = for_client(scopes, authenticated);
             Ok(Json(grant(&state, &a, uid, &scopes, true).await?).into_response())
         }
         "client_credentials" => {
@@ -278,6 +292,7 @@ async fn token(AxState(state): AxState<State>, headers: HeaderMap, Form(f): Form
                 return Ok(oauth_error("invalid_grant", "Invalid \"device_code\" in request."));
             }
             let _ = aid;
+            let scopes = for_client(scopes, authenticated);
             Ok(Json(grant(&state, &a, Some(uid), &scopes, true).await?).into_response())
         }
         _ => Ok(oauth_error("unsupported_grant_type", "Unsupported grant type")),

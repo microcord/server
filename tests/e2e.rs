@@ -5826,6 +5826,21 @@ async fn public_oauth2_clients_must_use_pkce_and_get_no_app_tokens() {
     let form = vec![("grant_type", "authorization_code".into()), ("code", code), ("redirect_uri", redirect.to_string()), ("client_id", app_id.clone())];
     let (st, v) = post(form, Some("Bearer whatever")).await;
     assert_eq!((st, v["error"].clone()), (400, json!("invalid_client")), "{v}");
+
+    // A public client's token never carries role_connections.write: anyone can act as
+    // that client, so it would let users write their own linked-roles data.
+    let verifier = "v".repeat(43);
+    let (_, r) = s
+        .post(&format!("/oauth2/authorize?client_id={app_id}&scope=identify+role_connections.write&response_type=code&redirect_uri={redirect}&code_challenge={verifier}&code_challenge_method=plain"), &user, json!({"authorize": true}))
+        .await;
+    let loc = url::Url::parse(r["location"].as_str().unwrap()).unwrap();
+    let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    let form = vec![("grant_type", "authorization_code".into()), ("code", code), ("redirect_uri", redirect.to_string()), ("client_id", app_id.clone()), ("code_verifier", verifier)];
+    let (st, v) = post(form, None).await;
+    assert_eq!((st, v["scope"].clone()), (200, json!("identify")), "{v}");
+    let bearer = format!("Bearer {}", v["access_token"].as_str().unwrap());
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/users/@me/applications/{app_id}/role-connection"), Some(&bearer), Some(json!({"platform_name": "Mine"}))).await;
+    assert!(st.is_client_error(), "{st}");
 }
 
 #[tokio::test]
