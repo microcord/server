@@ -517,6 +517,8 @@ pub struct VoiceConfig {
     pub heartbeat_interval_ms: u64,
     /// Most people who can watch one Go Live stream at once; 0 means no limit.
     pub max_stream_viewers: usize,
+    /// Offer DAVE end-to-end encryption to clients that support it.
+    pub dave: bool,
 }
 
 impl Default for VoiceConfig {
@@ -532,6 +534,7 @@ impl Default for VoiceConfig {
             token_ttl_secs: 300,
             heartbeat_interval_ms: 13_750,
             max_stream_viewers: 50,
+            dave: true,
         }
     }
 }

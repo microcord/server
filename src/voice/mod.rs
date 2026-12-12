@@ -7,10 +7,11 @@
 //! own nonce counter. Media is never mixed or decoded.
 //!
 //! Supported modes are the two `rtpsize` AEAD ones Discord clients offer today.
-//! End-to-end encryption (DAVE) is not offered, so clients fall back to
-//! transport encryption.
+//! On top of that, clients that support DAVE encrypt media end to end; the
+//! server only runs their key exchange (see `dave`).
 
 pub mod crypto;
+pub mod dave;
 pub mod udp;
 
 use std::collections::HashMap;
@@ -82,6 +83,8 @@ pub struct Peer {
     video: Mutex<Option<Value>>,
     out: Mutex<Option<mpsc::UnboundedSender<Out>>>,
     conn: AtomicU64,
+    /// The client supports DAVE (end-to-end encryption).
+    pub dave: bool,
 }
 
 impl Peer {
@@ -90,10 +93,18 @@ impl Peer {
             let _ = tx.send(Out::Op(op, d));
         }
     }
+
+    /// A binary message: the opcode byte, then its payload.
+    fn send_bin(&self, m: Vec<u8>) {
+        if let Some(tx) = self.out.lock().unwrap().as_ref() {
+            let _ = tx.send(Out::Bin(m));
+        }
+    }
 }
 
 enum Out {
     Op(u64, Value),
+    Bin(Vec<u8>),
     Close(u16, &'static str),
 }
 
@@ -108,6 +119,9 @@ pub struct VoiceServer {
     pub public_ip: String,
     pub public_port: u16,
     pub udp: Arc<tokio::net::UdpSocket>,
+    /// The server's DAVE identity and each room's MLS group.
+    pub dave_sender: dave::ExternalSender,
+    pub groups: DashMap<i64, Arc<Mutex<dave::Group>>>,
 }
 
 impl VoiceServer {
@@ -147,7 +161,7 @@ impl VoiceServer {
     /// the others in the room.
     /// `guild_id` None means a DM or group DM call, whose peers carry the
     /// channel id in place of a guild id.
-    pub fn kick_stale(&self, guild_id: Option<i64>, user_id: i64, channel_id: Option<i64>, session_id: Option<&str>) {
+    pub fn kick_stale(self: &Arc<Self>, guild_id: Option<i64>, user_id: i64, channel_id: Option<i64>, session_id: Option<&str>) {
         let scope = |p: &Peer| match guild_id {
             Some(g) => p.guild_id == g,
             None => p.guild_id == p.channel_id,
@@ -166,6 +180,7 @@ impl VoiceServer {
                 for o in self.others(&p) {
                     o.send(op::CLIENT_DISCONNECT, json!({"user_id": p.user_id.to_string()}));
                 }
+                self.dave_leave(&p);
             }
         }
     }
@@ -189,6 +204,8 @@ pub async fn start(state: State) -> anyhow::Result<(Router, Arc<VoiceServer>)> {
         by_ssrc: DashMap::new(),
         next_ssrc: AtomicU32::new(rand::random::<u32>() % 1_000_000 * 4 + 4),
         next_conn: AtomicU64::new(1),
+        dave_sender: dave::ExternalSender::new(),
+        groups: DashMap::new(),
     });
     tokio::spawn(udp::run(server.clone()));
     tokio::spawn(watch_states(server.clone()));
@@ -250,6 +267,13 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
                     }
                     Message::Text(v.to_string().into())
                 }
+                // Binary messages carry a 16-bit sequence number before the opcode.
+                Out::Bin(m) => {
+                    seq += 1;
+                    let mut b = (seq as u16).to_be_bytes().to_vec();
+                    b.extend_from_slice(&m);
+                    Message::Binary(b.into())
+                }
                 Out::Close(code, reason) => {
                     let _ = sink.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
                     break;
@@ -280,8 +304,17 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
                     break;
                 }
             },
-            // Binary frames carry DAVE (end-to-end encryption) messages, which aren't offered.
-            Message::Binary(_) => continue,
+            // Binary frames carry DAVE key exchange messages.
+            Message::Binary(b) => {
+                match conn.peer.clone() {
+                    Some(p) => conn.server.dave_binary(&p, &b),
+                    None => {
+                        let _ = conn.tx.send(Out::Close(close::NOT_AUTHENTICATED, "Not authenticated"));
+                        break;
+                    }
+                }
+                continue;
+            }
             Message::Close(_) => break,
             _ => continue,
         };
@@ -303,6 +336,7 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
                     for o in server.others(&p) {
                         o.send(op::CLIENT_DISCONNECT, json!({"user_id": p.user_id.to_string()}));
                     }
+                    server.dave_leave(&p);
                 }
             });
         }
@@ -361,8 +395,12 @@ impl Conn {
                     o.send(op::VIDEO, v.clone());
                 }
             }
+            dave::op::READY_FOR_TRANSITION | dave::op::INVALID_COMMIT_WELCOME => {
+                let p = self.peer()?.clone();
+                self.server.dave_json(&p, opcode, &d);
+            }
             // Client-side notices Discord's server simply accepts.
-            10 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 => {}
+            10 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 25 | 26 | 27 | 28 | 29 | 30 => {}
             _ => return Err((close::UNKNOWN_OPCODE, "Unknown opcode")),
         }
         Ok(())
@@ -398,6 +436,7 @@ impl Conn {
             video: Mutex::new(None),
             out: Mutex::new(Some(self.tx.clone())),
             conn: AtomicU64::new(self.id),
+            dave: d.get("max_dave_protocol_version").and_then(|v| v.as_u64()).unwrap_or(0) >= dave::VERSION as u64,
         });
         if let Some(old) = self.server.add(peer.clone()) {
             // The same user connecting again replaces the old connection.
@@ -408,6 +447,7 @@ impl Conn {
             for s in [old.ssrc, old.ssrc + 1, old.ssrc + 2] {
                 self.server.by_ssrc.remove_if(&s, |_, v| Arc::ptr_eq(v, &old));
             }
+            self.server.dave_leave(&old);
         }
         let modes: Vec<&str> = Mode::ALL.iter().map(|m| m.name()).collect();
         let video = d.get("video").and_then(|v| v.as_bool()).unwrap_or(false) || d.get("streams").is_some();
@@ -446,6 +486,7 @@ impl Conn {
         }
         let key: [u8; 32] = rand::random();
         *p.key.lock().unwrap() = Some((key, mode));
+        let dave_version = self.server.dave_join(&p);
         self.send(
             op::SESSION_DESCRIPTION,
             json!({
@@ -454,9 +495,12 @@ impl Conn {
                 "audio_codec": "opus",
                 "video_codec": "H264",
                 "media_session_id": format!("{:032x}", rand::random::<u128>()),
-                "dave_protocol_version": 0,
+                "dave_protocol_version": dave_version,
             }),
         );
+        if dave_version != 0 {
+            self.server.dave_external_sender(&p);
+        }
         // Introduce everyone already here, and announce the newcomer to them.
         let others = self.server.others(&p);
         if !others.is_empty() {

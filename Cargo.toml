@@ -44,6 +44,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 url = "2"
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
+p256 = { version = "0.13", features = ["ecdsa"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.26"

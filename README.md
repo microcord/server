@@ -4,8 +4,8 @@ A self-hosted backend that speaks Discord's client API: REST under `/api/v6`–`
 the WebSocket gateway, and a small CDN. Written in Rust (axum, tokio, sqlx) on Postgres.
 The API reference used throughout is Discord Userdoccers.
 
-**Status: stages 1 to 5 built, plus a compatibility pass. Not yet tried with the official
-Discord app, and voice has no end-to-end encryption (DAVE).**
+**Status: stages 1 to 5 built, plus a compatibility pass and DAVE end-to-end voice
+encryption. Not yet tried with the official Discord app.**
 
 What works, roughly in the order it was built:
 
@@ -23,7 +23,8 @@ What works, roughly in the order it was built:
   regex and mention rules that block, alert or time out), server templates, welcome screen,
   onboarding, widget, saved messages, notification settings.
 - **Voice:** voice channels, stages and stage instances, the soundboard, calls in DMs and
-  group DMs (ringing, `CALL_CREATE`/`CALL_UPDATE`), and Go Live streams.
+  group DMs (ringing, `CALL_CREATE`/`CALL_UPDATE`), Go Live streams, and DAVE end-to-end
+  encryption.
 
 [`COVERAGE.md`](COVERAGE.md) lists which documented routes answer and which don't.
 
@@ -113,10 +114,16 @@ Calls in DMs and group DMs use the same server: joining the DM's voice starts th
 and rings the others. Go Live streams (gateway opcodes 18 to 22) get their own voice
 session on the same endpoint; `voice.max_stream_viewers` caps the audience.
 
-Not yet: end-to-end encryption and RTCP passthrough. dcb offers DAVE protocol version 0,
-which bots and discord.py accept. Discord's own app requires DAVE on Discord's servers;
-whether it still joins a server that offers version 0 is untested. Adding DAVE means an
-MLS implementation (for example openmls) and the DAVE frame format. `scripts/compat/dpy_voice.py`
+End-to-end encryption (DAVE, protocol version 1) is on by default (`voice.dave`). Clients
+encrypt media themselves with keys from an MLS group; dcb runs the group's key exchange
+as its external sender (proposes adds and removes, picks the winning commit, forwards
+welcomes, and tells clients when to switch keys) and never sees media keys. When a client
+without DAVE joins, the room falls back to transport encryption; when the last one leaves,
+it goes back to DAVE. `scripts/compat/dpy_dave.py` checks all of this with discord.py and
+the davey library: groups growing, shrinking, falling back and starting over.
+
+Not yet: RTCP passthrough, and DAVE for Go Live viewers has not been tested.
+`scripts/compat/dpy_voice.py`
 checks that two discord.py clients can join a channel and hear each other.
 
 ## Tests
@@ -139,7 +146,7 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 - `src/permissions.rs`: Discord's permission math, with overwrites and timeouts
 - `src/bus.rs`: event fan-out between the REST side and gateway sessions
 - `src/cdn.rs`: serves stored files at Discord CDN paths, takes direct uploads
-- `src/voice/`: voice WebSocket, transport encryption, UDP relay; `src/api/voice.rs`: voice states
+- `src/voice/`: voice WebSocket, transport encryption, DAVE key exchange (`dave.rs`), UDP relay; `src/api/voice.rs`: voice states
 - `src/storage.rs`: where files live (local disk), image checks; `src/s3.rs`: S3-compatible storage
 - `migrations/`: the Postgres schema (never edit an applied migration; add a new file)
 - `scripts/compat/route_coverage.py`: rebuilds `COVERAGE.md` from a Userdoccers checkout
@@ -152,5 +159,5 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 4. Shared event bus and horizontal scaling: Postgres bus, shared rate limits and cross-node RESUME done
 5. Voice and stages, DM calls, Go Live, soundboard (done)
 6. Compatibility pass (in progress): templates, announcements, search tabs, notes, AutoMod
-   events done. Next: DAVE, MFA (TOTP and security keys), account disable and delete,
+   events, DAVE done. Next: MFA (TOTP and security keys), account disable and delete,
    join requests, application commands and interactions, then trying the official app

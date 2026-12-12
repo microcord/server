@@ -59,6 +59,7 @@ udp_public_port = 0                    # 0 = the port udp_bind got
 token_ttl_secs = 300                   # how long a VOICE_SERVER_UPDATE token can be used
 heartbeat_interval_ms = 13750
 max_stream_viewers = 50                # people who can watch one Go Live stream at once; 0 = no limit
+dave = true                            # end-to-end encryption for clients that support it (DAVE)
 
 [database]
 url = "postgres://dcb@localhost/dcb"
