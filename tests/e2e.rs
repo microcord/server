@@ -7010,3 +7010,56 @@ async fn invites_for_chosen_users_and_with_roles() {
     assert_eq!(st, 200, "plain invites still work: {v}");
     assert!(v.get("roles").is_none());
 }
+
+#[tokio::test]
+async fn app_skus_and_test_entitlements() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("ent_a").await;
+    let (b, b_id) = s.user("ent_b").await;
+    let (c, _) = s.user("ent_c").await;
+    let (bot, app_id) = s.app_bot(&a, "Premium Bot").await;
+    let mut gw = Gw::connect(&s, "v=9").await;
+    gw.identify(&b, 0).await;
+
+    let (st, sku) = s.post("/store/skus", &a, json!({"application_id": app_id, "type": 3, "name": {"default": "Gem Pack"}, "flags": 4})).await;
+    assert_eq!(st, 200, "{sku}");
+    assert_eq!((sku["slug"].clone(), sku["flags"].clone()), (json!("gem-pack"), json!(4)));
+    let sku_id = sku["id"].as_str().unwrap().to_string();
+    let (_, list) = s.get(&format!("/applications/{app_id}/skus"), &bot).await;
+    assert_eq!(list[0]["id"], sku_id.as_str());
+    let (st, _) = s.post("/store/skus", &c, json!({"application_id": app_id, "type": 3, "name": "x"})).await;
+    assert!(st.is_client_error());
+    let (st, _) = s.get(&format!("/store/skus/{sku_id}"), &c).await;
+    assert_eq!(st, 404);
+
+    let base = format!("/applications/{app_id}/entitlements");
+    let (st, v) = s.post(&base, &a, json!({"sku_id": "1", "owner_id": b_id, "owner_type": 2})).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10032)));
+    let (st, e) = s.post(&base, &a, json!({"sku_id": sku_id, "owner_id": b_id, "owner_type": 2})).await;
+    assert_eq!(st, 200, "{e}");
+    assert_eq!((e["type"].clone(), e["user_id"].clone()), (json!(4), json!(b_id)));
+    assert!(e.get("ends_at").is_none());
+    let eid = e["id"].as_str().unwrap().to_string();
+    assert_eq!(gw.wait("ENTITLEMENT_CREATE").await["id"], eid.as_str());
+
+    let (_, v) = s.get(&format!("{base}?user_id={b_id}&sku_ids={sku_id}"), &bot).await;
+    assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
+    let (_, v) = s.get("/users/@me/entitlements?with_sku=true", &b).await;
+    assert_eq!(v[0]["sku"]["name"], "Gem Pack", "{v}");
+    let (st, _) = s.post(&format!("{base}/{eid}/consume"), &bot, json!({})).await;
+    assert_eq!(st, 204);
+    assert_eq!(gw.wait("ENTITLEMENT_UPDATE").await["consumed"], true);
+    let (_, v) = s.get(&format!("/users/@me/applications/{app_id}/entitlements"), &b).await;
+    assert_eq!(v, json!([]), "consumed ones are left out by default");
+
+    let (st, _) = s.req(M::DELETE, &format!("{base}/{eid}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    assert_eq!(gw.wait("ENTITLEMENT_DELETE").await["deleted"], true);
+    let (_, v) = s.get(&base, &bot).await;
+    assert_eq!(v, json!([]));
+    let (_, v) = s.get(&format!("{base}?exclude_deleted=false"), &bot).await;
+    assert_eq!(v[0]["deleted"], true);
+    let (st, _) = s.get(&format!("{base}/{eid}"), &c).await;
+    assert!(st.is_client_error());
+}

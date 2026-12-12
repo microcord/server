@@ -688,7 +688,7 @@ async fn interaction_payload(state: &State, ix: &InteractionRow, p: &Prepared, m
         "version": 1,
         "app_permissions": app_perms.to_string(),
         "locale": me.locale,
-        "entitlements": [],
+        "entitlements": super::entitlements::active(state, p.app.id, me.id, ix.guild_id).await?,
         "entitlement_sku_ids": [],
         "authorizing_integration_owners": Value::Object(owners),
         "context": context,
