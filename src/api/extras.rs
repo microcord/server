@@ -98,7 +98,7 @@ async fn add_role_members(
             .execute(&state.db)
             .await?;
         if changed.rows_affected() > 0 || crate::db::member(&state.db, g.id, uid).await?.is_some() {
-            out.insert(uid.to_string(), super::guilds::member_update_dispatch(&state, g.id, uid).await?);
+            out.insert(uid.to_string(), super::members::member_update_dispatch(&state, g.id, uid).await?);
         }
     }
     Ok(Json(Value::Object(out)))

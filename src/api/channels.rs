@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::audit::AuditReason;
-use super::guilds::{validate_channel_name, ChannelBody};
+use super::guild_channels::{validate_channel_name, ChannelBody};
 use super::{no_content, parse_id, Auth};
 use crate::bus::Target;
 use crate::db::PermContext;
@@ -228,7 +228,7 @@ async fn patch_channel(
     }
     sqlx::query("UPDATE guilds SET version = version + 1 WHERE id = $1").bind(gid).execute(&mut *tx).await?;
     tx.commit().await?;
-    super::guilds::apply_channel_defaults(&state, cid, a.ch.kind, &b).await?;
+    super::guild_channels::apply_channel_defaults(&state, cid, a.ch.kind, &b).await?;
     let ch = crate::db::channel(&state.db, cid).await?.ok_or_else(ApiError::unknown_channel)?;
     let v = ch.json(true);
     // Overwrite edits can hide the channel from members, so send to the whole guild.

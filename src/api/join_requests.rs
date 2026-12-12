@@ -176,7 +176,7 @@ async fn set_status(state: &State, r: &JoinRequest, status: &str, by: Option<i64
                 .execute(&state.db)
                 .await?;
             if changed.rows_affected() > 0 {
-                super::guilds::member_update_dispatch(state, r.guild_id, r.user_id).await?;
+                super::members::member_update_dispatch(state, r.guild_id, r.user_id).await?;
             }
         }
         "REJECTED" => {

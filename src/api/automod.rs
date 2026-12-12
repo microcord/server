@@ -610,7 +610,7 @@ pub async fn check_message(state: &State, c: Candidate<'_>) -> ApiResult<()> {
                         .bind(secs as f64)
                         .execute(&state.db)
                         .await?;
-                    super::guilds::member_update_dispatch(state, c.guild_id, c.author_id).await?;
+                    super::members::member_update_dispatch(state, c.guild_id, c.author_id).await?;
                 }
                 _ => {}
             }
@@ -1018,7 +1018,7 @@ pub async fn screen_member(state: &State, gid: i64, uid: i64, event: &str) -> Ap
         if quarantine {
             super::audit::log_with(state, gid, uid, 146, Some(uid), None, json!([]), Some(json!({"auto_moderation_rule_trigger_type": USER_PROFILE.to_string()}))).await;
         }
-        super::guilds::member_update_dispatch(state, gid, uid).await?;
+        super::members::member_update_dispatch(state, gid, uid).await?;
     }
     Ok(())
 }

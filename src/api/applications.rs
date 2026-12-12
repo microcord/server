@@ -930,7 +930,7 @@ async fn authorize(AxState(state): AxState<State>, Auth(me): Auth, Query(q): Que
                 sqlx::query("UPDATE roles SET position = position + 1 WHERE guild_id = $1 AND id <> $1 AND id <> $2").bind(g.id).bind(rid).execute(&state.db).await?;
                 sqlx::query("UPDATE members SET roles = array_append(roles, $3) WHERE guild_id = $1 AND user_id = $2").bind(g.id).bind(bot.id).bind(rid).execute(&state.db).await?;
                 state.dispatch_guild(g.id, "GUILD_ROLE_CREATE", json!({"guild_id": g.id.to_string(), "role": role.json()}));
-                super::guilds::member_update_dispatch(&state, g.id, bot.id).await?;
+                super::members::member_update_dispatch(&state, g.id, bot.id).await?;
             }
             super::audit::log(&state, g.id, me.id, 28, Some(bot.id), None, json!([])).await;
         }

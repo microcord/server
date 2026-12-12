@@ -148,7 +148,7 @@ async fn patch_profile(AxState(state): AxState<State>, Auth(me): Auth, Path(guil
         sqlx::query("UPDATE members SET banner = $3 WHERE guild_id = $1 AND user_id = $2").bind(gid).bind(me.id).bind(h).execute(&state.db).await?;
     }
     sqlx::query("UPDATE members SET profile = $3 WHERE guild_id = $1 AND user_id = $2").bind(gid).bind(me.id).bind(&p).execute(&state.db).await?;
-    super::guilds::member_update_dispatch(&state, gid, me.id).await?;
+    super::members::member_update_dispatch(&state, gid, me.id).await?;
     Ok(Json(profile_json(&state, gid, me.id).await?.unwrap_or(Value::Null)))
 }
 
@@ -223,7 +223,7 @@ async fn onboarding_responses(AxState(state): AxState<State>, Auth(me): Auth, Pa
         .execute(&state.db)
         .await?;
     if roles != member.roles || flags != member.flags {
-        super::guilds::member_update_dispatch(&state, gid, me.id).await?;
+        super::members::member_update_dispatch(&state, gid, me.id).await?;
     }
     if chosen.is_empty() {
         return Ok(no_content());
@@ -414,7 +414,7 @@ async fn complete_action(AxState(state): AxState<State>, Auth(me): Auth, Path((g
         .execute(&state.db)
         .await?;
     if flags != member.flags {
-        super::guilds::member_update_dispatch(&state, g.id, me.id).await?;
+        super::members::member_update_dispatch(&state, g.id, me.id).await?;
     }
     Ok(Json(progress_json(&state, g.id, me.id).await?))
 }

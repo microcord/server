@@ -20,6 +20,9 @@ pub mod calls;
 pub mod streams;
 pub mod extras;
 pub mod guild_pages;
+pub mod guild_channels;
+pub mod members;
+pub mod roles;
 pub mod notification_settings;
 pub mod read_states;
 pub mod recurrence;
@@ -228,6 +231,9 @@ fn routes() -> Router<State> {
         .merge(app_extras::routes()).merge(activities::routes()).merge(linked_roles::routes()).merge(partner_sdk::routes())
         .merge(users::routes())
         .merge(guilds::routes())
+        .merge(guild_channels::routes())
+        .merge(roles::routes())
+        .merge(members::routes())
         .merge(channels::routes())
         .merge(messages::routes())
         .merge(invites::routes())

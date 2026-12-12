@@ -151,7 +151,7 @@ pub async fn join_with_invite(state: &State, user_id: i64, inv: &InviteRow) -> A
             .execute(&state.db)
             .await?;
             if r.rows_affected() > 0 {
-                super::guilds::member_update_dispatch(state, gid, user_id).await?;
+                super::members::member_update_dispatch(state, gid, user_id).await?;
             }
         }
     }

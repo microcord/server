@@ -225,7 +225,7 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
     }
     if body.avatar.is_some() || body.avatar_id.is_some() || body.username.is_some() || body.global_name.is_some() || body.banner.is_some() {
         for gid in crate::db::guild_ids_for_user(&state.db, me.id).await? {
-            let _ = super::guilds::member_update_dispatch(&state, gid, me.id).await;
+            let _ = super::members::member_update_dispatch(&state, gid, me.id).await;
         }
     }
     if let Some(t) = new_token {

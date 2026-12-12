@@ -136,7 +136,7 @@ async fn ack_dm_upsell(AxState(state): AxState<State>, Auth(me): Auth, Path(guil
         .await?
         .rows_affected();
     if n > 0 {
-        super::guilds::member_update_dispatch(&state, g.id, me.id).await?;
+        super::members::member_update_dispatch(&state, g.id, me.id).await?;
     }
     Ok(no_content())
 }
