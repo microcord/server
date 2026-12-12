@@ -1,0 +1,32 @@
+# Config for load and soak runs (scripts/load/run.sh). Not for production:
+# rate limits are off so the driver can push traffic from one address.
+roles = ["api", "gateway", "cdn"]
+
+[api]
+bind = "127.0.0.1:18080"
+public_url = "http://127.0.0.1:18080"
+log_unhandled_routes = false
+
+[gateway]
+bind = "127.0.0.1:18081"
+public_url = "ws://127.0.0.1:18081"
+identifies_per_minute = 1000
+messages_per_minute = 6000
+
+[cdn]
+bind = "127.0.0.1:18082"
+public_url = "http://127.0.0.1:18082"
+local_path = "target/load-files"
+
+[database]
+url = "postgres://dcb:dcb@127.0.0.1/dcb_load"
+max_connections = 20
+
+[rate_limits]
+enabled = false
+
+[embeds]
+enabled = false
+
+[security]
+token_secret = "load-test-secret-not-for-production-use"

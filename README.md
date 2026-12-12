@@ -200,6 +200,15 @@ events the client missed (a few events published during the handover may arrive 
 Discord clients ignore duplicates by id). An unknown session id takes up to 2 seconds
 to be refused, while the other processes are asked.
 
+### Health, metrics and restarts
+
+Every port answers `GET /healthz` (the process is up), `GET /readyz` (the database
+answers; 503 otherwise) and `GET /metrics` (Prometheus text: gateway connections and
+sessions, database pool use, runtime tasks, memory and open files; turn it off with
+`api.metrics = false`). On SIGTERM or Ctrl-C a process stops accepting connections,
+sends every gateway client opcode 7 (reconnect) with a resumable close, and gives open
+requests up to `api.shutdown_grace_secs` to finish.
+
 ## Voice
 
 The `voice` role runs Discord's voice server: the voice WebSocket (versions 4 to 8) on
@@ -274,6 +283,18 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 (default `postgres://dcb@127.0.0.1/dcb_test`) and skip themselves if it can't be reached.
 CI (`.github/workflows/ci.yml`) runs both against a Postgres service on every pull request
 and push to `main`, and fails if the end-to-end tests skip.
+
+Load and soak tests drive real clients against a release build:
+
+```sh
+createdb dcb_load
+scripts/load/run.sh --users 1000 --duration 60 --messages-per-sec 20 --lazy
+scripts/load/run.sh --users 500 --soak 10 --duration 60   # 10 rounds; 10% of clients drop and RESUME or re-identify between rounds
+```
+
+It prints READY, send, fan-out and reconnect latencies, and the server's memory, open
+files and database connections every 10 seconds; `cargo run --release --example load -- --help`
+lists every option.
 
 ## Layout
 
