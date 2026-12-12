@@ -684,6 +684,8 @@ struct EditMessage {
     content: Option<String>,
     flags: Option<i32>,
     embeds: Option<Vec<Value>>,
+    /// The attachments to keep; any left out are removed.
+    attachments: Option<Vec<super::uploads::AttachmentRef>>,
 }
 
 async fn edit_message(
@@ -696,7 +698,7 @@ async fn edit_message(
     let mid = parse_id("message_id", &message_id)?;
     let m = state.messages.get(a.ch.id, mid).await?.ok_or_else(ApiError::unknown_message)?;
     let own = m.author_id == me.id;
-    if (b.content.is_some() || b.embeds.is_some()) && !own {
+    if (b.content.is_some() || b.embeds.is_some() || b.attachments.is_some()) && !own {
         return Err(ApiError::coded(StatusCode::FORBIDDEN, 50005, "Cannot edit a message authored by another user"));
     }
     if b.flags.is_some() && !own && !a.has(perm::MANAGE_MESSAGES) {
@@ -740,6 +742,15 @@ async fn edit_message(
             sqlx::query("UPDATE messages SET embeds = $2 WHERE id = $1").bind(mid).bind(sqlx::types::Json(Value::Array(e))).execute(&state.db).await?;
         }
     }
+    if let Some(keep) = &b.attachments {
+        let keep: Vec<String> = keep.iter().filter_map(|r| r.id.as_ref()).map(|v| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string())).collect();
+        let (kept, removed): (Vec<Value>, Vec<Value>) =
+            row.attachments.0.as_array().cloned().unwrap_or_default().into_iter().partition(|a| a["id"].as_str().is_some_and(|id| keep.iter().any(|k| k == id)));
+        if !removed.is_empty() {
+            sqlx::query("UPDATE messages SET attachments = $2 WHERE id = $1").bind(mid).bind(sqlx::types::Json(Value::Array(kept))).execute(&state.db).await?;
+            super::uploads::delete_files(&state, a.ch.id, &removed).await;
+        }
+    }
     let row = state.messages.get(a.ch.id, row.id).await?.ok_or_else(ApiError::unknown_message)?;
     let v = crate::views::messages_json(&state, std::slice::from_ref(&row)).await?.remove(0);
     let mut event = v.clone();
@@ -767,6 +778,7 @@ async fn delete_message(
         ev["guild_id"] = json!(g.to_string());
     }
     sqlx::query("DELETE FROM reactions WHERE message_id = $1").bind(mid).execute(&state.db).await?;
+    super::uploads::delete_files(&state, a.ch.id, m.attachments.0.as_array().map(|v| v.as_slice()).unwrap_or(&[])).await;
     state.dispatch(a.target(), "MESSAGE_DELETE", ev);
     Ok(no_content())
 }

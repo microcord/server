@@ -541,6 +541,14 @@ async fn avatars_and_icons() {
     assert_eq!(st, 200);
     assert!(me["avatar"].is_null());
 
+    // A per-guild avatar.
+    let (st, m) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/members/@me"), Some(&a), Some(json!({"avatar": uri, "bio": "hi"}))).await;
+    assert_eq!(st, 200, "{m}");
+    let mh = m["avatar"].as_str().unwrap();
+    assert_eq!(s.http.get(format!("{}/guilds/{gid}/users/{a_id}/avatars/{mh}.png", s.cdn)).send().await.unwrap().status(), 200);
+    let (st, _) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}/members/{a_id}"), Some(&b), Some(json!({"avatar": uri}))).await;
+    assert_eq!(st, 403);
+
     let (st, g) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}"), Some(&a), Some(json!({"icon": uri}))).await;
     assert_eq!(st, 200, "{g}");
     let icon = g["icon"].as_str().unwrap();
@@ -570,6 +578,12 @@ async fn attachments_both_ways() {
     let got = s.http.get(att["url"].as_str().unwrap()).send().await.unwrap();
     assert_eq!(got.status(), 200);
     assert_eq!(got.bytes().await.unwrap().to_vec(), png);
+    // Editing the attachment away removes the file.
+    let url = att["url"].as_str().unwrap().to_string();
+    let (st, edited) = s.req(reqwest::Method::PATCH, &format!("/channels/{ch}/messages/{}", m["id"].as_str().unwrap()), Some(&a), Some(json!({"attachments": []}))).await;
+    assert_eq!(st, 200, "{edited}");
+    assert_eq!(edited["attachments"], json!([]));
+    assert_eq!(s.http.get(&url).send().await.unwrap().status(), 404);
 
     // Upload slot, then PUT, then the message, as the desktop client does.
     let (st, slots) = s.post(&format!("/channels/{ch}/attachments"), &a, json!({"files": [{"id": "7", "filename": "notes v2.txt", "file_size": 11}]})).await;

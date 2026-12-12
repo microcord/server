@@ -711,6 +711,13 @@ struct PatchMember {
     deaf: Option<bool>,
     #[serde(default, with = "double_option")]
     communication_disabled_until: Option<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Per-guild profile, only for yourself.
+    #[serde(default, with = "double_option")]
+    avatar: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    banner: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    bio: Option<Option<String>>,
 }
 
 pub(crate) async fn member_update_dispatch(state: &State, gid: i64, uid: i64) -> ApiResult<Value> {
@@ -785,8 +792,24 @@ async fn patch_member(
         }
         ids.sort_unstable();
         ids.dedup();
-        sqlx::query("UPDATE members SET roles = $3 WHERE guild_id = $1 AND user_id = $2").bind(g.id).bind(&ids).bind(uid).execute(&mut *tx).await.ok();
         sqlx::query("UPDATE members SET roles = $3 WHERE guild_id = $1 AND user_id = $2").bind(g.id).bind(uid).bind(&ids).execute(&mut *tx).await?;
+    }
+    if b.avatar.is_some() || b.banner.is_some() || b.bio.is_some() {
+        if uid != me.id {
+            return Err(ApiError::missing_permissions());
+        }
+        if let Some(v) = &b.avatar {
+            let h = crate::storage::store_image(&state, "avatar", &format!("guilds/{}/users/{uid}/avatars", g.id), v.as_deref()).await?;
+            sqlx::query("UPDATE members SET avatar = $3 WHERE guild_id = $1 AND user_id = $2").bind(g.id).bind(uid).bind(h).execute(&mut *tx).await?;
+        }
+        if let Some(v) = &b.banner {
+            let h = crate::storage::store_image(&state, "banner", &format!("guilds/{}/users/{uid}/banners", g.id), v.as_deref()).await?;
+            sqlx::query("UPDATE members SET banner = $3 WHERE guild_id = $1 AND user_id = $2").bind(g.id).bind(uid).bind(h).execute(&mut *tx).await?;
+        }
+        if let Some(v) = &b.bio {
+            let bio = v.as_deref().filter(|s| !s.is_empty()).map(|s| s.chars().take(190).collect::<String>());
+            sqlx::query("UPDATE members SET bio = $3 WHERE guild_id = $1 AND user_id = $2").bind(g.id).bind(uid).bind(bio).execute(&mut *tx).await?;
+        }
     }
     if b.mute.is_some() || b.deaf.is_some() {
         if !(ctx.has(perm::MUTE_MEMBERS) || ctx.has(perm::DEAFEN_MEMBERS)) {

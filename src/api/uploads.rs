@@ -298,3 +298,14 @@ fn id_index(v: &Option<Value>) -> Option<usize> {
         _ => None,
     }
 }
+
+/// Removes the stored files of attachments that are gone from a message.
+pub async fn delete_files(state: &State, channel_id: i64, attachments: &[Value]) {
+    for a in attachments {
+        if let (Some(id), Some(name)) = (a["id"].as_str(), a["filename"].as_str()) {
+            if let Err(e) = state.storage.delete(&format!("attachments/{channel_id}/{id}/{name}")).await {
+                tracing::warn!("removing attachment file failed: {e}");
+            }
+        }
+    }
+}

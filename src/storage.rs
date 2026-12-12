@@ -19,6 +19,10 @@ pub trait Storage: Send + Sync {
     async fn get(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>>;
     async fn delete(&self, key: &str) -> anyhow::Result<()>;
     async fn rename(&self, from: &str, to: &str) -> anyhow::Result<()>;
+    /// Deletes files directly under `prefix` older than `age`; returns how many.
+    async fn sweep(&self, _prefix: &str, _age: std::time::Duration) -> anyhow::Result<usize> {
+        Ok(0)
+    }
 }
 
 pub fn from_config(cfg: &CdnConfig) -> anyhow::Result<std::sync::Arc<dyn Storage>> {
@@ -68,6 +72,23 @@ impl Storage for LocalStorage {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
+    }
+    async fn sweep(&self, prefix: &str, age: std::time::Duration) -> anyhow::Result<usize> {
+        let dir = self.path(prefix)?;
+        let mut rd = match tokio::fs::read_dir(&dir).await {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let mut n = 0;
+        while let Some(ent) = rd.next_entry().await? {
+            let meta = ent.metadata().await?;
+            if meta.is_file() && meta.modified()?.elapsed().unwrap_or_default() > age {
+                tokio::fs::remove_file(ent.path()).await?;
+                n += 1;
+            }
+        }
+        Ok(n)
     }
     async fn rename(&self, from: &str, to: &str) -> anyhow::Result<()> {
         let (a, b) = (self.path(from)?, self.path(to)?);

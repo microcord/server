@@ -14,6 +14,7 @@ pub fn router(state: State) -> Router {
         .route("/embed/avatars/{file}", get(default_avatar))
         .route("/{kind}/{id}/{file}", get(image))
         .route("/emojis/{file}", get(emoji_image))
+        .route("/guilds/{guild}/users/{user}/{kind}/{file}", get(member_image))
         .route("/attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/ephemeral-attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/_upload/{token}", axum::routing::put(crate::api::uploads::receive))
@@ -52,6 +53,21 @@ async fn image(AxState(state): AxState<State>, Path((kind, id, file)): Path<(Str
         return not_found();
     }
     match state.storage.get(&format!("{kind}/{id}/{hash}")).await {
+        Ok(Some(d)) => serve(d),
+        _ => not_found(),
+    }
+}
+
+/// Per-guild member avatars and banners.
+async fn member_image(AxState(state): AxState<State>, Path((guild, user, kind, file)): Path<(String, String, String, String)>) -> Response {
+    let hash = file.split('.').next().unwrap_or("");
+    if guild.parse::<u64>().is_err() || user.parse::<u64>().is_err() || !matches!(kind.as_str(), "avatars" | "banners") {
+        return not_found();
+    }
+    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return not_found();
+    }
+    match state.storage.get(&format!("guilds/{guild}/users/{user}/{kind}/{hash}")).await {
         Ok(Some(d)) => serve(d),
         _ => not_found(),
     }

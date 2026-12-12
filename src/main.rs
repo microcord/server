@@ -61,14 +61,23 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState::new(cfg.clone(), db)?);
     let mut tasks = tokio::task::JoinSet::new();
 
-    // Housekeeping: drop idle rate limit buckets.
+    // Housekeeping: drop idle rate limit buckets and abandoned uploads.
     {
         let state = state.clone();
         tasks.spawn(async move {
             let mut t = tokio::time::interval(Duration::from_secs(60));
+            let mut ticks = 0u64;
             loop {
                 t.tick().await;
                 state.ratelimit.sweep(Duration::from_secs(600));
+                ticks += 1;
+                if ticks % 10 == 0 {
+                    match state.storage.sweep("pending", Duration::from_secs(2 * 3600)).await {
+                        Ok(n) if n > 0 => tracing::info!("removed {n} abandoned uploads"),
+                        Err(e) => tracing::warn!("sweeping uploads failed: {e}"),
+                        _ => {}
+                    }
+                }
             }
         });
     }
