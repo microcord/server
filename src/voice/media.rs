@@ -10,6 +10,9 @@ use serde_json::{json, Map, Value};
 pub const SSRC_BLOCK: u32 = 16;
 /// The most simulcast streams one connection may offer.
 pub const MAX_STREAMS: usize = ((SSRC_BLOCK - 1) / 2) as usize;
+/// Most codecs a client may offer, and most entries in its media sink wants.
+pub const MAX_CODECS: usize = 32;
+pub const MAX_WANTS: usize = 256;
 
 /// One video stream (simulcast layer) a client sends.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,7 +32,7 @@ pub fn assign_streams(audio_ssrc: u32, identify: &Value) -> Vec<Layer> {
     let mut out = vec![];
     for s in offered.iter().filter(|s| s.get("type").and_then(|v| v.as_str()).is_none_or(|t| t == "video" || t == "screen")).take(MAX_STREAMS) {
         let quality = s.get("quality").and_then(|v| v.as_u64()).unwrap_or(100).min(100) as u8;
-        let rid = s.get("rid").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| quality.to_string());
+        let rid = s.get("rid").and_then(|v| v.as_str()).filter(|r| r.len() <= 16).map(str::to_string).unwrap_or_else(|| quality.to_string());
         let i = out.len() as u32;
         out.push(Layer { rid, quality, ssrc: audio_ssrc + 1 + 2 * i, rtx_ssrc: audio_ssrc + 2 + 2 * i, active: false });
     }
@@ -108,7 +111,9 @@ impl Wants {
             if k == "any" {
                 w.any = Some(q);
             } else if let Ok(s) = k.parse::<u32>() {
-                w.by_ssrc.insert(s, q);
+                if w.by_ssrc.len() < MAX_WANTS {
+                    w.by_ssrc.insert(s, q);
+                }
             }
         }
         w
@@ -160,9 +165,10 @@ pub fn parse_codecs(v: Option<&Value>) -> Vec<Codec> {
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
+        .take(MAX_CODECS)
         .filter_map(|c| {
             Some(Codec {
-                name: c.get("name")?.as_str()?.to_string(),
+                name: c.get("name")?.as_str().filter(|n| n.len() <= 32)?.to_string(),
                 kind: c.get("type").and_then(|v| v.as_str()).unwrap_or("audio").to_string(),
                 priority: c.get("priority").and_then(|v| v.as_u64()).unwrap_or(1000),
                 payload_type: c.get("payload_type").and_then(|v| v.as_u64()).filter(|p| *p < 128)? as u8,

@@ -54,7 +54,23 @@ pub async fn run(server: Arc<VoiceServer>) {
         }
         if let Some(ssrc) = discovery_ssrc(pkt) {
             if let Some(p) = server.by_ssrc.get(&ssrc).map(|p| p.clone()) {
-                *p.addr.lock().unwrap() = Some(from);
+                // Discovery is unauthenticated and SSRCs are guessable, so it may
+                // only bind the peer's address the first time, or from the address
+                // its WebSocket came from. Anything else would let a stranger
+                // redirect the room's media to themselves or to a victim. Packets
+                // that decrypt with the peer's key can still move it (see relay).
+                {
+                    let mut addr = p.addr.lock().unwrap();
+                    let ok = match *addr {
+                        None => super::ip_matches(p.client_ip, from.ip()),
+                        Some(cur) => cur == from || p.client_ip == Some(from.ip().to_canonical()),
+                    };
+                    if ok {
+                        *addr = Some(from);
+                    }
+                }
+                // The reply is no bigger than the request, so answering anyone
+                // amplifies nothing.
                 let _ = server.udp.send_to(&discovery_reply(ssrc, from), from).await;
             }
             continue;

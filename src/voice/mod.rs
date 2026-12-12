@@ -19,10 +19,10 @@ pub mod udp;
 pub mod webrtc;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State as AxState};
@@ -75,6 +75,7 @@ pub mod close {
     pub const SERVER_NOT_FOUND: u16 = 4011;
     pub const UNKNOWN_PROTOCOL: u16 = 4012;
     pub const UNKNOWN_ENCRYPTION_MODE: u16 = 4016;
+    pub const RATE_LIMITED: u16 = 4021;
 }
 
 /// One participant in a voice channel.
@@ -83,6 +84,10 @@ pub struct Peer {
     pub guild_id: i64,
     pub channel_id: i64,
     pub session_id: String,
+    /// The address the client's voice WebSocket came from (behind trusted
+    /// proxies, the real one), when it is public. UDP may only claim this
+    /// peer's SSRC from it, so nobody else can redirect the room's media.
+    pub client_ip: Option<IpAddr>,
     /// Audio SSRC; the next `media::SSRC_BLOCK - 1` belong to this peer's video
     /// streams (primary and RTX pairs, as assigned in Ready).
     pub ssrc: u32,
@@ -355,12 +360,52 @@ struct ConnectQuery {
     v: Option<u8>,
 }
 
-async fn upgrade(AxState(server): AxState<Arc<VoiceServer>>, Query(q): Query<ConnectQuery>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| handle(server, socket, q.v.unwrap_or(4)))
+/// Largest voice gateway message a client may send.
+const MAX_PAYLOAD: usize = 64 * 1024;
+/// How long a connection may go without identifying or resuming.
+const IDENTIFY_DEADLINE: Duration = Duration::from_secs(10);
+/// Messages a client may send per minute; well above what clients need.
+const MESSAGES_PER_MINUTE: u32 = 600;
+/// A send to a client that stops reading gives up after this long.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn upgrade(
+    AxState(server): AxState<Arc<VoiceServer>>,
+    Query(q): Query<ConnectQuery>,
+    headers: axum::http::HeaderMap,
+    ext: axum::http::Extensions,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let ip = crate::client_ip::resolve(&headers, crate::client_ip::peer(&ext), &server.state.trusted_proxies);
+    let client_ip = public_ip(ip);
+    ws.max_message_size(MAX_PAYLOAD).max_frame_size(MAX_PAYLOAD).on_upgrade(move |socket| handle(server, socket, q.v.unwrap_or(4), client_ip))
+}
+
+/// A client address worth binding UDP to: only a public one, since a private or
+/// loopback address usually means an untrusted proxy sits in front of us.
+fn public_ip(ip: Option<IpAddr>) -> Option<IpAddr> {
+    let ip = ip?.to_canonical();
+    let local = match ip {
+        IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local() || v.is_unspecified(),
+        IpAddr::V6(v) => v.is_loopback() || v.is_unspecified() || v.is_unique_local() || v.is_unicast_link_local(),
+    };
+    (!local).then_some(ip)
+}
+
+/// Whether UDP from `from` may speak for a peer whose WebSocket came from
+/// `client`. A client of the other address family (WebSocket over IPv6, UDP over
+/// IPv4) can't be checked, so it gets the benefit of the doubt.
+pub(crate) fn ip_matches(client: Option<IpAddr>, from: IpAddr) -> bool {
+    let from = from.to_canonical();
+    match client {
+        None => true,
+        Some(c) => c == from || c.is_ipv4() != from.is_ipv4(),
+    }
 }
 
 struct Conn {
     server: Arc<VoiceServer>,
+    client_ip: Option<IpAddr>,
     tx: mpsc::UnboundedSender<Out>,
     id: u64,
     version: u8,
@@ -369,7 +414,7 @@ struct Conn {
 
 type CloseErr = (u16, &'static str);
 
-async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
+async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8, client_ip: Option<IpAddr>) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
     let interval = server.state.cfg.voice.heartbeat_interval_ms;
@@ -394,21 +439,24 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
                     Message::Binary(b.into())
                 }
                 Out::Close(code, reason) => {
-                    let _ = sink.send(Message::Close(Some(CloseFrame { code, reason: reason.into() }))).await;
+                    let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Close(Some(CloseFrame { code, reason: reason.into() })))).await;
                     break;
                 }
             };
-            if sink.send(msg).await.is_err() {
+            if !matches!(tokio::time::timeout(WRITE_TIMEOUT, sink.send(msg)).await, Ok(Ok(()))) {
                 break;
             }
         }
     });
     let _ = tx.send(Out::Op(op::HELLO, json!({"v": version, "heartbeat_interval": interval})));
-    let mut conn = Conn { id: server.next_conn.fetch_add(1, Ordering::SeqCst), server, tx, version, peer: None };
+    let mut conn = Conn { id: server.next_conn.fetch_add(1, Ordering::SeqCst), server, client_ip, tx, version, peer: None };
     let timeout = Duration::from_millis(interval * 2 + 5_000);
+    let started = Instant::now();
+    let (mut window, mut count) = (Instant::now(), 0u32);
     let mut leaving = false;
     loop {
-        let msg = match tokio::time::timeout(timeout, stream.next()).await {
+        let wait = if conn.peer.is_none() { IDENTIFY_DEADLINE.saturating_sub(started.elapsed()).min(timeout) } else { timeout };
+        let msg = match tokio::time::timeout(wait, stream.next()).await {
             Err(_) => {
                 let _ = conn.tx.send(Out::Close(close::SESSION_TIMEOUT, "Session timed out"));
                 break;
@@ -416,6 +464,14 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
             Ok(None) | Ok(Some(Err(_))) => break,
             Ok(Some(Ok(m))) => m,
         };
+        if window.elapsed() >= Duration::from_secs(60) {
+            (window, count) = (Instant::now(), 0);
+        }
+        count += 1;
+        if count > MESSAGES_PER_MINUTE {
+            let _ = conn.tx.send(Out::Close(close::RATE_LIMITED, "Rate limited"));
+            break;
+        }
         let v: Value = match msg {
             Message::Text(t) => match serde_json::from_str(&t) {
                 Ok(v) => v,
@@ -472,6 +528,23 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
     let _ = writer.await;
 }
 
+/// Whether the user still holds the voice state (or watches the stream) a
+/// voice token was issued for.
+async fn still_joined(state: &State, g: &crate::api::voice::VoiceGrant) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM voice_states WHERE guild_id = $1 AND user_id = $2 AND channel_id = $3 AND session_id = $4)
+             OR EXISTS (SELECT 1 FROM private_voice_states WHERE user_id = $2 AND channel_id = $3 AND session_id = $4)
+             OR EXISTS (SELECT 1 FROM streams WHERE rtc_server_id = $1 AND rtc_channel_id = $3 AND (owner_id = $2 OR $2 = ANY(viewer_ids)))",
+    )
+    .bind(g.guild_id)
+    .bind(g.user_id)
+    .bind(g.channel_id)
+    .bind(&g.session_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false)
+}
+
 fn id_of(v: &Value) -> Option<i64> {
     match v {
         Value::String(s) => s.parse().ok(),
@@ -509,7 +582,10 @@ impl Conn {
                 let speaking = d.get("speaking").and_then(|v| v.as_u64()).unwrap_or(0);
                 // A browser speaks with its own SSRC; it stands for the assigned one.
                 if let (Some(rtc), Some(own)) = (p.rtc(), d.get("ssrc").and_then(|v| v.as_u64()).filter(|s| *s != 0)) {
-                    rtc.state.lock().unwrap().ssrc_in.insert(own as u32, p.ssrc);
+                    let mut st = rtc.state.lock().unwrap();
+                    if st.ssrc_in.len() < 64 || st.ssrc_in.contains_key(&(own as u32)) {
+                        st.ssrc_in.insert(own as u32, p.ssrc);
+                    }
                 }
                 p.speaking.store(speaking, Ordering::SeqCst);
                 let out = json!({"user_id": p.user_id.to_string(), "ssrc": p.ssrc, "speaking": speaking});
@@ -579,6 +655,11 @@ impl Conn {
         if !this.is_empty() && crate::api::voice::endpoint_for(&self.server.state, grant.channel_id) != *this {
             return Err((close::SERVER_NOT_FOUND, "Voice server not found"));
         }
+        // A token outlives the voice state it was issued for: someone kicked or
+        // moved out of the channel must not get back in with it.
+        if !still_joined(&self.server.state, &grant).await {
+            return Err((close::AUTHENTICATION_FAILED, "Authentication failed"));
+        }
         let ssrc = self.server.next_ssrc.fetch_add(media::SSRC_BLOCK, Ordering::SeqCst);
         let assigned = media::assign_streams(ssrc, d);
         let peer = Arc::new(Peer {
@@ -586,6 +667,7 @@ impl Conn {
             guild_id: grant.guild_id,
             channel_id: grant.channel_id,
             session_id: grant.session_id,
+            client_ip: self.client_ip,
             ssrc,
             version: self.version,
             key: Mutex::new(None),
@@ -644,10 +726,14 @@ impl Conn {
             "udp" => {
                 let mode_name = d.pointer("/data/mode").or_else(|| d.get("mode")).and_then(|v| v.as_str()).unwrap_or_default();
                 let mode = Mode::from_name(mode_name).ok_or((close::UNKNOWN_ENCRYPTION_MODE, "Unknown encryption mode"))?;
-                // Until the client's first packet arrives, believe the address it reports.
+                // Until the client's first packet arrives, believe the address it
+                // reports, but only when it is the client's own: otherwise anyone
+                // could point a room's media at someone else.
                 if let (Some(ip), Some(port)) = (d.pointer("/data/address").and_then(|v| v.as_str()), d.pointer("/data/port").and_then(|v| v.as_u64())) {
                     if let Ok(a) = format!("{ip}:{port}").parse::<SocketAddr>() {
-                        p.addr.lock().unwrap().get_or_insert(a);
+                        if p.client_ip.is_none_or(|c| c == a.ip().to_canonical()) {
+                            p.addr.lock().unwrap().get_or_insert(a);
+                        }
                     }
                 }
                 let key: [u8; 32] = rand::random();
@@ -721,5 +807,26 @@ impl Conn {
         self.send(op::RESUMED, Value::Null);
         self.peer = Some(p);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_binds_only_from_the_clients_address() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(public_ip(Some(ip("127.0.0.1"))), None);
+        assert_eq!(public_ip(Some(ip("10.1.2.3"))), None);
+        assert_eq!(public_ip(Some(ip("fd00::1"))), None);
+        assert_eq!(public_ip(Some(ip("::ffff:8.8.8.8"))), Some(ip("8.8.8.8")));
+        let c = public_ip(Some(ip("8.8.8.8")));
+        assert!(ip_matches(c, ip("8.8.8.8")));
+        assert!(ip_matches(c, ip("::ffff:8.8.8.8")));
+        assert!(!ip_matches(c, ip("1.1.1.1")));
+        // Another address family can't be compared.
+        assert!(ip_matches(c, ip("2001:db8::1")));
+        assert!(ip_matches(None, ip("1.1.1.1")));
     }
 }

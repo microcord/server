@@ -1890,6 +1890,45 @@ async fn voice_camera_video_simulcast_and_codecs() {
 }
 
 #[tokio::test]
+async fn voice_token_dies_with_the_voice_state() {
+    let Some(s) = server().await else { return };
+    let (a, aid) = s.user("vleave").await;
+    let (gid, _) = s.guild(&a).await;
+    let (_, vc) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Lounge", "type": 2})).await;
+    let vch = vc["id"].as_str().unwrap().to_string();
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    let ra = ga.identify(&a, MODERN_CAPS).await;
+    let sa = ra["session_id"].as_str().unwrap().to_string();
+    let (_, server_a) = voice_join(&mut ga, &aid, &gid, Some(&vch)).await;
+    let token = server_a.unwrap()["token"].clone();
+    // Leaving (or being kicked) removes the voice state; the token is still unexpired.
+    voice_join(&mut ga, &aid, &gid, None).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/?v=8", s.voice)).await.unwrap();
+    Vc::recv(&mut ws, 8).await;
+    let ident = json!({"op": 0, "d": {"server_id": gid, "user_id": aid, "session_id": sa, "token": token}});
+    ws.send(Message::Text(ident.to_string().into())).await.unwrap();
+    let code = loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("voice timed out") {
+            Some(Ok(Message::Close(f))) => break f.map(|f| u16::from(f.code)),
+            Some(Ok(_)) => continue,
+            _ => break None,
+        }
+    };
+    assert_eq!(code, Some(4004));
+    // Oversized frames are refused.
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/?v=8", s.voice)).await.unwrap();
+    Vc::recv(&mut ws, 8).await;
+    let _ = ws.send(Message::Text("x".repeat(100 * 1024).into())).await;
+    let closed = loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("voice timed out") {
+            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break true,
+            Some(Ok(_)) => continue,
+        }
+    };
+    assert!(closed);
+}
+
+#[tokio::test]
 async fn voice_channels_carry_audio() {
     let Some(s) = server_with(|c| c.voice.rtcp_report_interval_ms = 200).await else { return };
     let (a, aid) = s.user("va").await;
