@@ -3685,3 +3685,74 @@ async fn application_emojis_and_emoji_sources() {
     let (st, _) = s.get(&format!("/applications/{app_id}/emojis/{eid}"), &a).await;
     assert_eq!(st, 404);
 }
+
+#[tokio::test]
+async fn bots_add_members_and_users_join_discoverable_guilds() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("addm_owner").await;
+    let (b, b_id) = s.user("addm_user").await;
+    let (c, c_id) = s.user("addm_joiner").await;
+    let (gid, _ch) = s.guild(&a).await;
+
+    let (_, app) = s.post("/applications", &a, json!({"name": "Joiner App"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    let (_, t) = s.post(&format!("/applications/{app_id}/bot/reset"), &a, json!({})).await;
+    let bot = format!("Bot {}", t["token"].as_str().unwrap());
+    // Install with Create Invite + Manage Nicknames.
+    let perms = ((1u64 << 0) | (1u64 << 27)).to_string();
+    let (st, r) = s.post(&format!("/oauth2/authorize?client_id={app_id}&scope=bot"), &a, json!({"authorize": true, "guild_id": gid, "permissions": perms})).await;
+    assert_eq!(st, 200, "{r}");
+
+    let redirect = "https://example.com/cb";
+    s.req(M::PATCH, &format!("/applications/{app_id}"), Some(&a), Some(json!({"redirect_uris": [redirect]}))).await;
+    let (_, sec) = s.post(&format!("/applications/{app_id}/reset"), &a, json!({})).await;
+    let secret = sec["secret"].as_str().unwrap().to_string();
+    let token_for = |scope: &'static str| {
+        let (s, app_id, secret, b) = (&s, app_id.clone(), secret.clone(), b.clone());
+        async move {
+            let (_, r) = s.post(&format!("/oauth2/authorize?client_id={app_id}&scope={scope}&response_type=code&redirect_uri={redirect}"), &b, json!({"authorize": true})).await;
+            let loc = url::Url::parse(r["location"].as_str().unwrap()).unwrap();
+            let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+            let v: Value = s.http.post(format!("{}/api/v9/oauth2/token", s.api)).basic_auth(&app_id, Some(&secret))
+                .form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect)])
+                .send().await.unwrap().json().await.unwrap();
+            v["access_token"].as_str().unwrap().to_string()
+        }
+    };
+    let ident_only = token_for("identify").await;
+    let join_tok = token_for("identify+guilds.join").await;
+
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+    let path = format!("/guilds/{gid}/members/{b_id}");
+    // Users can't call it, and the token needs guilds.join.
+    let (st, _) = s.req(M::PUT, &path, Some(&a), Some(json!({"access_token": join_tok}))).await;
+    assert_eq!(st, 403);
+    let (st, e) = s.req(M::PUT, &path, Some(&bot), Some(json!({"access_token": ident_only}))).await;
+    assert_eq!(st, 400, "{e}");
+    // Roles need Manage Roles, which the bot lacks.
+    let (st, _) = s.req(M::PUT, &path, Some(&bot), Some(json!({"access_token": join_tok, "roles": []}))).await;
+    assert_eq!(st, 403);
+    let (st, m) = s.req(M::PUT, &path, Some(&bot), Some(json!({"access_token": join_tok, "nick": "Invited"}))).await;
+    assert_eq!(st, 201, "{m}");
+    assert_eq!((m["user"]["id"].clone(), m["nick"].clone()), (json!(b_id), json!("Invited")), "{m}");
+    let gc = gb.wait("GUILD_CREATE").await;
+    assert_eq!(gc["id"], json!(gid));
+    let (st, _) = s.req(M::PUT, &path, Some(&bot), Some(json!({"access_token": join_tok}))).await;
+    assert_eq!(st, 204, "already a member");
+
+    // Joining without an invite works only for discoverable guilds.
+    let me_path = format!("/guilds/{gid}/members/@me");
+    let (st, _) = s.req(M::PUT, &me_path, Some(&c), None).await;
+    assert_eq!(st, 404);
+    let (st, _) = s.req(M::PATCH, &format!("/guilds/{gid}"), Some(&a), Some(json!({"features": ["DISCOVERABLE"]}))).await;
+    assert_eq!(st, 200);
+    let (st, g) = s.req(M::PUT, &me_path, Some(&c), None).await;
+    assert_eq!(st, 201, "{g}");
+    assert_eq!((g["id"].clone(), g["show_verification_form"].clone()), (json!(gid), json!(false)), "{g}");
+    let (st, m) = s.get(&format!("/guilds/{gid}/members/{c_id}"), &a).await;
+    assert_eq!((st, m["user"]["id"].clone()), (StatusCode::OK, json!(c_id)));
+    let (st, _) = s.req(M::PUT, &me_path, Some(&c), None).await;
+    assert_eq!(st, 204);
+}

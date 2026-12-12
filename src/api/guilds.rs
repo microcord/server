@@ -2,7 +2,7 @@
 
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -28,8 +28,8 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/roles", get(list_roles).post(create_role).patch(role_positions))
         .route("/guilds/{guild_id}/roles/{role_id}", patch(patch_role).delete(delete_role))
         .route("/guilds/{guild_id}/members", get(list_members))
-        .route("/guilds/{guild_id}/members/@me", patch(patch_me_member))
-        .route("/guilds/{guild_id}/members/{user_id}", get(get_member).patch(patch_member).delete(kick_member))
+        .route("/guilds/{guild_id}/members/@me", patch(patch_me_member).put(join_guild))
+        .route("/guilds/{guild_id}/members/{user_id}", get(get_member).patch(patch_member).put(add_guild_member).delete(kick_member))
         .route("/guilds/{guild_id}/members/{user_id}/roles/{role_id}", put(add_member_role).delete(remove_member_role))
         .route("/guilds/{guild_id}/bans", get(list_bans))
         .route("/guilds/{guild_id}/bans/{user_id}", get(get_ban).put(ban).delete(unban))
@@ -949,6 +949,106 @@ async fn patch_me_member(
     body: Json<PatchMember>,
 ) -> ApiResult<Json<Value>> {
     patch_member(state, auth, reason, Path((guild_id, "@me".to_string())), body).await
+}
+
+#[derive(Deserialize)]
+struct AddMember {
+    access_token: String,
+    nick: Option<String>,
+    roles: Option<Vec<String>>,
+    mute: Option<bool>,
+    deaf: Option<bool>,
+}
+
+/// PUT /guilds/{id}/members/{user}: a bot adds a user who granted its app `guilds.join`.
+async fn add_guild_member(
+    AxState(state): AxState<State>,
+    Auth(me): Auth,
+    reason: AuditReason,
+    Path((guild_id, user_id)): Path<(String, String)>,
+    Json(b): Json<AddMember>,
+) -> ApiResult<Response> {
+    if !me.bot {
+        return Err(ApiError::coded(StatusCode::FORBIDDEN, 20001, "Bots cannot use this endpoint"));
+    }
+    let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
+    let uid = parse_id("user_id", &user_id)?;
+    let app = super::applications::app_by_bot(&state, me.id).await?.ok_or_else(ApiError::missing_permissions)?;
+    let grant = super::oauth2::lookup(&state, &b.access_token).await?;
+    let valid = grant.as_ref().is_some_and(|gr| {
+        gr.application_id == app.id && gr.user.as_ref().is_some_and(|u| u.id == uid) && gr.scopes.iter().any(|s| s == "guilds.join")
+    });
+    if !valid {
+        return Err(ApiError::field("access_token", "INVALID_ACCESS_TOKEN", "Invalid OAuth2 access token"));
+    }
+    require(&ctx, perm::CREATE_INSTANT_INVITE)?;
+    if b.nick.is_some() { require(&ctx, perm::MANAGE_NICKNAMES)?; }
+    if b.roles.is_some() { require(&ctx, perm::MANAGE_ROLES)?; }
+    if b.mute.is_some() { require(&ctx, perm::MUTE_MEMBERS)?; }
+    if b.deaf.is_some() { require(&ctx, perm::DEAFEN_MEMBERS)?; }
+    if crate::db::member(&state.db, g.id, uid).await?.is_some() {
+        return Ok(no_content());
+    }
+    if crate::db::is_banned(&state.db, g.id, uid).await? {
+        return Err(ApiError::coded(StatusCode::FORBIDDEN, 40007, "The user is banned from this guild."));
+    }
+    if crate::db::guild_count_for_user(&state.db, uid).await? >= state.cfg.limits.guilds_per_user {
+        return Err(ApiError::max_guilds(state.cfg.limits.guilds_per_user));
+    }
+    let user = crate::db::user(&state.db, uid).await?.ok_or_else(ApiError::unknown_user)?;
+    if !add_member(&state, g.id, &user).await? {
+        return Ok(no_content());
+    }
+    super::invites::post_join_message(&state, g.id, uid).await?;
+    let v = if b.nick.is_some() || b.roles.is_some() || b.mute.is_some() || b.deaf.is_some() {
+        let patch = PatchMember {
+            nick: b.nick.map(Some),
+            roles: b.roles,
+            mute: b.mute,
+            deaf: b.deaf,
+            channel_id: None,
+            communication_disabled_until: None,
+            avatar: None,
+            banner: None,
+            bio: None,
+        };
+        patch_member(AxState(state.clone()), Auth(me), reason, Path((guild_id, user_id)), Json(patch)).await?.0
+    } else {
+        let m = crate::db::member(&state.db, g.id, uid).await?.ok_or_else(ApiError::unknown_member)?;
+        m.json(Some(&user))
+    };
+    Ok((StatusCode::CREATED, Json(v)).into_response())
+}
+
+/// PUT /guilds/{id}/members/@me: join a discoverable guild without an invite.
+async fn join_guild(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): Path<String>) -> ApiResult<Response> {
+    let gid = parse_id("guild_id", &guild_id)?;
+    let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
+    if crate::db::member(&state.db, gid, me.id).await?.is_some() {
+        return Ok(no_content());
+    }
+    if !g.features.iter().any(|f| f == "DISCOVERABLE") {
+        return Err(ApiError::unknown_guild());
+    }
+    if crate::db::is_banned(&state.db, gid, me.id).await? {
+        return Err(ApiError::coded(StatusCode::FORBIDDEN, 40007, "The user is banned from this guild."));
+    }
+    if crate::db::guild_count_for_user(&state.db, me.id).await? >= state.cfg.limits.guilds_per_user {
+        return Err(ApiError::max_guilds(state.cfg.limits.guilds_per_user));
+    }
+    if !add_member(&state, gid, &me).await? {
+        return Ok(no_content());
+    }
+    super::invites::post_join_message(&state, gid, me.id).await?;
+    let roles = crate::db::roles(&state.db, gid).await?;
+    let mut v = g.rest_json(&roles, &state.cfg.features.guild_features);
+    v["emojis"] = super::emojis::guild_emojis_json(&state.db, gid).await?;
+    v["stickers"] = super::stickers::guild_stickers_json(&state.db, gid).await?;
+    let welcome = super::extras::doc(&state, gid, "welcome-screen").await?;
+    v["welcome_screen"] = welcome.unwrap_or(Value::Null);
+    let pending = crate::db::member(&state.db, gid, me.id).await?.map(|m| m.pending).unwrap_or(false);
+    v["show_verification_form"] = json!(pending);
+    Ok((StatusCode::CREATED, Json(v)).into_response())
 }
 
 async fn change_member_role(state: &State, me: &UserRow, guild_id: &str, user_id: &str, role_id: &str, add: bool) -> ApiResult<Response> {

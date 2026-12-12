@@ -189,7 +189,7 @@ async fn bulk_guild_settings(AxState(state): AxState<State>, Auth(me): Auth, Jso
 
 // ---- stored guild pages -----------------------------------------------------------
 
-async fn doc(state: &State, guild_id: i64, kind: &str) -> ApiResult<Option<Value>> {
+pub(crate) async fn doc(state: &State, guild_id: i64, kind: &str) -> ApiResult<Option<Value>> {
     Ok(sqlx::query_scalar("SELECT data FROM guild_documents WHERE guild_id = $1 AND kind = $2").bind(guild_id).bind(kind).fetch_optional(&state.db).await?)
 }
 

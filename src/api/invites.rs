@@ -110,46 +110,51 @@ pub async fn join_with_invite(state: &State, user_id: i64, inv: &InviteRow) -> A
                 json!({"code": inv.code, "guild_id": gid.to_string(), "channel_id": inv.channel_id.to_string()}),
             );
         }
-        // System join message.
-        if let Some(g) = crate::db::guild(&state.db, gid).await? {
-            if let Some(sys) = g.system_channel_id.filter(|_| g.system_channel_flags & 1 == 0) {
-                let row = state
-                    .messages
-                    .insert(crate::store::NewMessage {
-                        id: state.next_id(),
-                        channel_id: sys,
-                        guild_id: Some(gid),
-                        author_id: user_id,
-                        content: String::new(),
-                        tts: false,
-                        mention_everyone: false,
-                        mentions: vec![],
-                        mention_roles: vec![],
-                        kind: 7,
-                        flags: 0,
-                        nonce: None,
-                        embeds: json!([]),
-                        attachments: serde_json::json!([]),
-                        sticker_items: serde_json::json!([]),
-                        webhook_id: None,
-                        author_override: None,
-                        message_reference: None,
-                    })
-                    .await;
-                if let Ok(row) = row {
-                    let mut v = crate::views::messages_json(state, std::slice::from_ref(&row)).await?.remove(0);
-                    v["guild_id"] = json!(gid.to_string());
-                    let mut member = crate::db::member(&state.db, gid, user_id).await?.map(|m| m.json(None)).unwrap_or(Value::Null);
-                    if let Some(o) = member.as_object_mut() {
-                        o.remove("user_id");
-                    }
-                    v["member"] = member;
-                    state.dispatch(crate::bus::Target::Guild { guild_id: gid, channel_id: Some(sys) }, "MESSAGE_CREATE", v);
+        post_join_message(state, gid, user_id).await?;
+    }
+    Ok(added)
+}
+
+/// Posts the "user joined" system message in the guild's system channel, if that is on.
+pub async fn post_join_message(state: &State, gid: i64, user_id: i64) -> ApiResult<()> {
+    if let Some(g) = crate::db::guild(&state.db, gid).await? {
+        if let Some(sys) = g.system_channel_id.filter(|_| g.system_channel_flags & 1 == 0) {
+            let row = state
+                .messages
+                .insert(crate::store::NewMessage {
+                    id: state.next_id(),
+                    channel_id: sys,
+                    guild_id: Some(gid),
+                    author_id: user_id,
+                    content: String::new(),
+                    tts: false,
+                    mention_everyone: false,
+                    mentions: vec![],
+                    mention_roles: vec![],
+                    kind: 7,
+                    flags: 0,
+                    nonce: None,
+                    embeds: json!([]),
+                    attachments: serde_json::json!([]),
+                    sticker_items: serde_json::json!([]),
+                    webhook_id: None,
+                    author_override: None,
+                    message_reference: None,
+                })
+                .await;
+            if let Ok(row) = row {
+                let mut v = crate::views::messages_json(state, std::slice::from_ref(&row)).await?.remove(0);
+                v["guild_id"] = json!(gid.to_string());
+                let mut member = crate::db::member(&state.db, gid, user_id).await?.map(|m| m.json(None)).unwrap_or(Value::Null);
+                if let Some(o) = member.as_object_mut() {
+                    o.remove("user_id");
                 }
+                v["member"] = member;
+                state.dispatch(crate::bus::Target::Guild { guild_id: gid, channel_id: Some(sys) }, "MESSAGE_CREATE", v);
             }
         }
     }
-    Ok(added)
+    Ok(())
 }
 
 async fn accept_invite(AxState(state): AxState<State>, Auth(me): Auth, Path(code): Path<String>) -> ApiResult<Json<Value>> {
