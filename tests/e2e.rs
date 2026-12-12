@@ -7214,3 +7214,24 @@ async fn password_change_and_reset_end_other_sessions_and_reset_ends_app_grants(
     let (st, _) = s.get("/users/@me", v["token"].as_str().unwrap()).await;
     assert_eq!(st, 200, "the reset's own new token works");
 }
+
+#[tokio::test]
+async fn phone_number_logs_in_when_phones_are_on() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (_, uid) = s.user("phone_login").await;
+    sqlx::query("UPDATE users SET phone = NULL WHERE phone = '+15555550142'").execute(&s.state.db).await.unwrap();
+    sqlx::query("UPDATE users SET phone = '+15555550142' WHERE id = $1").bind(uid.parse::<i64>().unwrap()).execute(&s.state.db).await.unwrap();
+    let (st, v) = s.req(M::POST, "/auth/login", None, Some(json!({"login": "+1 (555) 555-0142", "password": "correct horse battery"}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["token"].is_string(), "{v}");
+    let (st, _) = s.req(M::POST, "/auth/login", None, Some(json!({"login": "+15555550142", "password": "wrong password"}))).await;
+    assert_eq!(st, 400);
+
+    let Some(off) = server_with(|c| c.sms.provider = "disabled".into()).await else { return };
+    let (_, uid) = off.user("phone_login_off").await;
+    sqlx::query("UPDATE users SET phone = NULL WHERE phone = '+15555550143'").execute(&off.state.db).await.unwrap();
+    sqlx::query("UPDATE users SET phone = '+15555550143' WHERE id = $1").bind(uid.parse::<i64>().unwrap()).execute(&off.state.db).await.unwrap();
+    let (st, _) = off.req(M::POST, "/auth/login", None, Some(json!({"login": "+15555550143", "password": "correct horse battery"}))).await;
+    assert_eq!(st, 400, "no phone login while phone numbers are off");
+}

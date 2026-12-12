@@ -26,11 +26,14 @@ pub async fn users(db: &PgPool, ids: &[i64]) -> sqlx::Result<HashMap<i64, UserRo
 }
 
 /// Finds a user by email or username, with the password hash.
-pub async fn user_for_login(db: &PgPool, login: &str) -> sqlx::Result<Option<(UserRow, Option<String>)>> {
+/// The account a login form names, by email, unique username, or (with `phone` set)
+/// a verified phone number in E.164 form, with its password hash.
+pub async fn user_for_login(db: &PgPool, login: &str, phone: Option<&str>) -> sqlx::Result<Option<(UserRow, Option<String>)>> {
     let row = sqlx::query_as::<_, UserRow>(&format!(
-        "SELECT {USER_COLUMNS} FROM users WHERE (lower(email) = lower($1) OR (lower(username) = lower($1) AND discriminator = 0)) AND NOT deleted LIMIT 1"
+        "SELECT {USER_COLUMNS} FROM users WHERE (lower(email) = lower($1) OR (lower(username) = lower($1) AND discriminator = 0) OR phone = $2) AND NOT deleted LIMIT 1"
     ))
     .bind(login)
+    .bind(phone)
     .fetch_optional(db)
     .await?;
     match row {

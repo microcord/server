@@ -230,12 +230,15 @@ async fn login(AxState(state): AxState<State>, Json(body): Json<LoginBody>) -> A
         f.add("password", "INVALID_LOGIN", "Login or password is invalid.");
         ApiError::Form(f)
     };
+    // A phone number logs in once phone numbers are on; the client sends it as typed.
+    let phone = if crate::sms::enabled(&state.cfg.sms) && body.login.trim().starts_with('+') { crate::sms::normalize(body.login.trim()) } else { None };
     // Guessing one account's password from many addresses still runs into this.
+    // A phone number counts once however it is written.
     if state.cfg.rate_limits.enabled {
-        let key = body.login.trim().to_lowercase();
+        let key = phone.clone().unwrap_or_else(|| body.login.trim().to_lowercase());
         state.ratelimit.enforce("login_account", &key, state.cfg.rate_limits.login_per_account, std::time::Duration::from_secs(600)).await?;
     }
-    let Some((user, hash)) = crate::db::user_for_login(&state.db, body.login.trim()).await? else {
+    let Some((user, hash)) = crate::db::user_for_login(&state.db, body.login.trim(), phone.as_deref()).await? else {
         // Spend comparable time to avoid telling which logins exist.
         let _ = crate::auth::verify_password(body.password, "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()).await;
         return Err(invalid());
