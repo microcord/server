@@ -6625,3 +6625,21 @@ async fn directory_routes_and_survey() {
     let (st, _) = s.post("/dev-portal-csat-survey-response", &a, json!({"csat_response": 9})).await;
     assert_eq!(st, 400);
 }
+
+#[tokio::test]
+async fn game_claims_without_a_game_catalog() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("claim_a").await;
+    let (b, _) = s.user("claim_b").await;
+    let (_, app) = s.post("/applications", &a, json!({"name": "Claim App"})).await;
+    let id = app["id"].as_str().unwrap().to_string();
+    let (st, v) = s.get(&format!("/applications/{id}/game-claims"), &a).await;
+    assert_eq!((st.as_u16(), v), (200, json!([])));
+    let (st, v) = s.req(M::PUT, &format!("/applications/{id}/game-claims/123"), Some(&a), Some(json!({}))).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10002)), "{v}");
+    let (st, _) = s.get(&format!("/applications/{id}/game-claims"), &b).await;
+    assert!(st.is_client_error(), "only people who manage the app see its claims");
+    let (st, v) = s.req(M::GET, "/applications/non-games/detectable", None, None).await;
+    assert_eq!((st.as_u16(), v), (200, json!([])));
+}

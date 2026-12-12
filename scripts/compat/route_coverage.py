@@ -22,6 +22,7 @@ def doc_routes(pages):
 def fill(path):
     def rep(m):
         n = m.group(1)
+        if n == "webhook_service": return "slack"
         if "emoji" in n: return "%F0%9F%91%8D"
         if "token" in n: return "tok"
         if "code" in n: return "abc"
