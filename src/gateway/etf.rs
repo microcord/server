@@ -33,7 +33,13 @@ pub enum EtfError {
     Utf8,
     #[error("integer too large")]
     BigInt,
+    #[error("nested too deeply")]
+    Depth,
 }
+
+/// Deepest nesting of lists, tuples and maps accepted from a client. Gateway payloads
+/// nest a handful of levels; the limit stops a crafted frame from overflowing the stack.
+const MAX_DEPTH: u32 = 32;
 
 pub fn encode(v: &Value) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
@@ -119,7 +125,7 @@ fn enc(v: &Value, out: &mut Vec<u8>) {
 }
 
 pub fn decode(data: &[u8]) -> Result<Value, EtfError> {
-    let mut r = Reader { data, pos: 0 };
+    let mut r = Reader { data, pos: 0, depth: 0 };
     if r.u8()? != VERSION {
         return Err(EtfError::Version);
     }
@@ -129,6 +135,7 @@ pub fn decode(data: &[u8]) -> Result<Value, EtfError> {
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    depth: u32,
 }
 
 impl<'a> Reader<'a> {
@@ -183,6 +190,16 @@ impl<'a> Reader<'a> {
     }
 
     fn term(&mut self) -> Result<Value, EtfError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(EtfError::Depth);
+        }
+        self.depth += 1;
+        let v = self.term_inner();
+        self.depth -= 1;
+        v
+    }
+
+    fn term_inner(&mut self) -> Result<Value, EtfError> {
         let tag = self.u8()?;
         Ok(match tag {
             SMALL_INT => Value::from(self.u8()?),
@@ -285,6 +302,23 @@ mod tests {
         b.extend([BINARY, 0, 0, 0, 2, b'o', b'p', SMALL_INT, 1]);
         b.extend([BINARY, 0, 0, 0, 1, b'd', SMALL_ATOM, 3, b'n', b'i', b'l']);
         assert_eq!(decode(&b).unwrap(), json!({"op": 1, "d": null}));
+    }
+
+    #[test]
+    fn rejects_deep_nesting() {
+        // A million nested one-element tuples used to overflow the stack and abort the process.
+        let mut b = vec![VERSION];
+        for _ in 0..1_000_000 {
+            b.extend([SMALL_TUPLE, 1]);
+        }
+        b.push(NIL);
+        assert!(matches!(decode(&b), Err(EtfError::Depth)));
+        let mut ok = vec![VERSION];
+        for _ in 0..20 {
+            ok.extend([SMALL_TUPLE, 1]);
+        }
+        ok.push(NIL);
+        assert!(decode(&ok).is_ok());
     }
 
     #[test]

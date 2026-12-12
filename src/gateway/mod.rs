@@ -248,7 +248,8 @@ enum Encoding {
 }
 
 async fn upgrade(AxState(state): AxState<State>, Query(q): Query<ConnectQuery>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(4 * 1024 * 1024).on_upgrade(move |socket| handle(state, socket, q))
+    let max = state.cfg.gateway.max_payload_bytes;
+    ws.max_message_size(max).max_frame_size(max).on_upgrade(move |socket| handle(state, socket, q))
 }
 
 fn encode(enc: Encoding, out: &Out) -> Option<Vec<u8>> {

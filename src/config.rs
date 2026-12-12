@@ -139,6 +139,9 @@ pub struct GatewayConfig {
     /// Page origins allowed to open the QR login socket (`/remote-auth`). Empty means
     /// the origins of `api.public_url` and `gateway.public_url`.
     pub remote_auth_origins: Vec<String>,
+    /// Largest message a client may send, in bytes. Discord's own limit is 4096; lazy
+    /// member list subscriptions are the biggest real payloads and stay well under this.
+    pub max_payload_bytes: usize,
 }
 
 impl Default for GatewayConfig {
@@ -154,6 +157,7 @@ impl Default for GatewayConfig {
             full_member_request_secs: 30,
             reaction_debounce_ms: 1000,
             remote_auth_origins: vec![],
+            max_payload_bytes: 64 * 1024,
         }
     }
 }
