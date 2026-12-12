@@ -49,6 +49,7 @@ pub mod users;
 pub mod account;
 pub mod reports;
 pub mod discovery;
+pub mod lobbies;
 
 use std::time::Duration;
 
@@ -216,6 +217,7 @@ fn routes() -> Router<State> {
         .merge(audit::routes())
         .merge(reports::routes())
         .merge(discovery::routes())
+        .merge(lobbies::routes())
 }
 
 pub fn router(state: State) -> Router {

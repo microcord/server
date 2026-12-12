@@ -5271,3 +5271,83 @@ async fn discovery_listing_metadata_and_profile() {
     assert_eq!((p["description"].clone(), p["brand_color_primary"].clone(), p["traits"][0]["position"].clone()), (json!("new stripes"), json!("#aabbcc"), json!(0)));
     assert_eq!(ga.wait("GUILD_UPDATE").await["description"], "new stripes");
 }
+
+#[tokio::test]
+async fn lobby_members_messages_and_links() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _a_id) = s.user("lb_owner").await;
+    let (b, b_id) = s.user("lb_bob").await;
+    let (c, c_id) = s.user("lb_carol").await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+
+    // Create with a member; the member hears about it.
+    let (st, l) = s.post("/lobbies", &a, json!({"metadata": {"topic": "raid"}, "members": [{"id": b_id}]})).await;
+    assert_eq!(st, 200, "{l}");
+    let lid = l["id"].as_str().unwrap().to_string();
+    assert_eq!(l["members"][0]["id"], b_id);
+    assert_eq!(l["metadata"]["topic"], "raid");
+    let ev = gb.wait("LOBBY_CREATE").await;
+    assert_eq!((ev["id"].clone(), ev["members"][0]["connected"].clone()), (json!(lid), json!(false)));
+    let (st, got) = s.get(&format!("/lobbies/{lid}"), &b).await;
+    assert_eq!(st, 200, "{got}");
+    let (st, err) = s.get(&format!("/lobbies/{lid}"), &c).await;
+    assert_eq!((st.as_u16(), err["code"].clone()), (404, json!(10031)));
+    let big: serde_json::Map<String, Value> = (0..26).map(|i| (format!("k{i}"), json!("v"))).collect();
+    let (st, err) = s.req(M::PATCH, &format!("/lobbies/{lid}"), Some(&a), Some(json!({"metadata": big}))).await;
+    assert_eq!((st.as_u16(), err["code"].clone()), (400, json!(50035)));
+    let (st, _) = s.req(M::PATCH, &format!("/lobbies/{lid}"), Some(&b), Some(json!({"flags": 1}))).await;
+    assert_eq!(st, 403);
+
+    // Join-or-create by secret is idempotent for the same app.
+    let (st, j1) = s.req(M::PUT, "/lobbies", Some(&c), Some(json!({"secret": "s3cret", "member_metadata": {"lvl": "9"}}))).await;
+    assert_eq!(st, 200, "{j1}");
+    let (_, j2) = s.req(M::PUT, "/lobbies", Some(&c), Some(json!({"secret": "s3cret"}))).await;
+    assert_eq!(j1["id"], j2["id"]);
+    assert_eq!(j2["members"].as_array().unwrap().len(), 1);
+
+    // Add a member, then chat.
+    let (st, m) = s.req(M::PUT, &format!("/lobbies/{lid}/members/{c_id}"), Some(&a), Some(json!({"metadata": {"role": "tank"}, "flags": 1}))).await;
+    assert_eq!(st, 200, "{m}");
+    assert_eq!(m["flags"], 1);
+    let ev = gb.wait("LOBBY_MEMBER_ADD").await;
+    assert_eq!((ev["member"]["id"].clone(), ev["lobby_id"].clone()), (json!(c_id), json!(lid)));
+    let (st, msg) = s.post(&format!("/lobbies/{lid}/messages"), &b, json!({"content": "gg", "metadata": {"x": "1"}})).await;
+    assert_eq!(st, 200, "{msg}");
+    assert_eq!((msg["lobby_id"].clone(), msg["channel_id"].clone(), msg["author"]["id"].clone()), (json!(lid), json!(lid), json!(b_id)));
+    assert_eq!(gb.wait("LOBBY_MESSAGE_CREATE").await["content"], "gg");
+    let (st, list) = s.get(&format!("/lobbies/{lid}/messages?limit=10"), &c).await;
+    assert_eq!(st, 200, "{list}");
+    assert_eq!(list[0]["id"], msg["id"]);
+    let mid = msg["id"].as_str().unwrap();
+    let (st, _) = s.req(M::PUT, &format!("/lobbies/{lid}/messages/{mid}/moderation-metadata"), Some(&a), Some(json!({"flagged": "no"}))).await;
+    assert_eq!(st, 204);
+    assert_eq!(gb.wait("LOBBY_MESSAGE_UPDATE").await["moderation_metadata"]["flagged"], "no");
+
+    // Link a guild channel, invite through it, unlink it.
+    let (_, ch) = s.guild(&a).await;
+    let (st, linked) = s.req(M::PATCH, &format!("/lobbies/{lid}/channel-linking"), Some(&a), Some(json!({"channel_id": ch}))).await;
+    assert_eq!(st, 200, "{linked}");
+    assert_eq!(linked["linked_channel"]["id"], ch);
+    assert_eq!(gb.wait("LOBBY_UPDATE").await["linked_channel"]["id"], ch);
+    let (st, inv) = s.post(&format!("/lobbies/{lid}/members/@me/invites"), &b, json!({})).await;
+    assert_eq!(st, 200, "{inv}");
+    assert!(inv["code"].as_str().is_some());
+    let (st, chan) = s.req(M::DELETE, &format!("/channels/{ch}/linked-lobby"), Some(&a), None).await;
+    assert_eq!(st, 200, "{chan}");
+    assert_eq!(chan["linked_lobby"], Value::Null);
+
+    // Bulk remove, leave, delete.
+    let (st, out) = s.post(&format!("/lobbies/{lid}/members/bulk"), &a, json!([{"id": c_id, "remove_member": true}])).await;
+    assert_eq!(st, 200, "{out}");
+    assert_eq!(gb.wait("LOBBY_MEMBER_REMOVE").await["member"]["id"], c_id);
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{lid}/members/@me"), Some(&b), None).await;
+    assert_eq!(st, 204);
+    let ev = gb.wait("LOBBY_DELETE").await;
+    assert_eq!((ev["id"].clone(), ev["reason"].clone()), (json!(lid), json!("removed")));
+    let (st, _) = s.req(M::DELETE, &format!("/lobbies/{lid}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.get(&format!("/lobbies/{lid}"), &a).await;
+    assert_eq!(st, 404);
+}
