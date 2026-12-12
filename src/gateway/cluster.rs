@@ -18,6 +18,23 @@ use crate::state::State;
 const ALIVE_EVERY: Duration = Duration::from_secs(5);
 const NODE_TIMEOUT: Duration = Duration::from_secs(20);
 const SNAPSHOT_CHUNK: usize = 500;
+/// How long a resume waits for another node to hand over the session.
+const RESUME_WAIT: Duration = Duration::from_secs(2);
+
+/// Asks the other nodes for a session this node doesn't hold. The node that
+/// holds it closes its copy and answers with the events the client missed.
+pub async fn fetch_session(state: &State, session_id: &str, user_id: i64, seq: u64) -> Option<Value> {
+    let req = format!("{:032x}", rand::random::<u128>());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    state.gateway.resume_waits.insert(req.clone(), tx);
+    internal(state, "__RESUME_ASK", json!({"req": req, "session_id": session_id, "user_id": user_id.to_string(), "seq": seq}));
+    let answer = tokio::time::timeout(RESUME_WAIT, rx).await;
+    state.gateway.resume_waits.remove(&req);
+    match answer {
+        Ok(Ok(v)) if v["ok"] == json!(true) => Some(v["state"].clone()),
+        _ => None,
+    }
+}
 
 fn internal(state: &State, name: &str, mut data: Value) {
     data["node"] = json!(state.bus.node_id().to_string());
@@ -103,6 +120,21 @@ async fn run(state: State) {
                         for u in ev.data["users"].as_array().into_iter().flatten() {
                             if let (Some(uid), Some(s)) = (u[0].as_str().and_then(|s| s.parse().ok()), u[1].as_str()) {
                                 p.apply_remote(node, uid, Some((s.to_string(), u[2].clone())));
+                            }
+                        }
+                    }
+                    "__RESUME_ASK" => {
+                        let sid = ev.data["session_id"].as_str().unwrap_or_default();
+                        let Some(sess) = state.gateway.sessions.get(sid).map(|s| s.clone()) else { continue };
+                        let uid: Option<i64> = ev.data["user_id"].as_str().and_then(|s| s.parse().ok());
+                        let seq = ev.data["seq"].as_u64().unwrap_or(0);
+                        let st = if uid == Some(sess.user_id) { super::hand_off(&state, &sess, seq).await } else { None };
+                        internal(&state, "__RESUME_STATE", json!({"req": ev.data["req"], "to": node.to_string(), "ok": st.is_some(), "state": st}));
+                    }
+                    "__RESUME_STATE" => {
+                        if ev.data["to"].as_str() == Some(me.to_string().as_str()) {
+                            if let Some((_, tx)) = ev.data["req"].as_str().and_then(|r| state.gateway.resume_waits.remove(r)) {
+                                let _ = tx.send((*ev.data).clone());
                             }
                         }
                     }

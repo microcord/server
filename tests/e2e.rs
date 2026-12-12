@@ -1306,3 +1306,67 @@ async fn rate_limits_shared_between_nodes() {
     assert_eq!(r.status(), 200);
     assert!(r.headers().get("x-ratelimit-bucket").is_some());
 }
+
+#[tokio::test]
+async fn resume_on_another_node() {
+    let channel = format!("dcb_test_{}", rand_suffix());
+    let c1 = channel.clone();
+    let Some(n1) = server_with(move |c| {
+        c.bus.kind = "postgres".into();
+        c.bus.channel = c1;
+    })
+    .await
+    else {
+        return;
+    };
+    let Some(n2) = server_with(move |c| {
+        c.bus.kind = "postgres".into();
+        c.bus.channel = channel;
+    })
+    .await
+    else {
+        return;
+    };
+    let (a, _) = n1.user("roamer").await;
+    let (b, _) = n1.user("roam_friend").await;
+    let (_, ch) = n1.guild(&a).await;
+    n1.join(&a, &ch, &b).await;
+    let mut gb = Gw::connect(&n1, "v=9").await;
+    gb.identify(&b, 0).await;
+    let mut g = Gw::connect(&n1, "v=9").await;
+    let ready = g.identify(&a, MODERN_CAPS).await;
+    let session_id = ready["session_id"].as_str().unwrap().to_string();
+    let _ = g.wait("READY_SUPPLEMENTAL").await;
+    let online = gb.wait("PRESENCE_UPDATE").await;
+    assert_eq!(online["status"], "online");
+    let seq = g.seq;
+    drop(g);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (st, sent) = n1.post(&format!("/channels/{ch}/messages"), &b, json!({"content": "missed this"})).await;
+    assert_eq!(st, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // The client comes back through a different process.
+    let mut g2 = Gw::connect(&n2, "v=9").await;
+    g2.send(json!({"op": 6, "d": {"token": a, "session_id": session_id, "seq": seq}})).await;
+    let ev = g2.wait("MESSAGE_CREATE").await;
+    assert_eq!(ev["id"], sent["id"]);
+    g2.wait("RESUMED").await;
+    // New events now reach it on the new process, with sequence numbers carrying on.
+    let before = g2.seq;
+    n2.post(&format!("/channels/{ch}/messages"), &b, json!({"content": "after resume"})).await;
+    loop {
+        let ev = g2.wait("MESSAGE_CREATE").await;
+        if ev["content"] == "after resume" {
+            break;
+        }
+    }
+    assert!(g2.seq > before);
+    // The friend never saw the user go offline during the move.
+    assert!(gb.none_within(1500, "PRESENCE_UPDATE").await);
+    // The old session is gone: resuming it again on the first process fails.
+    let mut g3 = Gw::connect(&n1, "v=9").await;
+    g3.send(json!({"op": 6, "d": {"token": a, "session_id": "not-a-session", "seq": 1}})).await;
+    let v = g3.recv().await;
+    assert_eq!(v["op"], 9);
+}

@@ -66,9 +66,12 @@ as you like against the same database, each with the roles it should serve
 (`roles = ["gateway"]`, `roles = ["api"]`, ...), behind any load balancer. Events and
 presences travel between them through Postgres; no Redis or NATS needed.
 
-Limits today: rate limits are counted per process, and a gateway RESUME only works on
-the process that held the session (a client that lands elsewhere is told to identify
-again, which Discord clients do on their own).
+Set `rate_limits.store = "postgres"` too, so every process counts requests in the same
+buckets. A client that reconnects to a different gateway process can RESUME: that
+process asks the others over the bus, and the one holding the session hands over the
+events the client missed (a few events published during the handover may arrive twice;
+Discord clients ignore duplicates by id). An unknown session id takes up to 2 seconds
+to be refused, while the other processes are asked.
 
 ## Tests
 
@@ -96,5 +99,5 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 1. Text MVP (this)
 2. Avatars, icons, attachments, reactions, custom emojis, stickers, member avatars, link previews (done)
 3. Threads, forums, webhooks, audit log, search, scheduled events (done)
-4. Shared event bus and horizontal scaling (Postgres bus done); shared rate limits, cross-node RESUME
+4. Shared event bus and horizontal scaling: Postgres bus, shared rate limits and cross-node RESUME done
 5. Voice and video

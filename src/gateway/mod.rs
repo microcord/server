@@ -62,6 +62,8 @@ pub struct Hub {
     pub sessions: DashMap<String, Arc<Session>>,
     pub presences: Presences,
     pub cluster_started: std::sync::atomic::AtomicBool,
+    /// Resumes waiting for another node to hand over a session, by request id.
+    pub resume_waits: DashMap<String, tokio::sync::oneshot::Sender<Value>>,
 }
 
 impl Hub {
@@ -106,6 +108,8 @@ pub struct Session {
     inner: tokio::sync::Mutex<Inner>,
     routing: StdMutex<Routing>,
     closed: AtomicBool,
+    /// Set when another node took this session over: its presence lives on there.
+    handed_off: AtomicBool,
     close_notify: Notify,
 }
 
@@ -118,6 +122,7 @@ impl Session {
             inner: tokio::sync::Mutex::new(Inner { seq: 0, buffer: VecDeque::new(), out: None, detached_at: None }),
             routing: StdMutex::new(Routing { guilds: HashSet::new(), friends: HashSet::new(), visible: HashMap::new(), lists: HashMap::new() }),
             closed: AtomicBool::new(false),
+            handed_off: AtomicBool::new(false),
             close_notify: Notify::new(),
         }
     }
@@ -449,6 +454,11 @@ impl Conn {
         let client_seq = d.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
         let user = crate::api::authenticate(&self.state, token).await.ok().flatten();
         let sess = self.state.gateway.sessions.get(sid).map(|s| s.clone());
+        if let (Some(user), None) = (&user, &sess) {
+            if self.state.bus.shared() {
+                return self.resume_remote(user.id, sid, client_seq).await;
+            }
+        }
         let (Some(user), Some(sess)) = (user, sess) else {
             invalid(&self.tx);
             return Ok(());
@@ -479,6 +489,80 @@ impl Conn {
         self.session = Some(sess);
         Ok(())
     }
+}
+
+impl Conn {
+    /// Resumes a session that another gateway node holds: it hands over the
+    /// events the client missed, and this node carries the session on.
+    async fn resume_remote(&mut self, user_id: i64, sid: &str, client_seq: u64) -> Result<(), CloseErr> {
+        // Subscribe first so nothing published during the handover is lost.
+        let bus_rx = self.state.bus.subscribe();
+        let Some(st) = cluster::fetch_session(&self.state, sid, user_id, client_seq).await else {
+            let _ = self.tx.send(Out::Op(op_payload(op::INVALID_SESSION, json!(false))));
+            return Ok(());
+        };
+        let sess = Arc::new(Session::new(sid.to_string(), user_id, Caps(st["caps"].as_u64().unwrap_or(0))));
+        {
+            let mut r = sess.routing.lock().unwrap();
+            let ids = |k: &str| -> HashSet<i64> { st[k].as_array().into_iter().flatten().filter_map(id_of).collect() };
+            r.guilds = ids("guilds");
+            r.friends = ids("friends");
+            r.lists = serde_json::from_value(st["lists"].clone()).unwrap_or_default();
+        }
+        {
+            let cap = self.state.cfg.gateway.resume_buffer;
+            let mut i = sess.inner.lock().await;
+            i.seq = st["seq"].as_u64().unwrap_or(client_seq);
+            for e in st["events"].as_array().into_iter().flatten() {
+                let (Some(seq), Some(t)) = (e[0].as_u64(), e[1].as_str()) else { continue };
+                let b = Buffered { seq, t: Arc::from(t), d: Arc::new(e[2].clone()) };
+                let _ = self.tx.send(Out::Dispatch { seq: b.seq, t: b.t.clone(), d: b.d.clone() });
+                i.buffer.push_back(b);
+                while i.buffer.len() > cap {
+                    i.buffer.pop_front();
+                }
+            }
+            i.out = Some((self.conn_id, self.tx.clone()));
+        }
+        self.state.gateway.sessions.insert(sid.to_string(), sess.clone());
+        let (status, activities) = match st.get("presence").filter(|p| p.is_object()) {
+            Some(p) => (p["status"].as_str().unwrap_or("online").to_string(), p["activities"].clone()),
+            None => ("online".to_string(), json!([])),
+        };
+        self.state.gateway.presences.connect(user_id, &status, activities);
+        cluster::publish_presence(&self.state, user_id);
+        tokio::spawn(pump(self.state.clone(), sess.clone(), bus_rx));
+        let trace = json!({"_trace": [format!("[\"{}\",{{\"micros\":0}}]", self.state.cfg.instance.name)]});
+        sess.push("RESUMED", trace, self.state.cfg.gateway.resume_buffer).await;
+        self.session = Some(sess);
+        Ok(())
+    }
+}
+
+/// Gives a session up to another node that a client is resuming on. Returns
+/// what that node needs to carry on, or `None` when the client's sequence is
+/// out of range.
+pub(crate) async fn hand_off(state: &State, sess: &Arc<Session>, client_seq: u64) -> Option<Value> {
+    let mut i = sess.inner.lock().await;
+    let oldest = i.buffer.front().map(|b| b.seq).unwrap_or(i.seq + 1);
+    if sess.closed.load(Ordering::SeqCst) || client_seq > i.seq || client_seq + 1 < oldest {
+        return None;
+    }
+    if let Some((_, old)) = i.out.take() {
+        let _ = old.send(Out::Close(close::UNKNOWN_ERROR, "Session resumed elsewhere"));
+    }
+    let events: Vec<Value> = i.buffer.iter().filter(|b| b.seq > client_seq).map(|b| json!([b.seq, &*b.t, &*b.d])).collect();
+    let seq = i.seq;
+    sess.handed_off.store(true, Ordering::SeqCst);
+    drop(i);
+    let (guilds, friends, lists) = {
+        let r = sess.routing.lock().unwrap();
+        let s = |v: &HashSet<i64>| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        (s(&r.guilds), s(&r.friends), serde_json::to_value(&r.lists).unwrap_or(json!({})))
+    };
+    let presence = state.gateway.presences.local(sess.user_id).map(|(s, a)| json!({"status": s, "activities": a}));
+    sess.close();
+    Some(json!({"seq": seq, "caps": sess.caps.0, "events": events, "guilds": guilds, "friends": friends, "lists": lists, "presence": presence}))
 }
 
 fn id_of(v: &Value) -> Option<i64> {
@@ -549,7 +633,8 @@ async fn pump(state: State, sess: Arc<Session>, mut rx: broadcast::Receiver<Even
     state.gateway.sessions.remove(&sess.id);
     let changed = state.gateway.presences.disconnect(sess.user_id);
     cluster::publish_presence(&state, sess.user_id);
-    if changed {
+    // A handed-off session lives on elsewhere, so its user hasn't gone offline.
+    if changed && !sess.handed_off.load(Ordering::SeqCst) {
         broadcast_presence(&state, &sess);
     }
 }
