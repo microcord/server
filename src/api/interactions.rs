@@ -298,7 +298,7 @@ async fn create(AxState(state): AxState<State>, Auth(me): Auth, body: MessageBod
     let p = match b.kind {
         2 | 4 => prepare_command(&state, &me, &a, &runner, &b, body.files).await?,
         3 => prepare_component(&state, &me, &a, &b).await?,
-        5 => prepare_modal(&state, &me, &b).await?,
+        5 => prepare_modal(&state, &me, &b, a.ch.id).await?,
         _ => return Err(ApiError::field("type", "BASE_TYPE_CHOICES", "Value must be one of {2, 3, 4, 5}.")),
     };
     if b.kind == 2 || b.kind == 4 {
@@ -586,9 +586,13 @@ async fn prepare_component(state: &State, me: &UserRow, a: &super::channels::Acc
     Ok(Prepared { app, data, source: Some(msg), source_id: Some(mid), via_guild: true, command_name: None, command_type: None })
 }
 
-async fn prepare_modal(state: &State, me: &UserRow, b: &CreateInteraction) -> ApiResult<Prepared> {
+async fn prepare_modal(state: &State, me: &UserRow, b: &CreateInteraction, channel_id: i64) -> ApiResult<Prepared> {
     let opener = parse_id("data.id", b.data["id"].as_str().unwrap_or(""))?;
-    let ix = by_id(state, opener).await?.filter(|i| i.user_id == me.id && i.callback_type == Some(9)).ok_or_else(unknown_interaction)?;
+    // A modal answers where it was opened, so it can't be aimed at another channel.
+    let ix = by_id(state, opener)
+        .await?
+        .filter(|i| i.user_id == me.id && i.callback_type == Some(9) && i.channel_id == channel_id)
+        .ok_or_else(unknown_interaction)?;
     let modal = ix.modal.as_ref().map(|m| m.0.clone()).unwrap_or_default();
     let custom_id = b.data["custom_id"].as_str().unwrap_or("");
     if modal["custom_id"].as_str() != Some(custom_id) {
@@ -619,7 +623,14 @@ async fn prepare_modal(state: &State, me: &UserRow, b: &CreateInteraction) -> Ap
             }
             out["value"] = json!(v);
         } else if let Some(vals) = c["values"].as_array() {
+            let max = def["max_values"].as_u64().unwrap_or(25).min(25) as usize;
+            if vals.len() > max || vals.iter().any(|v| v.as_str().is_none_or(|s| s.len() > 100)) {
+                return Err(bad_component("data.components", "Invalid select values"));
+            }
             out["values"] = Value::Array(vals.clone());
+        }
+        if rows.len() >= 25 {
+            return Err(bad_component("data.components", "Too many components"));
         }
         rows.push(json!({"type": 1, "components": [out]}));
     }

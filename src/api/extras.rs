@@ -469,6 +469,23 @@ async fn prune_targets(state: &State, gid: i64, owner: i64, days: i64, roles: &[
     Ok(ids.into_iter().filter(|u| !state.gateway.presences.is_online(*u)).collect())
 }
 
+/// Pruning members who hold a role is kicking them, so each named role must
+/// be one of this guild's and sit below the caller's highest role.
+async fn prunable_roles(state: &State, gid: i64, ctx: &crate::db::PermContext, wanted: &[i64]) -> ApiResult<()> {
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let roles = crate::db::roles(&state.db, gid).await?;
+    let top = ctx.top_position(&roles);
+    for id in wanted {
+        let role = roles.iter().find(|r| r.id == *id).ok_or_else(ApiError::unknown_role)?;
+        if role.position >= top {
+            return Err(ApiError::missing_permissions());
+        }
+    }
+    Ok(())
+}
+
 fn prune_params(days: Option<i64>, include_roles: Option<&str>) -> ApiResult<(i64, Vec<i64>)> {
     let days = days.unwrap_or(7);
     if !(1..=30).contains(&days) {
@@ -484,6 +501,7 @@ async fn prune_count(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_
         return Err(ApiError::missing_permissions());
     }
     let (days, roles) = prune_params(q.days, q.include_roles.as_deref())?;
+    prunable_roles(&state, g.id, &ctx, &roles).await?;
     Ok(Json(json!({"pruned": prune_targets(&state, g.id, g.owner_id, days, &roles).await?.len()})))
 }
 
@@ -501,6 +519,10 @@ async fn prune(AxState(state): AxState<State>, Auth(me): Auth, Path(guild_id): P
     }
     let b = body.map(|b| b.0).unwrap_or_default();
     let (days, roles) = prune_params(b.days, Some(&b.include_roles.unwrap_or_default().join(",")))?;
+    prunable_roles(&state, g.id, &ctx, &roles).await?;
+    if let Err(retry_after) = state.ratelimit.check("guild_prune", &g.id.to_string(), 1, std::time::Duration::from_secs(10)).await {
+        return Err(ApiError::RateLimited { retry_after, global: false });
+    }
     let targets = prune_targets(&state, g.id, g.owner_id, days, &roles).await?;
     let users = crate::db::users(&state.db, &targets).await?;
     for uid in &targets {

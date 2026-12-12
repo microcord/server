@@ -935,7 +935,7 @@ async fn patch_member(
         }
     }
     if b.mute.is_some() || b.deaf.is_some() {
-        if !(ctx.has(perm::MUTE_MEMBERS) || ctx.has(perm::DEAFEN_MEMBERS)) {
+        if (b.mute.is_some() && !ctx.has(perm::MUTE_MEMBERS)) || (b.deaf.is_some() && !ctx.has(perm::DEAFEN_MEMBERS)) {
             return Err(ApiError::missing_permissions());
         }
         if let Some(m) = b.mute {
@@ -948,6 +948,14 @@ async fn patch_member(
     if let Some(until) = &b.communication_disabled_until {
         if !ctx.has(perm::MODERATE_MEMBERS) || !outranks || uid == me.id {
             return Err(ApiError::missing_permissions());
+        }
+        // Like Discord: administrators can't be timed out, and a timeout lasts 28 days at most.
+        let target_ctx = crate::db::perm_context(&state.db, g.id, uid).await?;
+        if until.is_some() && target_ctx.as_ref().is_some_and(|c| c.has(perm::ADMINISTRATOR)) {
+            return Err(ApiError::missing_permissions());
+        }
+        if until.is_some_and(|t| t > chrono::Utc::now() + chrono::Duration::days(28)) {
+            return Err(ApiError::field("communication_disabled_until", "COMMUNICATION_DISABLED_TIMESTAMP_TOO_FAR", "Timeouts can last at most 28 days."));
         }
         sqlx::query("UPDATE members SET communication_disabled_until = $3 WHERE guild_id = $1 AND user_id = $2")
             .bind(g.id)

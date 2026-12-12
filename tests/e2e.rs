@@ -4496,6 +4496,41 @@ async fn overwrites_only_touch_permissions_the_editor_holds() {
 }
 
 #[tokio::test]
+async fn moderation_needs_the_matching_permission_and_rank() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("md_owner").await;
+    let (b, b_id) = s.user("md_mod").await;
+    let (c, c_id) = s.user("md_member").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    s.join(&a, &general, &c).await;
+    // Mute Members (1 << 22) and Moderate Members (1 << 40), no Deafen.
+    let (_, role) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "mod", "permissions": ((1u64 << 22) | (1u64 << 40) | (1u64 << 1)).to_string()})).await;
+    let rid = role["id"].as_str().unwrap().to_string();
+    s.req(M::PUT, &format!("/guilds/{gid}/members/{b_id}/roles/{rid}"), Some(&a), None).await;
+    let (_, high) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "high"})).await;
+    let hid = high["id"].as_str().unwrap().to_string();
+    s.req(M::PATCH, &format!("/guilds/{gid}/roles"), Some(&a), Some(json!([{"id": hid, "position": 5}]))).await;
+    let m = format!("/guilds/{gid}/members/{c_id}");
+    let (st, _) = s.req(M::PATCH, &m, Some(&b), Some(json!({"deaf": true}))).await;
+    assert_eq!(st, 403, "Mute Members alone doesn't deafen");
+    let (st, _) = s.req(M::PATCH, &m, Some(&b), Some(json!({"mute": true}))).await;
+    assert_eq!(st, 200);
+    let far = (chrono::Utc::now() + chrono::Duration::days(40)).to_rfc3339();
+    let (st, _) = s.req(M::PATCH, &m, Some(&b), Some(json!({"communication_disabled_until": far}))).await;
+    assert_eq!(st, 400, "timeouts stop at 28 days");
+    let soon = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let (st, v) = s.req(M::PATCH, &m, Some(&b), Some(json!({"communication_disabled_until": soon}))).await;
+    assert_eq!(st, 200, "{v}");
+    s.req(M::PATCH, &m, Some(&b), Some(json!({"communication_disabled_until": null}))).await;
+    // Prune can't reach members whose role sits above the caller's.
+    let (st, _) = s.req(M::GET, &format!("/guilds/{gid}/prune?days=1&include_roles={hid}"), Some(&b), None).await;
+    assert_eq!(st, 403);
+    let _ = c;
+}
+
+#[tokio::test]
 async fn member_profile_onboarding_and_server_guide() {
     use reqwest::Method as M;
     let Some(s) = server().await else { return };
