@@ -753,11 +753,11 @@ async fn main() -> anyhow::Result<()> {
             // Bring back clients a restarting server asked to reconnect: RESUME on the
             // next gateway, or identify again when no process has the session any more.
             let mut back = (0usize, 0usize);
-            for idx in 0..clients.len() {
-                if !clients[idx].as_ref().is_some_and(|c| c.task.is_finished()) {
+            for (idx, slot) in clients.iter_mut().enumerate() {
+                if !slot.as_ref().is_some_and(|c| c.task.is_finished()) {
                     continue;
                 }
-                let c = clients[idx].take().unwrap();
+                let c = slot.take().unwrap();
                 let Some(session) = c.task.await.ok().flatten() else {
                     continue;
                 };
@@ -773,7 +773,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 };
                 match c {
-                    Ok(c) => clients[idx] = Some(c),
+                    Ok(c) => *slot = Some(c),
                     Err(e) => stats.err(format!("reconnect after opcode 7: {e}")),
                 }
             }
