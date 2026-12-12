@@ -95,6 +95,11 @@ pub struct Built {
 }
 
 impl Built {
+    /// Members who can see the channel, and how many of them are online.
+    pub fn counts(&self) -> (u64, u64) {
+        (self.header["member_count"].as_u64().unwrap_or(0), self.header["online_count"].as_u64().unwrap_or(0))
+    }
+
     /// The GUILD_MEMBER_LIST_UPDATE for these ranges.
     pub fn payload(&self, ranges: &[(usize, usize)]) -> Arc<Value> {
         if let Some(p) = self.payloads.lock().unwrap().get(ranges) {

@@ -272,7 +272,7 @@ fn html_unescape(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let Some(semi) = tail[..tail.len().min(12)].find(';') else {
+        let Some(semi) = tail.as_bytes().iter().take(12).position(|b| *b == b';') else {
             out.push('&');
             rest = &tail[1..];
             continue;

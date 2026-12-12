@@ -195,6 +195,10 @@ impl<T: DeserializeOwned + Send> FromRequest<State> for MessageBody<T> {
                     return Err(ApiError::coded(StatusCode::PAYLOAD_TOO_LARGE, 40005, "Request entity too large"));
                 }
             }
+            // Plain JSON bodies stop at 1 MiB; the JSON part of a multipart body does too.
+            if filename.is_none() && data.len() > 1 << 20 {
+                return Err(ApiError::coded(StatusCode::PAYLOAD_TOO_LARGE, 40005, "Request entity too large"));
+            }
             if name == "payload_json" {
                 payload = Some(serde_json::from_slice(&data).map_err(bad_body)?);
                 continue;

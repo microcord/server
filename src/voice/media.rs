@@ -53,12 +53,19 @@ pub fn video_state(user_id: i64, audio_ssrc: u32, assigned: &[Layer], d: &Value)
     let owns = |s: u32| s > audio_ssrc && s < audio_ssrc + SSRC_BLOCK;
     let mut layers = vec![];
     let mut streams = vec![];
+    // Bounded like op 0's streams: the relay walks these layers for every video packet.
     for s in d.get("streams").and_then(|v| v.as_array()).into_iter().flatten() {
+        if layers.len() >= MAX_STREAMS {
+            break;
+        }
         let Some(ssrc) = s.get("ssrc").and_then(|v| v.as_u64()).map(|v| v as u32).filter(|s| owns(*s)) else { continue };
+        if layers.iter().any(|l: &Layer| l.ssrc == ssrc) {
+            continue;
+        }
         let known = assigned.iter().find(|l| l.ssrc == ssrc);
         let rtx_ssrc = s.get("rtx_ssrc").and_then(|v| v.as_u64()).map(|v| v as u32).filter(|s| owns(*s)).or(known.map(|l| l.rtx_ssrc)).unwrap_or(ssrc + 1);
         let quality = s.get("quality").and_then(|v| v.as_u64()).map(|q| q.min(100) as u8).or(known.map(|l| l.quality)).unwrap_or(100);
-        let rid = s.get("rid").and_then(|v| v.as_str()).map(str::to_string).or(known.map(|l| l.rid.clone())).unwrap_or_else(|| quality.to_string());
+        let rid = s.get("rid").and_then(|v| v.as_str()).filter(|r| r.len() <= 16).map(str::to_string).or(known.map(|l| l.rid.clone())).unwrap_or_else(|| quality.to_string());
         let active = s.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
         let mut o = Map::new();
         if let Some(t) = s.get("type").and_then(|v| v.as_str()) {
@@ -70,7 +77,7 @@ pub fn video_state(user_id: i64, audio_ssrc: u32, assigned: &[Layer], d: &Value)
         o.insert("quality".into(), json!(quality));
         o.insert("active".into(), json!(active));
         for k in ["max_framerate", "max_resolution"] {
-            if let Some(v) = s.get(k) {
+            if let Some(v) = s.get(k).filter(|v| v.is_number() || v.as_object().is_some_and(|o| o.len() <= 4 && o.values().all(|x| x.is_number() || x.as_str().is_some_and(|t| t.len() <= 16)))) {
                 o.insert(k.into(), v.clone());
             }
         }

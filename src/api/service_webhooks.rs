@@ -156,7 +156,7 @@ pub fn from_github(event: &str, b: &Value) -> Option<Value> {
                 .take(5)
                 .map(|c| {
                     let id = s(&c["id"]);
-                    format!("[`{}`]({}) {} - {}", &id[..id.len().min(7)], s(&c["url"]), clip(first_line(s(&c["message"])), 50), s(&c["author"]["username"]).to_string().chars().take(40).collect::<String>())
+                    format!("[`{}`]({}) {} - {}", id.chars().take(7).collect::<String>(), s(&c["url"]), clip(first_line(s(&c["message"])), 50), s(&c["author"]["username"]).to_string().chars().take(40).collect::<String>())
                 })
                 .collect();
             let plural = if n == 1 { "" } else { "s" };

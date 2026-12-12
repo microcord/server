@@ -100,7 +100,7 @@ impl RxStats {
         let delta = seq.wrapping_sub(self.max_seq);
         if delta != 0 && delta < 0x8000 {
             if seq < self.max_seq {
-                self.cycles += 1 << 16;
+                self.cycles = self.cycles.wrapping_add(1 << 16);
             }
             self.max_seq = seq;
         }
@@ -120,7 +120,7 @@ impl RxStats {
 
     /// A 24-byte report block, which also starts a new loss interval.
     pub fn report_block(&mut self, ssrc: u32, now: Instant) -> [u8; 24] {
-        let ext_max = self.cycles + self.max_seq as u32;
+        let ext_max = self.cycles.wrapping_add(self.max_seq as u32);
         let expected = ext_max.wrapping_sub(self.base_seq).wrapping_add(1);
         let lost = expected as i64 - self.received as i64;
         let expected_interval = expected.wrapping_sub(self.expected_prior);

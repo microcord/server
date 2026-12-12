@@ -86,7 +86,8 @@ fn check_metadata(trigger: i64, m: Option<&Value>) -> ApiResult<Value> {
             out["keyword_filter"] = json!(strings(m.and_then(|m| m.get("keyword_filter")), "trigger_metadata.keyword_filter", 1000, 60)?);
             let patterns = strings(m.and_then(|m| m.get("regex_patterns")), "trigger_metadata.regex_patterns", 10, 260)?;
             for p in &patterns {
-                if compiled(p).is_none() {
+                // Checked without caching: a refused or never-saved rule shouldn't take room.
+                if compile(p).is_none() {
                     return Err(bad("trigger_metadata.regex_patterns", "Invalid regex pattern"));
                 }
             }
@@ -324,26 +325,41 @@ fn find_keyword(text: &str, keyword: &str) -> Option<String> {
     None
 }
 
-/// A rule's regex pattern, compiled once and shared. Patterns that would build
-/// an oversized automaton are refused, so a rule can't make every message slow.
-fn compiled(pattern: &str) -> Option<std::sync::Arc<regex_automata::meta::Regex>> {
-    use dashmap::DashMap;
+/// Builds a rule's regex. Patterns that would build an oversized automaton are refused,
+/// so a rule can't make every message slow.
+fn compile(pattern: &str) -> Option<regex_automata::meta::Regex> {
     use regex_automata::meta::Regex;
-    use std::sync::{Arc, OnceLock};
-    static CACHE: OnceLock<DashMap<String, Option<Arc<Regex>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(DashMap::new);
-    if let Some(hit) = cache.get(pattern) {
-        return hit.clone();
-    }
-    let re = Regex::builder()
+    Regex::builder()
         .configure(Regex::config().nfa_size_limit(Some(1 << 20)).onepass_size_limit(Some(1 << 20)).hybrid_cache_capacity(1 << 21))
         .syntax(regex_automata::util::syntax::Config::new().case_insensitive(true).nest_limit(32))
         .build(pattern)
         .ok()
-        .map(Arc::new);
-    if cache.len() >= 10_000 {
-        cache.clear();
+}
+
+/// Most compiled patterns kept, and most bytes their automata may take together.
+const REGEX_CACHE_ENTRIES: usize = 2048;
+const REGEX_CACHE_BYTES: usize = 64 << 20;
+
+/// A rule's regex pattern, compiled once and shared. The cache is bounded by count and
+/// by the automata's size, so rules being created and edited can't grow it without end.
+fn compiled(pattern: &str) -> Option<std::sync::Arc<regex_automata::meta::Regex>> {
+    use dashmap::DashMap;
+    use regex_automata::meta::Regex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
+    static CACHE: OnceLock<DashMap<String, Option<Arc<Regex>>>> = OnceLock::new();
+    static BYTES: AtomicUsize = AtomicUsize::new(0);
+    let cache = CACHE.get_or_init(DashMap::new);
+    if let Some(hit) = cache.get(pattern) {
+        return hit.clone();
     }
+    let re = compile(pattern).map(Arc::new);
+    let size = pattern.len() + re.as_ref().map(|r| r.memory_usage()).unwrap_or(0);
+    if cache.len() >= REGEX_CACHE_ENTRIES || BYTES.load(Ordering::Relaxed) + size > REGEX_CACHE_BYTES {
+        cache.clear();
+        BYTES.store(0, Ordering::Relaxed);
+    }
+    BYTES.fetch_add(size, Ordering::Relaxed);
     cache.insert(pattern.to_string(), re.clone());
     re
 }

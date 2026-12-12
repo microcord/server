@@ -164,7 +164,7 @@ pub async fn upgrade(AxState(state): AxState<State>, axum::extract::Query(q): ax
     if !origin_ok(&state, &headers) {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
-    ws.max_message_size(64 * 1024).on_upgrade(move |socket| session(state, socket, q.v))
+    ws.max_message_size(64 * 1024).max_frame_size(64 * 1024).on_upgrade(move |socket| session(state, socket, q.v))
 }
 
 async fn send(ws: &mut WebSocket, v: Value) -> bool {

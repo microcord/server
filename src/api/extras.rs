@@ -352,17 +352,10 @@ pub async fn gateway_request(state: &State, user_id: i64, op: u64, d: &Value) ->
             if a.ch.guild_id != Some(gid) {
                 return Ok(out);
             }
-            // Counts members who can see the channel, working out each one's permissions.
-            let ids: Vec<i64> = sqlx::query_scalar("SELECT user_id FROM members WHERE guild_id = $1 LIMIT 5000").bind(gid).fetch_all(&state.db).await?;
-            let (mut total, mut online) = (0, 0);
-            for u in ids {
-                if channel_access(state, &cid.to_string(), u).await.is_ok() {
-                    total += 1;
-                    if state.gateway.presences.is_online(u) {
-                        online += 1;
-                    }
-                }
-            }
+            // The channel's member list already counts who can see it; it's built once
+            // per change and shared, so this costs nothing per request when it's warm.
+            let Some(list) = crate::gateway::memberlist::get(state, gid, cid).await? else { return Ok(out) };
+            let (total, online) = list.counts();
             out.push(("CHANNEL_MEMBER_COUNT_UPDATE", json!({"guild_id": gid.to_string(), "channel_id": cid.to_string(), "member_count": total, "presence_count": online})));
         }
         // Get Deleted Entity IDs Not Matching Hash: the IDs of each kind whose hash differs.
