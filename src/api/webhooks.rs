@@ -291,6 +291,7 @@ async fn delete_by_token(AxState(state): AxState<State>, Path((id, token)): Path
 
 #[derive(Deserialize, Default)]
 struct ExecuteQuery {
+    #[serde(default, deserialize_with = "crate::qbool::opt")]
     wait: Option<bool>,
     thread_id: Option<String>,
 }

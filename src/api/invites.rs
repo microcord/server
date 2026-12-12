@@ -81,7 +81,7 @@ struct InviteQuery {
 
 async fn get_invite(AxState(state): AxState<State>, Path(code): Path<String>, Query(q): Query<InviteQuery>) -> ApiResult<Json<Value>> {
     let inv = valid_invite(&state, &code).await?;
-    let counts = q.with_counts.as_deref() != Some("false");
+    let counts = q.with_counts.as_deref().and_then(crate::qbool::parse) != Some(false);
     Ok(Json(invite_json(&state, &inv, false, counts).await?))
 }
 

@@ -229,6 +229,39 @@ async fn log_errors(AxState(state): AxState<State>, req: Request, next: Next) ->
     if state.cfg.api.log_unhandled_routes && (status == StatusCode::NOT_FOUND || status.is_server_error()) {
         tracing::warn!(target: "dcb::compat", %method, %path, status = status.as_u16(), "route answered with an error");
     }
+    discord_shaped(res).await
+}
+
+/// The framework rejects bad bodies and query strings with plain text. Clients expect Discord's JSON errors.
+async fn discord_shaped(res: Response) -> Response {
+    let status = res.status();
+    let plain = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/plain"));
+    if !status.is_client_error() || !plain {
+        return res;
+    }
+    let (parts, body) = res.into_parts();
+    let text = axum::body::to_bytes(body, 64 * 1024).await.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let body = match status {
+        StatusCode::METHOD_NOT_ALLOWED => serde_json::json!({"message": "405: Method Not Allowed", "code": 0}),
+        StatusCode::NOT_FOUND => serde_json::json!({"message": "404: Not Found", "code": 0}),
+        StatusCode::PAYLOAD_TOO_LARGE => serde_json::json!({"message": "Request entity too large", "code": 40005}),
+        _ => serde_json::json!({
+            "message": "Invalid Form Body",
+            "code": 50035,
+            "errors": {"_errors": [{"code": "BASE_TYPE_INVALID", "message": text}]},
+        }),
+    };
+    let status = if status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::UNSUPPORTED_MEDIA_TYPE { StatusCode::BAD_REQUEST } else { status };
+    let mut res = (status, Json(body)).into_response();
+    for (k, v) in parts.headers.iter() {
+        if k != axum::http::header::CONTENT_TYPE && k != axum::http::header::CONTENT_LENGTH {
+            res.headers_mut().insert(k.clone(), v.clone());
+        }
+    }
     res
 }
 

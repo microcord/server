@@ -10,6 +10,7 @@ pub mod error;
 pub mod gateway;
 pub mod models;
 pub mod permissions;
+pub mod qbool;
 pub mod ratelimit;
 pub mod snowflake;
 pub mod state;

@@ -136,6 +136,7 @@ fn dispatch_target(e: &EventRow) -> crate::bus::Target {
 
 #[derive(Deserialize, Default)]
 struct ListQuery {
+    #[serde(default, deserialize_with = "crate::qbool::opt")]
     with_user_count: Option<bool>,
 }
 
@@ -458,6 +459,7 @@ async fn not_interested(AxState(state): AxState<State>, Auth(me): Auth, Path((gu
 #[derive(Deserialize, Default)]
 struct UsersQuery {
     limit: Option<i64>,
+    #[serde(default, deserialize_with = "crate::qbool::opt")]
     with_member: Option<bool>,
     before: Option<String>,
     after: Option<String>,

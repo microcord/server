@@ -546,6 +546,7 @@ async fn remove_member(AxState(state): AxState<State>, Auth(me): Auth, Path((cha
 
 #[derive(Deserialize, Default)]
 struct MembersQuery {
+    #[serde(default, deserialize_with = "crate::qbool::opt")]
     with_member: Option<bool>,
     after: Option<String>,
     limit: Option<i64>,
@@ -711,6 +712,7 @@ async fn archived_joined(AxState(state): AxState<State>, Auth(me): Auth, Path(ch
 
 #[derive(Deserialize, Default)]
 struct SearchQuery {
+    #[serde(default, deserialize_with = "crate::qbool::opt")]
     archived: Option<bool>,
     sort_by: Option<String>,
     sort_order: Option<String>,

@@ -157,7 +157,7 @@ async fn get_guild(
     let mut v = g.rest_json(&roles, &state.cfg.features.guild_features);
     v["emojis"] = super::emojis::guild_emojis_json(&state.db, g.id).await?;
     v["stickers"] = super::stickers::guild_stickers_json(&state.db, g.id).await?;
-    if q.with_counts.as_deref() == Some("true") {
+    if q.with_counts.as_deref().and_then(crate::qbool::parse) == Some(true) {
         let count = crate::db::member_count(&state.db, g.id).await?;
         v["approximate_member_count"] = json!(count);
         v["approximate_presence_count"] = json!(0);

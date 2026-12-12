@@ -45,7 +45,7 @@ pub struct Filters {
 }
 
 fn bool_param(v: &str) -> bool {
-    matches!(v, "true" | "1" | "True")
+    crate::qbool::parse(v) == Some(true)
 }
 
 /// Parses the query string. Lists come as repeated keys (`author_id=1&author_id=2`).
