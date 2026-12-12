@@ -224,11 +224,23 @@ the davey library: groups growing, shrinking, falling back and starting over.
 Go Live rooms run the same exchange; the e2e test `dave_go_live_with_openmls` builds a
 stream's group with OpenMLS clients as viewers arrive and leave.
 
+Camera video and screen share use simulcast as Discord does: Ready gives every layer a
+client offers (`streams` in Identify) its own SSRC and RTX SSRC, opcode 12 tells the others
+which layers are live, and each listener gets only the layer it asks for with opcode 15
+(Media Sink Wants; quality per SSRC or `any`, 0 turns a video off). Senders get opcode 15
+too, saying which of their layers anyone watches, and a keyframe request when a listener
+moves to another layer. Codecs offered in Select Protocol or opcode 14 decide each client's
+video codec (the best one everyone else can decode; opcode 14 tells a client when that
+changes), and RTP payload types are rewritten to each listener's own numbers. Opcode 16
+answers with the server version; opcodes 18 and 20 introduce clients; opcode 32 (no route)
+is accepted.
+
 RTCP is relayed too: keyframe and retransmission requests (PLI, FIR, NACK) go to whoever
 sends the stream they name, and every client gets receiver reports for what it sends
 (loss and jitter, every `voice.rtcp_report_interval_ms`). The 8-byte UDP keepalive
 ping is answered. `scripts/compat/dpy_voice.py`
-checks that two discord.py clients can join a channel and hear each other.
+checks that two discord.py clients can join a channel and hear each other, and the e2e test
+`voice_camera_video_simulcast_and_codecs` covers video layers, sink wants and codecs.
 
 ## Tests
 

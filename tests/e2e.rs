@@ -1578,11 +1578,21 @@ impl Vc {
 
     /// Like `connect`, offering DAVE up to `dave` (the room's version must match).
     async fn connect_dave(s: &Server, server_update: &Value, gid: &str, uid: &str, session: &str, mode: dcb::voice::Mode, dave: u64) -> Vc {
+        Vc::connect_with(s, server_update, gid, uid, session, mode, json!({"max_dave_protocol_version": dave}), json!([])).await.0
+    }
+
+    /// Connects with extra Identify fields and these codecs; also returns Ready
+    /// and the Session Description.
+    async fn connect_with(s: &Server, server_update: &Value, gid: &str, uid: &str, session: &str, mode: dcb::voice::Mode, extra: Value, codecs: Value) -> (Vc, Value, Value) {
         assert_eq!(server_update["endpoint"], s.voice);
+        let dave = extra["max_dave_protocol_version"].as_u64().unwrap_or(0);
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/?v=8", s.voice)).await.unwrap();
         let hello = Vc::recv(&mut ws, 8).await;
         assert!(hello["heartbeat_interval"].as_u64().unwrap() > 0);
-        let ident = json!({"op": 0, "d": {"server_id": gid, "user_id": uid, "session_id": session, "token": server_update["token"], "max_dave_protocol_version": dave}});
+        let mut ident = json!({"op": 0, "d": {"server_id": gid, "user_id": uid, "session_id": session, "token": server_update["token"], "max_dave_protocol_version": dave}});
+        for (k, v) in extra.as_object().unwrap() {
+            ident["d"][k] = v.clone();
+        }
         ws.send(Message::Text(ident.to_string().into())).await.unwrap();
         let ready = Vc::recv(&mut ws, 2).await;
         let ssrc = ready["ssrc"].as_u64().unwrap() as u32;
@@ -1605,13 +1615,37 @@ impl Vc {
         assert_eq!((ip.as_str(), port), ("127.0.0.1", udp.local_addr().unwrap().port()));
         udp.connect(&target).await.unwrap();
 
-        let select = json!({"op": 1, "d": {"protocol": "udp", "data": {"address": ip, "port": port, "mode": mode.name()}, "codecs": []}});
+        let select = json!({"op": 1, "d": {"protocol": "udp", "data": {"address": ip, "port": port, "mode": mode.name()}, "codecs": codecs}});
         ws.send(Message::Text(select.to_string().into())).await.unwrap();
         let desc = Vc::recv(&mut ws, 4).await;
         assert_eq!(desc["mode"], mode.name());
         assert_eq!(desc["dave_protocol_version"], dave);
         let key: Vec<u8> = desc["secret_key"].as_array().unwrap().iter().map(|b| b.as_u64().unwrap() as u8).collect();
-        Vc { ws, udp, ssrc, key: key.try_into().unwrap(), mode }
+        (Vc { ws, udp, ssrc, key: key.try_into().unwrap(), mode }, ready, desc)
+    }
+
+    /// An RTP packet on any SSRC with any payload type.
+    async fn send_rtp(&self, ssrc: u32, pt: u8, seq: u16, payload: &[u8], counter: u32) {
+        let mut h = vec![0x80, 0x80 | pt];
+        h.extend_from_slice(&seq.to_be_bytes());
+        h.extend_from_slice(&(seq as u32 * 3000).to_be_bytes());
+        h.extend_from_slice(&ssrc.to_be_bytes());
+        let pkt = dcb::voice::crypto::seal(self.mode, &self.key, &h, payload, counter).unwrap();
+        self.udp.send(&pkt).await.unwrap();
+    }
+
+    /// The next media packet: (ssrc, payload type, payload).
+    async fn recv_rtp(&self, ms: u64) -> Option<(u32, u8, Vec<u8>)> {
+        let mut buf = [0u8; 2000];
+        let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let n = tokio::time::timeout_at(until, self.udp.recv(&mut buf)).await.ok()?.unwrap();
+            if dcb::voice::rtcp::is_rtcp(&buf[..n]) {
+                continue;
+            }
+            let (_, plain) = dcb::voice::crypto::open(self.mode, &self.key, &buf[..n]).expect("packet decrypts with my key");
+            return Some((u32::from_be_bytes(buf[8..12].try_into().unwrap()), buf[1] & 0x7f, plain));
+        }
     }
 
     async fn send_op(&mut self, op: u64, d: Value) {
@@ -1653,6 +1687,106 @@ impl Vc {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn voice_camera_video_simulcast_and_codecs() {
+    let Some(s) = server_with(|c| c.voice.rtcp_report_interval_ms = 0).await else { return };
+    let (a, aid) = s.user("cam_a").await;
+    let (b, bid) = s.user("cam_b").await;
+    let (gid, general) = s.guild(&a).await;
+    s.join(&a, &general, &b).await;
+    let (_, vc) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Cams", "type": 2})).await;
+    let vch = vc["id"].as_str().unwrap().to_string();
+    let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
+    let sa = ga.identify(&a, MODERN_CAPS).await["session_id"].as_str().unwrap().to_string();
+    let mut gb = Gw::connect(&s, "v=9&encoding=json").await;
+    let sb = gb.identify(&b, MODERN_CAPS).await["session_id"].as_str().unwrap().to_string();
+    let (_, server_a) = voice_join(&mut ga, &aid, &gid, Some(&vch)).await;
+    let (_, server_b) = voice_join(&mut gb, &bid, &gid, Some(&vch)).await;
+
+    let codecs_a = json!([
+        {"name": "opus", "type": "audio", "priority": 1000, "payload_type": 120},
+        {"name": "H264", "type": "video", "priority": 1000, "payload_type": 103, "rtx_payload_type": 104},
+        {"name": "VP8", "type": "video", "priority": 2000, "payload_type": 107, "rtx_payload_type": 108}]);
+    let codecs_b = json!([
+        {"name": "opus", "type": "audio", "priority": 1000, "payload_type": 111},
+        {"name": "H264", "type": "video", "priority": 1000, "payload_type": 105, "rtx_payload_type": 106},
+        {"name": "VP8", "type": "video", "priority": 2000, "payload_type": 109, "rtx_payload_type": 110}]);
+    let simulcast = json!({"video": true, "streams": [{"type": "video", "rid": "100", "quality": 100}, {"type": "video", "rid": "50", "quality": 50}]});
+    let (mut va, ready, desc) = Vc::connect_with(&s, &server_a.unwrap(), &gid, &aid, &sa, dcb::voice::Mode::Aes256Gcm, simulcast, codecs_a).await;
+    let (hi, lo) = (va.ssrc + 1, va.ssrc + 3);
+    // Ready assigns a primary and an RTX SSRC to each offered layer.
+    assert_eq!(ready["streams"], json!([
+        {"type": "video", "rid": "100", "quality": 100, "ssrc": hi, "rtx_ssrc": hi + 1, "active": false},
+        {"type": "video", "rid": "50", "quality": 50, "ssrc": lo, "rtx_ssrc": lo + 1, "active": false}]));
+    assert_eq!(desc["video_codec"], "H264");
+    let (mut vb, _, desc_b) = Vc::connect_with(&s, &server_b.unwrap(), &gid, &bid, &sb, dcb::voice::Mode::XChaCha20Poly1305, json!({"video": true}), codecs_b).await;
+    assert_eq!(desc_b["video_codec"], "H264");
+    assert_eq!(Vc::recv(&mut vb.ws, 18).await, json!({"user_id": aid, "flags": null}));
+    assert_eq!(Vc::recv(&mut vb.ws, 20).await, json!({"user_id": aid, "platform": null}));
+    vb.send_op(16, json!({})).await;
+    assert!(Vc::recv(&mut vb.ws, 16).await["voice"].is_string());
+    // No Route is accepted, not a reason to close.
+    vb.send_op(32, json!({})).await;
+
+    // A turns its camera on; B learns A's layers, cleaned of send-only fields.
+    va.send_op(12, json!({"audio_ssrc": va.ssrc, "video_ssrc": hi, "rtx_ssrc": hi + 1, "streams": [
+        {"type": "video", "rid": "100", "ssrc": hi, "rtx_ssrc": hi + 1, "active": true, "quality": 100, "max_bitrate": 2500000, "max_framerate": 30, "max_resolution": {"type": "fixed", "width": 1280, "height": 720}},
+        {"type": "video", "rid": "50", "ssrc": lo, "rtx_ssrc": lo + 1, "active": true, "quality": 50, "max_bitrate": 600000, "max_framerate": 30, "max_resolution": {"type": "fixed", "width": 640, "height": 360}}]})).await;
+    let v = Vc::recv(&mut vb.ws, 12).await;
+    assert_eq!((v["user_id"].clone(), v["audio_ssrc"].clone(), v["video_ssrc"].clone()), (json!(aid), json!(va.ssrc), json!(hi)));
+    assert!(v.get("rtx_ssrc").is_none() && v["streams"][0].get("max_bitrate").is_none());
+    assert_eq!(v["streams"][1]["max_resolution"]["width"], 640);
+    // A is told to send the full layer (B wants everything by default), not the small one.
+    let want = loop {
+        let w = Vc::recv(&mut va.ws, 15).await;
+        if w[hi.to_string()] == 100 {
+            break w;
+        }
+    };
+    assert_eq!(want[lo.to_string()], 0);
+
+    // Both layers come in; B gets only the full one, with its own H264 payload type.
+    va.send_rtp(lo, 103, 1, b"small frame", 0).await;
+    va.send_rtp(hi, 103, 1, b"big frame", 1).await;
+    assert_eq!(vb.recv_rtp(2000).await.unwrap(), (hi, 105, b"big frame".to_vec()));
+    va.send_rtp(hi + 1, 104, 2, b"big retransmit", 2).await;
+    assert_eq!(vb.recv_rtp(2000).await.unwrap(), (hi + 1, 106, b"big retransmit".to_vec()));
+    va.send_rtp(va.ssrc, 120, 1, b"voice", 3).await;
+    assert_eq!(vb.recv_rtp(2000).await.unwrap(), (va.ssrc, 111, b"voice".to_vec()));
+
+    // B shrinks A's tile: A is told to send only the small layer, and asked for a keyframe on it.
+    vb.send_op(15, json!({hi.to_string(): 50, "pixelCounts": {hi.to_string(): 230400.0}})).await;
+    let w = Vc::recv(&mut va.ws, 15).await;
+    assert_eq!((w[hi.to_string()].clone(), w[lo.to_string()].clone()), (json!(0), json!(50)));
+    va.send_rtp(hi, 103, 3, b"big again", 4).await;
+    va.send_rtp(lo, 103, 2, b"small again", 5).await;
+    assert_eq!(vb.recv_rtp(2000).await.unwrap(), (lo, 105, b"small again".to_vec()));
+    loop {
+        let p = va.recv_rtcp(2000).await.expect("keyframe request for the small layer");
+        if p[1] == 206 && p[8..12] == lo.to_be_bytes() {
+            break;
+        }
+    }
+    // Quality 0 turns A's video off for B, audio still flows.
+    vb.send_op(15, json!({"any": 0})).await;
+    let w = Vc::recv(&mut va.ws, 15).await;
+    assert_eq!((w[hi.to_string()].clone(), w[lo.to_string()].clone()), (json!(0), json!(0)));
+    va.send_rtp(lo, 103, 3, b"nobody", 6).await;
+    va.send_rtp(va.ssrc, 120, 2, b"still talking", 7).await;
+    assert_eq!(vb.recv_rtp(2000).await.unwrap().2, b"still talking");
+
+    // B stops decoding H264: A switches to VP8, which both handle.
+    vb.send_op(14, json!({"codecs": [
+        {"name": "opus", "type": "audio", "priority": 1000, "payload_type": 111},
+        {"name": "VP8", "type": "video", "priority": 1000, "payload_type": 109, "rtx_payload_type": 110}]})).await;
+    assert_eq!(Vc::recv(&mut va.ws, 14).await, json!({"video_codec": "VP8"}));
+
+    // A turns the camera off: B sees an empty video state.
+    va.send_op(12, json!({"audio_ssrc": va.ssrc, "video_ssrc": 0, "rtx_ssrc": 0, "streams": []})).await;
+    let v = Vc::recv(&mut vb.ws, 12).await;
+    assert_eq!((v["video_ssrc"].clone(), v["streams"].clone()), (json!(0), json!([])));
 }
 
 #[tokio::test]

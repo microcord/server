@@ -12,6 +12,7 @@
 
 pub mod crypto;
 pub mod dave;
+pub mod media;
 pub mod rtcp;
 pub mod udp;
 
@@ -52,6 +53,12 @@ pub mod op {
     pub const CLIENTS_CONNECT: u64 = 11;
     pub const VIDEO: u64 = 12;
     pub const CLIENT_DISCONNECT: u64 = 13;
+    pub const SESSION_UPDATE: u64 = 14;
+    pub const MEDIA_SINK_WANTS: u64 = 15;
+    pub const VOICE_BACKEND_VERSION: u64 = 16;
+    pub const CLIENT_FLAGS: u64 = 18;
+    pub const CLIENT_PLATFORM: u64 = 20;
+    pub const NO_ROUTE: u64 = 32;
 }
 
 pub mod close {
@@ -74,14 +81,29 @@ pub struct Peer {
     pub guild_id: i64,
     pub channel_id: i64,
     pub session_id: String,
-    /// Audio SSRC; video uses ssrc + 1 and its retransmissions ssrc + 2.
+    /// Audio SSRC; the next `media::SSRC_BLOCK - 1` belong to this peer's video
+    /// streams (primary and RTX pairs, as assigned in Ready).
     pub ssrc: u32,
+    /// The voice gateway version the client connected with.
+    pub version: u8,
     pub key: Mutex<Option<([u8; 32], Mode)>>,
     pub addr: Mutex<Option<SocketAddr>>,
     /// Nonce counter for packets this server sends to the peer.
     pub out_nonce: AtomicU32,
     speaking: AtomicU64,
     video: Mutex<Option<Value>>,
+    /// The streams assigned in Ready, then as announced with op 12.
+    pub(crate) assigned: Vec<media::Layer>,
+    pub(crate) layers: Mutex<Vec<media::Layer>>,
+    /// What this peer wants to receive (op 15).
+    pub(crate) wants: Mutex<media::Wants>,
+    /// The layer of each sender's video this peer currently gets, by sender.
+    pub(crate) picked: Mutex<HashMap<i64, u32>>,
+    /// The op 15 last sent to this peer about its own streams.
+    sent_wants: Mutex<Option<Value>>,
+    /// Codecs it can send and receive, and the video codec it was told to send.
+    pub(crate) codecs: Mutex<Vec<media::Codec>>,
+    video_codec: Mutex<String>,
     out: Mutex<Option<mpsc::UnboundedSender<Out>>>,
     conn: AtomicU64,
     /// The client supports DAVE (end-to-end encryption).
@@ -133,7 +155,7 @@ impl VoiceServer {
     }
 
     fn add(&self, p: Arc<Peer>) -> Option<Arc<Peer>> {
-        for s in [p.ssrc, p.ssrc + 1, p.ssrc + 2] {
+        for s in p.ssrc..p.ssrc + media::SSRC_BLOCK {
             self.by_ssrc.insert(s, p.clone());
         }
         self.rooms.entry(p.channel_id).or_default().insert(p.user_id, p)
@@ -141,7 +163,7 @@ impl VoiceServer {
 
     /// Removes the peer; true if it was still the user's entry in its room.
     fn remove(&self, p: &Peer) -> bool {
-        for s in [p.ssrc, p.ssrc + 1, p.ssrc + 2] {
+        for s in p.ssrc..p.ssrc + media::SSRC_BLOCK {
             self.by_ssrc.remove_if(&s, |_, v| std::ptr::eq(&**v, p));
         }
         let mut empty = false;
@@ -184,6 +206,7 @@ impl VoiceServer {
                     o.send(op::CLIENT_DISCONNECT, json!({"user_id": p.user_id.to_string()}));
                 }
                 self.dave_leave(&p);
+                self.room_changed(p.channel_id);
             }
         }
     }
@@ -200,6 +223,40 @@ impl VoiceServer {
                 o.send(op::CLIENT_DISCONNECT, json!({"user_id": p.user_id.to_string()}));
             }
             self.dave_leave(&p);
+            self.room_changed(channel_id);
+        }
+    }
+
+    /// After someone joins, leaves, or changes what they send, want or decode:
+    /// tells each client which video codec to send (op 14) and which of its own
+    /// layers anyone is watching (op 15), when that changed.
+    pub(crate) fn room_changed(&self, channel_id: i64) {
+        let peers: Vec<Arc<Peer>> = self.rooms.get(&channel_id).map(|r| r.values().filter(|p| p.key.lock().unwrap().is_some()).cloned().collect()).unwrap_or_default();
+        let codecs: Vec<Vec<media::Codec>> = peers.iter().map(|p| p.codecs.lock().unwrap().clone()).collect();
+        let wants: Vec<media::Wants> = peers.iter().map(|p| p.wants.lock().unwrap().clone()).collect();
+        for (i, p) in peers.iter().enumerate() {
+            let others: Vec<&[media::Codec]> = codecs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| c.as_slice()).collect();
+            let codec = media::send_codec(&codecs[i], &others);
+            let changed = {
+                let mut cur = p.video_codec.lock().unwrap();
+                let changed = !cur.is_empty() && *cur != codec;
+                *cur = codec.clone();
+                changed
+            };
+            if changed {
+                p.send(op::SESSION_UPDATE, json!({"video_codec": codec}));
+            }
+            let layers = p.layers.lock().unwrap().clone();
+            if p.version < 5 || layers.is_empty() {
+                continue;
+            }
+            let listeners: Vec<media::Wants> = wants.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, w)| w.clone()).collect();
+            let sw = media::sender_wants(&layers, &listeners);
+            let mut sent = p.sent_wants.lock().unwrap();
+            if sent.as_ref() != Some(&sw) {
+                *sent = Some(sw.clone());
+                p.send(op::MEDIA_SINK_WANTS, sw);
+            }
         }
     }
 
@@ -220,7 +277,7 @@ pub async fn start(state: State) -> anyhow::Result<(Router, Arc<VoiceServer>)> {
         state: state.clone(),
         rooms: DashMap::new(),
         by_ssrc: DashMap::new(),
-        next_ssrc: AtomicU32::new(rand::random::<u32>() % 1_000_000 * 4 + 4),
+        next_ssrc: AtomicU32::new(rand::random::<u32>() % 1_000_000 * media::SSRC_BLOCK + media::SSRC_BLOCK),
         next_conn: AtomicU64::new(1),
         dave_sender: dave::ExternalSender::new(),
         groups: DashMap::new(),
@@ -273,6 +330,7 @@ struct Conn {
     server: Arc<VoiceServer>,
     tx: mpsc::UnboundedSender<Out>,
     id: u64,
+    version: u8,
     peer: Option<Arc<Peer>>,
 }
 
@@ -313,7 +371,7 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
         }
     });
     let _ = tx.send(Out::Op(op::HELLO, json!({"v": version, "heartbeat_interval": interval})));
-    let mut conn = Conn { id: server.next_conn.fetch_add(1, Ordering::SeqCst), server, tx, peer: None };
+    let mut conn = Conn { id: server.next_conn.fetch_add(1, Ordering::SeqCst), server, tx, version, peer: None };
     let timeout = Duration::from_millis(interval * 2 + 5_000);
     let mut leaving = false;
     loop {
@@ -372,6 +430,7 @@ async fn handle(server: Arc<VoiceServer>, socket: WebSocket, version: u8) {
                         o.send(op::CLIENT_DISCONNECT, json!({"user_id": p.user_id.to_string()}));
                     }
                     server.dave_leave(&p);
+                    server.room_changed(p.channel_id);
                 }
             });
         }
@@ -423,19 +482,36 @@ impl Conn {
             }
             op::VIDEO => {
                 let p = self.peer()?.clone();
-                let mut v = d.clone();
-                v["user_id"] = json!(p.user_id.to_string());
+                let (v, layers) = media::video_state(p.user_id, p.ssrc, &p.assigned, &d);
+                *p.layers.lock().unwrap() = if layers.is_empty() { p.assigned.clone() } else { layers };
                 *p.video.lock().unwrap() = Some(v.clone());
                 for o in self.server.others(&p) {
                     o.send(op::VIDEO, v.clone());
                 }
+                self.server.room_changed(p.channel_id);
+            }
+            op::MEDIA_SINK_WANTS => {
+                let p = self.peer()?.clone();
+                *p.wants.lock().unwrap() = media::Wants::parse(&d);
+                self.server.room_changed(p.channel_id);
+            }
+            op::SESSION_UPDATE => {
+                let p = self.peer()?.clone();
+                if d.get("codecs").is_some() {
+                    *p.codecs.lock().unwrap() = media::parse_codecs(d.get("codecs"));
+                    self.server.room_changed(p.channel_id);
+                }
+            }
+            op::VOICE_BACKEND_VERSION => {
+                let v = env!("CARGO_PKG_VERSION");
+                self.send(op::VOICE_BACKEND_VERSION, json!({"voice": v, "rtc_worker": v}));
             }
             dave::op::READY_FOR_TRANSITION | dave::op::INVALID_COMMIT_WELCOME => {
                 let p = self.peer()?.clone();
                 self.server.dave_json(&p, opcode, &d);
             }
             // Client-side notices Discord's server simply accepts.
-            10 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 25 | 26 | 27 | 28 | 29 | 30 => {}
+            10 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | op::NO_ROUTE => {}
             _ => return Err((close::UNKNOWN_OPCODE, "Unknown opcode")),
         }
         Ok(())
@@ -457,18 +533,27 @@ impl Conn {
         if !this.is_empty() && crate::api::voice::endpoint_for(&self.server.state, grant.channel_id) != *this {
             return Err((close::SERVER_NOT_FOUND, "Voice server not found"));
         }
-        let ssrc = self.server.next_ssrc.fetch_add(4, Ordering::SeqCst);
+        let ssrc = self.server.next_ssrc.fetch_add(media::SSRC_BLOCK, Ordering::SeqCst);
+        let assigned = media::assign_streams(ssrc, d);
         let peer = Arc::new(Peer {
             user_id: grant.user_id,
             guild_id: grant.guild_id,
             channel_id: grant.channel_id,
             session_id: grant.session_id,
             ssrc,
+            version: self.version,
             key: Mutex::new(None),
             addr: Mutex::new(None),
             out_nonce: AtomicU32::new(0),
             speaking: AtomicU64::new(0),
             video: Mutex::new(None),
+            layers: Mutex::new(assigned.clone()),
+            assigned: assigned.clone(),
+            wants: Mutex::new(Default::default()),
+            picked: Mutex::new(HashMap::new()),
+            sent_wants: Mutex::new(None),
+            codecs: Mutex::new(vec![]),
+            video_codec: Mutex::new(String::new()),
             out: Mutex::new(Some(self.tx.clone())),
             conn: AtomicU64::new(self.id),
             dave: d.get("max_dave_protocol_version").and_then(|v| v.as_u64()).unwrap_or(0) >= dave::VERSION as u64,
@@ -480,17 +565,13 @@ impl Conn {
             if let Some(tx) = old.out.lock().unwrap().take() {
                 let _ = tx.send(Out::Close(close::SESSION_INVALID, "Session no longer valid"));
             }
-            for s in [old.ssrc, old.ssrc + 1, old.ssrc + 2] {
+            for s in old.ssrc..old.ssrc + media::SSRC_BLOCK {
                 self.server.by_ssrc.remove_if(&s, |_, v| Arc::ptr_eq(v, &old));
             }
             self.server.dave_leave(&old);
         }
         let modes: Vec<&str> = Mode::ALL.iter().map(|m| m.name()).collect();
-        let video = d.get("video").and_then(|v| v.as_bool()).unwrap_or(false) || d.get("streams").is_some();
-        let mut streams = vec![];
-        if video {
-            streams.push(json!({"type": "video", "rid": "100", "quality": 100, "ssrc": ssrc + 1, "rtx_ssrc": ssrc + 2, "active": false}));
-        }
+        let streams = media::ready_streams(&assigned);
         self.send(
             op::READY,
             json!({
@@ -520,16 +601,24 @@ impl Conn {
                 p.addr.lock().unwrap().get_or_insert(a);
             }
         }
+        *p.codecs.lock().unwrap() = media::parse_codecs(d.get("codecs"));
         let key: [u8; 32] = rand::random();
         *p.key.lock().unwrap() = Some((key, mode));
         let dave_version = self.server.dave_join(&p);
+        let others = self.server.others(&p);
+        let video_codec = {
+            let theirs: Vec<Vec<media::Codec>> = others.iter().filter(|o| o.key.lock().unwrap().is_some()).map(|o| o.codecs.lock().unwrap().clone()).collect();
+            let refs: Vec<&[media::Codec]> = theirs.iter().map(|c| c.as_slice()).collect();
+            media::send_codec(&p.codecs.lock().unwrap(), &refs)
+        };
+        *p.video_codec.lock().unwrap() = video_codec.clone();
         self.send(
             op::SESSION_DESCRIPTION,
             json!({
                 "mode": mode.name(),
                 "secret_key": key.to_vec(),
                 "audio_codec": "opus",
-                "video_codec": "H264",
+                "video_codec": video_codec,
                 "media_session_id": format!("{:032x}", rand::random::<u128>()),
                 "dave_protocol_version": dave_version,
             }),
@@ -538,18 +627,22 @@ impl Conn {
             self.server.dave_external_sender(&p);
         }
         // Introduce everyone already here, and announce the newcomer to them.
-        let others = self.server.others(&p);
         if !others.is_empty() {
             let ids: Vec<String> = others.iter().map(|o| o.user_id.to_string()).collect();
             self.send(op::CLIENTS_CONNECT, json!({"user_ids": ids}));
         }
         for o in &others {
             self.send(op::SPEAKING, json!({"user_id": o.user_id.to_string(), "ssrc": o.ssrc, "speaking": o.speaking.load(Ordering::SeqCst)}));
+            self.send(op::CLIENT_FLAGS, json!({"user_id": o.user_id.to_string(), "flags": null}));
+            self.send(op::CLIENT_PLATFORM, json!({"user_id": o.user_id.to_string(), "platform": null}));
             if let Some(v) = o.video.lock().unwrap().clone() {
                 self.send(op::VIDEO, v);
             }
             o.send(op::CLIENTS_CONNECT, json!({"user_ids": [p.user_id.to_string()]}));
+            o.send(op::CLIENT_FLAGS, json!({"user_id": p.user_id.to_string(), "flags": null}));
+            o.send(op::CLIENT_PLATFORM, json!({"user_id": p.user_id.to_string(), "platform": null}));
         }
+        self.server.room_changed(p.channel_id);
         Ok(())
     }
 

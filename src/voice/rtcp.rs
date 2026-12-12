@@ -160,6 +160,14 @@ pub fn receiver_report(blocks: &[[u8; 24]]) -> Vec<u8> {
     out
 }
 
+/// A picture loss indication: asks the sender of `media` for a keyframe.
+pub fn pli(sender: u32, media: u32) -> Vec<u8> {
+    let mut p = vec![0x81, PSFB, 0, 2];
+    p.extend_from_slice(&sender.to_be_bytes());
+    p.extend_from_slice(&media.to_be_bytes());
+    p
+}
+
 /// Receive statistics for every stream a peer sends.
 pub type RxTable = HashMap<u32, RxStats>;
 
@@ -167,13 +175,6 @@ pub type RxTable = HashMap<u32, RxStats>;
 mod tests {
     use super::*;
     use std::time::Duration;
-
-    fn pli(sender: u32, media: u32) -> Vec<u8> {
-        let mut p = vec![0x81, PSFB, 0, 2];
-        p.extend_from_slice(&sender.to_be_bytes());
-        p.extend_from_slice(&media.to_be_bytes());
-        p
-    }
 
     #[test]
     fn compound_and_feedback() {

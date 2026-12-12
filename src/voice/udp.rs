@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{crypto, rtcp, Peer, VoiceServer};
+use super::{crypto, media, rtcp, Peer, VoiceServer};
 
 const PING: u32 = 0x1337_CAFE;
 const PONG: u32 = 0x1337_F00D;
@@ -81,12 +81,43 @@ async fn relay(server: &VoiceServer, pkt: &[u8], from: SocketAddr) {
         let mut rx = sender.rx.lock().unwrap();
         rx.entry(ssrc).or_insert_with(|| rtcp::RxStats::new(seq, rate, now)).on_packet(seq, ts, now);
     }
+    // Video goes to each listener only on the layer it asked for (op 15).
+    let layers = if ssrc == sender.ssrc { vec![] } else { sender.layers.lock().unwrap().clone() };
+    let layer = layers.iter().find(|l| l.ssrc == ssrc || l.rtx_ssrc == ssrc).map(|l| l.ssrc);
+    let pt = pkt[1] & 0x7f;
+    let from_codecs = sender.codecs.lock().unwrap().clone();
+    let mut out = vec![];
+    let mut keyframes = vec![];
     for o in server.others(&sender) {
         let (Some((okey, omode)), Some(addr)) = (*o.key.lock().unwrap(), *o.addr.lock().unwrap()) else { continue };
-        let counter = o.out_nonce.fetch_add(1, Ordering::Relaxed);
-        if let Some(out) = crypto::seal(omode, &okey, &pkt[..h], &plain, counter) {
-            let _ = server.udp.send_to(&out, addr).await;
+        if let Some(layer) = layer {
+            let want = o.wants.lock().unwrap().quality_for(&layers);
+            let Some(pick) = media::pick(&layers, want, true).map(|l| l.ssrc) else { continue };
+            let prev = o.picked.lock().unwrap().insert(sender.user_id, pick);
+            if prev.is_some_and(|p| p != pick) || (prev.is_none() && pick != layer) {
+                keyframes.push(pick);
+            }
+            if pick != layer {
+                continue;
+            }
         }
+        let mut head = pkt[..h].to_vec();
+        if let Some(mapped) = media::map_payload_type(&from_codecs, &o.codecs.lock().unwrap(), pt) {
+            head[1] = (head[1] & 0x80) | mapped;
+        }
+        let counter = o.out_nonce.fetch_add(1, Ordering::Relaxed);
+        if let Some(sealed) = crypto::seal(omode, &okey, &head, &plain, counter) {
+            out.push((sealed, addr));
+        }
+    }
+    for (sealed, addr) in out {
+        let _ = server.udp.send_to(&sealed, addr).await;
+    }
+    // A listener moved to another layer: ask the sender for a keyframe on it.
+    keyframes.sort_unstable();
+    keyframes.dedup();
+    for media_ssrc in keyframes {
+        forward(server, &sender, &rtcp::pli(rtcp::SERVER_SSRC, media_ssrc)).await;
     }
 }
 
