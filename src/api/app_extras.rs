@@ -290,6 +290,7 @@ struct SlotBody {
 
 async fn asset_upload_slot(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>, Json(b): Json<SlotBody>) -> ApiResult<Json<Value>> {
     editable_app(&state, &me, &application_id).await?;
+    super::uploads::slot_limit(&state, me.id).await?;
     if b.file_size as usize > state.cfg.limits.image_max_bytes {
         return Err(ApiError::coded(StatusCode::PAYLOAD_TOO_LARGE, 40005, "Request entity too large"));
     }

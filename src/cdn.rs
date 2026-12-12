@@ -37,6 +37,8 @@ fn serve(data: Vec<u8>) -> Response {
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            // Stored files never run as a page on the CDN's origin, even PDFs.
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox"),
         ],
         data,
     )

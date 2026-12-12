@@ -59,6 +59,7 @@ pub async fn request_slots(
     let a = channel_access(&state, &channel_id, me.id).await?;
     a.require(perm::SEND_MESSAGES)?;
     a.require(perm::ATTACH_FILES)?;
+    slot_limit(&state, me.id).await?;
     let max = state.cfg.limits.attachment_max_bytes as u64;
     if body.files.len() > state.cfg.limits.attachments_per_message {
         return Err(ApiError::field("files", "BASE_TYPE_MAX_LENGTH", format!("Must be {} or fewer in length.", state.cfg.limits.attachments_per_message)));
@@ -88,6 +89,18 @@ pub async fn request_slots(
 
 /// An upload slot not tied to a channel: (upload_url, upload_filename). The file lands
 /// at `pending/{slot}` where slot is the part of upload_filename before the slash.
+/// Upload slots per account per 10 minutes. Files wait in storage until the
+/// pending sweep, so slots can't be handed out without end.
+const SLOT_REQUESTS_PER_10_MIN: u32 = 60;
+
+pub async fn slot_limit(state: &State, user_id: i64) -> ApiResult<()> {
+    let window = std::time::Duration::from_secs(600);
+    match state.ratelimit.check("upload_slots", &user_id.to_string(), SLOT_REQUESTS_PER_10_MIN, window).await {
+        Ok(_) => Ok(()),
+        Err(retry_after) => Err(ApiError::RateLimited { retry_after, global: false }),
+    }
+}
+
 pub fn slot_for(state: &State, user_id: i64, filename: &str, size: u64) -> (String, String) {
     let cdn = state.cfg.cdn.public_url.trim_end_matches('/');
     let exp = chrono::Utc::now().timestamp() + SLOT_SECS;

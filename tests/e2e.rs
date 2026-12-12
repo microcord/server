@@ -2257,8 +2257,13 @@ async fn settings_pages_and_tools() {
     let (st, _) = s.req(M::GET, &format!("/guilds/{gid}/widget.json"), None, None).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     s.req(M::PATCH, &format!("/guilds/{gid}/widget"), Some(&a), Some(json!({"enabled": true}))).await;
+    let (_, open_vc) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Open VC", "type": 2})).await;
+    let (_, staff_vc) = s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "Staff VC", "type": 2,
+        "permission_overwrites": [{"id": gid, "type": 0, "allow": "0", "deny": "1024"}]})).await;
     let (st, v) = s.req(M::GET, &format!("/guilds/{gid}/widget.json"), None, None).await;
     assert_eq!((st, v["id"].clone()), (StatusCode::OK, json!(gid)));
+    let listed: Vec<&str> = v["channels"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert!(listed.contains(&open_vc["id"].as_str().unwrap()) && !listed.contains(&staff_vc["id"].as_str().unwrap()), "{v}");
 
     // Roles: add a member in bulk, count and list.
     let (_, role) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "helper"})).await;

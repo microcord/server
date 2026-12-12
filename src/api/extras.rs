@@ -363,7 +363,20 @@ async fn widget_json(AxState(state): AxState<State>, Path(guild_id): Path<String
         .iter()
         .map(|(_, u)| json!({"id": u.id.to_string(), "username": u.username, "discriminator": "0000", "avatar": null, "status": "online", "avatar_url": ""}))
         .collect();
-    let chans: Vec<(i64, Option<String>, i32)> = sqlx::query_as("SELECT id, name, position FROM channels WHERE guild_id = $1 AND type IN (2, 13) ORDER BY position").bind(gid).fetch_all(&state.db).await?;
+    // Only voice channels that @everyone can see and join, as on Discord.
+    let everyone = crate::db::roles(&state.db, gid).await?.iter().find(|r| r.id == gid).map(|r| r.permissions as u64).unwrap_or(0);
+    let mut chans: Vec<(i64, Option<String>, i32)> = crate::db::channels(&state.db, gid)
+        .await?
+        .into_iter()
+        .filter(|c| matches!(c.kind, 2 | 13))
+        .filter(|c| {
+            let need = perm::VIEW_CHANNEL | perm::CONNECT;
+            let p = if everyone & perm::ADMINISTRATOR != 0 { everyone } else { crate::permissions::channel_permissions(everyone, gid, 0, &[], c.overwrites()) };
+            p & need == need
+        })
+        .map(|c| (c.id, c.name.clone(), c.position))
+        .collect();
+    chans.sort_by_key(|c| c.2);
     Ok(Json(json!({
         "id": gid.to_string(),
         "name": g.name,
