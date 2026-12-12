@@ -29,6 +29,7 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/roles/{role_id}", patch(patch_role).delete(delete_role))
         .route("/guilds/{guild_id}/members", get(list_members))
         .route("/guilds/{guild_id}/members/@me", patch(patch_me_member).put(join_guild))
+        .route("/guilds/{guild_id}/members/@me/nick", patch(patch_me_nick))
         .route("/guilds/{guild_id}/members/{user_id}", get(get_member).patch(patch_member).put(add_guild_member).delete(kick_member))
         .route("/guilds/{guild_id}/members/{user_id}/roles/{role_id}", put(add_member_role).delete(remove_member_role))
         .route("/guilds/{guild_id}/bans", get(list_bans))
@@ -993,6 +994,24 @@ async fn patch_me_member(
     body: Json<PatchMember>,
 ) -> ApiResult<Json<Value>> {
     patch_member(state, auth, reason, Path((guild_id, "@me".to_string())), body).await
+}
+
+/// PATCH /guilds/{id}/members/@me/nick: the deprecated way to set your own nickname,
+/// which older bot libraries still use. Answers with just the nickname.
+async fn patch_me_nick(
+    state: AxState<State>,
+    auth: Auth,
+    reason: AuditReason,
+    Path(guild_id): Path<String>,
+    Json(b): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let mut body = json!({});
+    if let Some(n) = b.get("nick") {
+        body["nick"] = n.clone();
+    }
+    let body: PatchMember = serde_json::from_value(body).map_err(|_| ApiError::field("nick", "BASE_TYPE_STRING", "Must be a string."))?;
+    let m = patch_member(state, auth, reason, Path((guild_id, "@me".to_string())), Json(body)).await?;
+    Ok(Json(json!({ "nick": m.0.get("nick").cloned().unwrap_or(Value::Null) })))
 }
 
 #[derive(Deserialize)]

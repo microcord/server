@@ -6841,3 +6841,47 @@ async fn partner_sdk_dm_summaries_and_moderation_metadata() {
     let (st, _) = s.req(M::PUT, &format!("/partner-sdk/dms/{c_id}/{e_id}/messages/{}/moderation-metadata", m2["id"].as_str().unwrap()), Some(&bot), Some(json!({"metadata": {}}))).await;
     assert_eq!(st, 403);
 }
+
+#[tokio::test]
+async fn computed_permission_routes_and_nick_alias() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("cperm_a").await;
+    let (b, bid) = s.user("cperm_b").await;
+    let (c, _) = s.user("cperm_c").await;
+    let (gid, cid) = s.guild(&a).await;
+    s.join(&a, &cid, &b).await;
+    let p = |v: &Value| v["permissions"].as_str().unwrap().parse::<u64>().unwrap();
+    let (_, roles) = s.get(&format!("/guilds/{gid}/roles"), &a).await;
+    let everyone: u64 = roles.as_array().unwrap().iter().find(|r| r["id"] == gid.as_str()).unwrap()["permissions"].as_str().unwrap().parse().unwrap();
+    let (_, role) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "mods", "permissions": "8192"})).await;
+    let rid = role["id"].as_str().unwrap().to_string();
+
+    let (st, v) = s.get(&format!("/guilds/{gid}/permissions/member/{bid}"), &a).await;
+    assert_eq!((st.as_u16(), p(&v)), (200, everyone), "{v}");
+    let (_, v) = s.get(&format!("/guilds/{gid}/permissions/role/{rid}"), &b).await;
+    assert_eq!(p(&v), everyone | 8192);
+    let (_, v) = s.get(&format!("/guilds/{gid}/permissions/role/{gid}"), &b).await;
+    assert_eq!(p(&v), everyone);
+    let (st, v) = s.get(&format!("/guilds/{gid}/permissions/role/1"), &a).await;
+    assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10011)));
+    let (st, _) = s.get(&format!("/guilds/{gid}/permissions/role/{rid}"), &c).await;
+    assert!(st.is_client_error());
+
+    // A member overwrite that takes away sending also takes away embeds, unless implicit=false.
+    let (st, _) = s.req(M::PUT, &format!("/channels/{cid}/permissions/{bid}"), Some(&a), Some(json!({"type": 1, "deny": "2048"}))).await;
+    assert_eq!(st, 204);
+    let (_, v) = s.get(&format!("/channels/{cid}/permissions/member/{bid}"), &a).await;
+    assert_eq!(p(&v) & (2048 | 16384), 0, "{v}");
+    let (_, v) = s.get(&format!("/channels/{cid}/permissions/member/{bid}?implicit=false"), &a).await;
+    assert_eq!(p(&v) & (2048 | 16384), everyone & 16384, "{v}");
+    let (_, v) = s.get(&format!("/channels/{cid}/permissions/role/{rid}"), &b).await;
+    assert_eq!(p(&v), everyone | 8192, "role results leave member overwrites out");
+    let (st, _) = s.get(&format!("/channels/{cid}/permissions/member/{bid}"), &c).await;
+    assert!(st.is_client_error());
+
+    let (st, v) = s.req(M::PATCH, &format!("/guilds/{gid}/members/@me/nick"), Some(&b), Some(json!({"nick": "bee"}))).await;
+    assert_eq!((st.as_u16(), v), (200, json!({"nick": "bee"})));
+    let (_, m) = s.get(&format!("/guilds/{gid}/members/{bid}"), &a).await;
+    assert_eq!(m["nick"], "bee");
+}

@@ -30,14 +30,19 @@ def official_routes(root):
         if f.endswith("change-log.mdx"):
             continue
         heading = ""
-        for line in open(f, encoding="utf-8"):
+        lines = open(f, encoding="utf-8").read().split("\n")
+        for i, line in enumerate(lines):
             h = re.match(r"#{2,4}\s+(.+)", line)
             if h:
                 heading = h.group(1).strip()
             m = re.search(r'<Route method="(\w+)">(.+?)</Route>', line)
             if m:
                 path = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", m.group(2)).replace("\\", "")
-                out.append((m.group(1), path, heading.replace(" (deprecated)", ""), os.path.relpath(f, root), "deprecated" in heading.lower()))
+                # A warning box right under the route that calls it deprecated or disabled.
+                after = "\n".join(lines[i + 1:i + 5]).lower()
+                boxed = "<danger>" in after and ("deprecated" in after or "disabled" in after)
+                dep = "deprecated" in heading.lower() or boxed
+                out.append((m.group(1), path, heading.replace(" (deprecated)", ""), os.path.relpath(f, root), dep))
     return out
 
 def fill(path):

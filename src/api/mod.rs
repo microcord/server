@@ -58,6 +58,7 @@ pub mod email;
 pub mod discovery;
 pub mod lobbies;
 pub mod app_widgets;
+pub mod computed_perms;
 
 use std::time::Duration;
 
@@ -186,6 +187,7 @@ pub fn parse_id(field: &str, s: &str) -> Result<i64, ApiError> {
 fn routes() -> Router<State> {
     Router::new()
         .merge(auth::routes())
+        .merge(computed_perms::routes())
         .merge(mfa::routes())
         .merge(join_requests::routes())
         .merge(applications::routes())
