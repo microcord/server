@@ -86,6 +86,8 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/scheduled-events", get(list).post(create))
         .route("/guilds/{guild_id}/scheduled-events/{event_id}", get(get_one).patch(update).delete(remove))
         .route("/guilds/{guild_id}/scheduled-events/{event_id}/users", get(users))
+        .route("/guilds/{guild_id}/scheduled-events/{event_id}/users/counts", get(user_counts))
+        .route("/users/@me/scheduled-events", get(my_events))
         .route("/guilds/{guild_id}/scheduled-events/{event_id}/users/@me", put(interested).delete(not_interested))
 }
 
@@ -463,6 +465,40 @@ struct UsersQuery {
     with_member: Option<bool>,
     before: Option<String>,
     after: Option<String>,
+}
+
+async fn user_counts(AxState(state): AxState<State>, Auth(me): Auth, Path((guild_id, event_id)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+    let (g, ctx) = guild_access(&state, &guild_id, me.id).await?;
+    let e = load(&state, g.id, &event_id).await?;
+    if !can_see(&state, &ctx, &e).await? {
+        return Err(unknown_event());
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM guild_scheduled_event_users WHERE event_id = $1").bind(e.id).fetch_one(&state.db).await?;
+    Ok(Json(json!({"guild_scheduled_event_count": n, "guild_scheduled_event_exception_counts": {}})))
+}
+
+/// The events the current user is interested in, optionally limited to some guilds.
+async fn my_events(AxState(state): AxState<State>, Auth(me): Auth, axum::extract::RawQuery(raw): axum::extract::RawQuery) -> ApiResult<Json<Value>> {
+    let mut guilds = vec![];
+    for (k, v) in url::form_urlencoded::parse(raw.as_deref().unwrap_or("").as_bytes()) {
+        if k.trim_end_matches("[]") == "guild_ids" {
+            guilds.push(parse_id("guild_ids", &v)?);
+        }
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT u.event_id, e.guild_id FROM guild_scheduled_event_users u JOIN guild_scheduled_events e ON e.id = u.event_id \
+         JOIN members m ON m.guild_id = e.guild_id AND m.user_id = u.user_id \
+         WHERE u.user_id = $1 AND (cardinality($2::bigint[]) = 0 OR e.guild_id = ANY($2))",
+    )
+    .bind(me.id)
+    .bind(&guilds)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(Value::Array(
+        rows.into_iter()
+            .map(|(e, _)| json!({"guild_scheduled_event_id": e.to_string(), "user_id": me.id.to_string(), "guild_scheduled_event_exception_id": null, "response": 1}))
+            .collect(),
+    )))
 }
 
 async fn users(AxState(state): AxState<State>, Auth(me): Auth, Path((guild_id, event_id)): Path<(String, String)>, Query(q): Query<UsersQuery>) -> ApiResult<Json<Value>> {

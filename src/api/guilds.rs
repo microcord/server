@@ -69,67 +69,65 @@ struct CreateGuild {
     region: Option<String>,
     #[serde(default)]
     icon: Option<String>,
+    #[serde(default)]
+    roles: Option<Vec<Value>>,
+    #[serde(default)]
+    channels: Option<Vec<Value>>,
+    #[serde(default)]
+    verification_level: Option<i16>,
+    #[serde(default)]
+    default_message_notifications: Option<i16>,
+    #[serde(default)]
+    explicit_content_filter: Option<i16>,
+    #[serde(default)]
+    preferred_locale: Option<String>,
+    #[serde(default)]
+    afk_channel_id: Option<Value>,
+    #[serde(default)]
+    afk_timeout: Option<i32>,
+    #[serde(default)]
+    system_channel_id: Option<Value>,
+    #[serde(default)]
+    system_channel_flags: Option<i32>,
+    #[serde(default)]
+    guild_template_code: Option<String>,
 }
 
+/// POST /guilds. Anything left out comes from the blank template, like Discord.
 async fn create_guild(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Json<CreateGuild>) -> ApiResult<Json<Value>> {
-    let cfg = &state.cfg;
-    let _ = body.region;
-    let name = body.name.trim().to_string();
-    let len = name.chars().count();
-    if len < 2 || len > cfg.limits.guild_name_max {
-        return Err(ApiError::field("name", "BASE_TYPE_BAD_LENGTH", format!("Must be between 2 and {} in length.", cfg.limits.guild_name_max)));
+    let _ = (&body.region, &body.guild_template_code);
+    let mut bp = super::templates::blank_blueprint();
+    bp["description"] = json!(body.description);
+    if let Some(roles) = body.roles.filter(|r| !r.is_empty()) {
+        // The first role edits @everyone; keep the default permissions unless it sets them.
+        let mut roles = roles;
+        if roles[0].get("permissions").map(Value::is_null).unwrap_or(true) {
+            roles[0]["permissions"] = json!(perm::DEFAULT_EVERYONE.to_string());
+        }
+        bp["roles"] = Value::Array(roles);
     }
-    if crate::db::guild_count_for_user(&state.db, me.id).await? >= cfg.limits.guilds_per_user {
-        return Err(ApiError::max_guilds(cfg.limits.guilds_per_user));
+    if let Some(channels) = body.channels {
+        bp["channels"] = Value::Array(channels);
+        bp["system_channel_id"] = Value::Null;
     }
-
-    let gid = state.next_id();
-    let text_cat = state.next_id();
-    let general = state.next_id();
-    let voice_cat = state.next_id();
-    let voice = state.next_id();
-
-    let mut tx = state.db.begin().await?;
-    let icon = crate::storage::store_image(&state, "icon", &format!("icons/{gid}"), body.icon.as_deref()).await?;
-    sqlx::query("INSERT INTO guilds (id, name, owner_id, description, system_channel_id, icon) VALUES ($1,$2,$3,$4,$5,$6)")
-        .bind(gid)
-        .bind(&name)
-        .bind(me.id)
-        .bind(&body.description)
-        .bind(general)
-        .bind(icon)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO roles (id, guild_id, name, permissions, position) VALUES ($1,$1,'@everyone',$2,0)")
-        .bind(gid)
-        .bind(perm::DEFAULT_EVERYONE as i64)
-        .execute(&mut *tx)
-        .await?;
-    for (id, kind, name, pos, parent) in [
-        (text_cat, channel_type::GUILD_CATEGORY, "Text Channels", 0, None),
-        (general, channel_type::GUILD_TEXT, "general", 0, Some(text_cat)),
-        (voice_cat, channel_type::GUILD_CATEGORY, "Voice Channels", 1, None),
-        (voice, channel_type::GUILD_VOICE, "General", 0, Some(voice_cat)),
+    for (key, v) in [
+        ("verification_level", body.verification_level.map(|v| json!(v))),
+        ("default_message_notifications", body.default_message_notifications.map(|v| json!(v))),
+        ("explicit_content_filter", body.explicit_content_filter.map(|v| json!(v))),
+        ("preferred_locale", body.preferred_locale.map(|v| json!(v))),
+        ("afk_channel_id", body.afk_channel_id),
+        ("afk_timeout", body.afk_timeout.map(|v| json!(v))),
+        ("system_channel_id", body.system_channel_id),
+        ("system_channel_flags", body.system_channel_flags.map(|v| json!(v))),
     ] {
-        sqlx::query("INSERT INTO channels (id, type, guild_id, name, position, parent_id, bitrate, user_limit) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-            .bind(id)
-            .bind(kind)
-            .bind(gid)
-            .bind(name)
-            .bind(pos)
-            .bind(parent)
-            .bind(if channel_type::is_voice(kind) { Some(64000) } else { None })
-            .bind(if channel_type::is_voice(kind) { Some(0) } else { None })
-            .execute(&mut *tx)
-            .await?;
+        if let Some(v) = v {
+            bp[key] = v;
+        }
     }
-    sqlx::query("INSERT INTO members (guild_id, user_id) VALUES ($1,$2)").bind(gid).bind(me.id).execute(&mut *tx).await?;
-    tx.commit().await?;
-
+    let gid = super::templates::create_checked(&state, me.id, &body.name, body.icon.as_deref(), &bp).await?;
     let g = crate::db::guild(&state.db, gid).await?.ok_or_else(ApiError::unknown_guild)?;
     let roles = crate::db::roles(&state.db, gid).await?;
-    send_guild_create(&state, &g, me.id).await?;
-    Ok(Json(g.rest_json(&roles, &cfg.features.guild_features)))
+    Ok(Json(g.rest_json(&roles, &state.cfg.features.guild_features)))
 }
 
 /// Sends GUILD_CREATE to one user. Sessions render it per their capabilities, so this

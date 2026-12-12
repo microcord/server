@@ -26,6 +26,15 @@ pub fn routes() -> Router<State> {
         .route(&format!("{base}/{{emoji}}/{{user_id}}"), delete(remove_user))
         // Newer clients put the reaction type in the path.
         .route(&format!("{base}/{{emoji}}/{{kind}}/@me"), put(add_me_typed).delete(remove_me_typed))
+        .route(&format!("{base}/{{emoji}}/{{kind}}/{{user_id}}"), delete(remove_user_typed))
+}
+
+async fn remove_user_typed(
+    state: AxState<State>,
+    auth: Auth,
+    Path((c, m, emoji, _k, user_id)): Path<(String, String, String, String, String)>,
+) -> ApiResult<Response> {
+    remove_user(state, auth, Path((c, m, emoji, user_id))).await
 }
 
 struct Emoji {

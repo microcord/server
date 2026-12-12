@@ -2186,3 +2186,125 @@ async fn automod_rules_block_and_alert() {
     let (st, _) = s.req(M::DELETE, &format!("/guilds/{gid}/auto-moderation/rules/{rid}"), Some(&a), None).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn templates_and_client_lookups() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("ta").await;
+    let (b, bid) = s.user("tb").await;
+
+    // POST /guilds with roles and channels, the way the client's server templates send them.
+    let (st, g) = s
+        .post(
+            "/guilds",
+            &a,
+            json!({
+                "name": "Study Group",
+                "roles": [{"id": 0, "permissions": null}, {"id": 1, "name": "Teachers", "color": 3447003, "hoist": true}],
+                "channels": [
+                    {"id": 10, "type": 4, "name": "Info"},
+                    {"id": 11, "type": 0, "name": "Welcome And Rules", "parent_id": 10,
+                     "permission_overwrites": [{"id": 0, "type": 0, "allow": "0", "deny": "2048"}, {"id": 1, "type": 0, "allow": "2048", "deny": "0"}]},
+                    {"id": 12, "type": 2, "name": "Lounge"}
+                ],
+                "system_channel_id": 11,
+                "guild_template_code": "2TffvPucqHkN"
+            }),
+        )
+        .await;
+    assert_eq!(st, 200, "{g}");
+    let gid = g["id"].as_str().unwrap().to_string();
+    assert_eq!(g["roles"].as_array().unwrap().len(), 2);
+    let (_, chans) = s.get(&format!("/guilds/{gid}/channels"), &a).await;
+    let welcome = chans.as_array().unwrap().iter().find(|c| c["name"] == "welcome-and-rules").expect("text names are slugged").clone();
+    let info = chans.as_array().unwrap().iter().find(|c| c["name"] == "Info").unwrap();
+    assert_eq!(welcome["parent_id"], info["id"]);
+    assert_eq!(g["system_channel_id"], welcome["id"]);
+    let teachers = g["roles"].as_array().unwrap().iter().find(|r| r["name"] == "Teachers").unwrap()["id"].as_str().unwrap().to_string();
+    let ow = welcome["permission_overwrites"].as_array().unwrap();
+    assert!(ow.iter().any(|o| o["id"] == teachers.as_str() && o["allow"] == "2048"));
+    assert!(ow.iter().any(|o| o["id"] == gid.as_str() && o["deny"] == "2048"));
+
+    // Single role lookup.
+    let (st, r) = s.get(&format!("/guilds/{gid}/roles/{teachers}"), &a).await;
+    assert_eq!((st, r["name"].clone()), (StatusCode::OK, json!("Teachers")));
+
+    // Template: create, fetch without a token, use it, see it marked dirty after a change.
+    let (st, t) = s.post(&format!("/guilds/{gid}/templates"), &a, json!({"name": "Study", "description": "For classes"})).await;
+    assert_eq!(st, 200, "{t}");
+    let code = t["code"].as_str().unwrap().to_string();
+    assert_eq!(t["serialized_source_guild"]["roles"][1]["name"], "Teachers");
+    let (st, _) = s.post(&format!("/guilds/{gid}/templates"), &a, json!({"name": "Again"})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, pub_t) = s.req(M::GET, &format!("/guilds/templates/{code}"), None, None).await;
+    assert_eq!((st, pub_t["name"].clone()), (StatusCode::OK, json!("Study")));
+    let (st, copy) = s.post(&format!("/guilds/templates/{code}"), &b, json!({"name": "My Copy"})).await;
+    assert_eq!(st, 200, "{copy}");
+    assert_eq!(copy["owner_id"], bid.as_str());
+    let (_, copy_chans) = s.get(&format!("/guilds/{}/channels", copy["id"].as_str().unwrap()), &b).await;
+    assert_eq!(copy_chans.as_array().unwrap().len(), 3);
+    s.post(&format!("/guilds/{gid}/channels"), &a, json!({"name": "extra"})).await;
+    let (_, list) = s.get(&format!("/guilds/{gid}/templates"), &a).await;
+    assert_eq!((list[0]["is_dirty"].clone(), list[0]["usage_count"].clone()), (json!(true), json!(1)));
+    let (st, synced) = s.req(M::PUT, &format!("/guilds/{gid}/templates/{code}"), Some(&a), None).await;
+    assert_eq!((st, synced["is_dirty"].clone()), (StatusCode::OK, Value::Null));
+    let (st, _) = s.req(M::GET, &format!("/guilds/{gid}/templates"), Some(&b), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, blank) = s.req(M::GET, "/guilds/templates/2TffvPucqHkN", None, None).await;
+    assert_eq!((st, blank["serialized_source_guild"]["channels"].as_array().unwrap().len()), (StatusCode::OK, 4));
+    let (st, _) = s.req(M::DELETE, &format!("/guilds/{gid}/templates/{code}"), Some(&a), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Tabbed search over the guild.
+    let ch = welcome["id"].as_str().unwrap().to_string();
+    for text in ["first apple", "second apple", "nothing here"] {
+        s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": text})).await;
+    }
+    let (st, res) = s
+        .post(&format!("/guilds/{gid}/messages/search/tabs"), &a, json!({"tabs": {"messages": {"content": "apple", "limit": 1}, "pins": {"pinned": true}}}))
+        .await;
+    assert_eq!(st, 200, "{res}");
+    let tab = &res["tabs"]["messages"];
+    assert_eq!((tab["total_results"].clone(), tab["messages"][0][0]["content"].clone()), (json!(2), json!("second apple")));
+    assert_eq!(tab["channels"][0]["id"], ch.as_str());
+    let (_, more) = s
+        .post(&format!("/guilds/{gid}/messages/search/tabs"), &a, json!({"tabs": {"messages": {"content": "apple", "limit": 1, "cursor": tab["cursor"].clone()}}}))
+        .await;
+    assert_eq!(more["tabs"]["messages"]["messages"][0][0]["content"], "first apple");
+    assert_eq!(res["tabs"]["pins"]["total_results"], 0);
+    let (st, _) = s.post(&format!("/guilds/{gid}/messages/search/tabs"), &a, json!({"tabs": {"bogus": {}}})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Member search for the settings page.
+    let inv_ch = ch.clone();
+    s.join(&a, &inv_ch, &b).await;
+    let (_, me_b) = s.get("/users/@me", &b).await;
+    let prefix = &me_b["username"].as_str().unwrap()[..4];
+    let (st, found) = s.post(&format!("/guilds/{gid}/members-search"), &a, json!({"or_query": {"usernames": {"or_query": [prefix]}}, "limit": 10})).await;
+    assert_eq!(st, 200, "{found}");
+    assert!(found["members"].as_array().unwrap().iter().any(|m| m["member"]["user"]["id"] == bid.as_str()));
+    let (_, all) = s.post(&format!("/guilds/{gid}/members-search"), &a, json!({"limit": 1})).await;
+    assert_eq!((all["total_result_count"].clone(), all["page_result_count"].clone()), (json!(2), json!(1)));
+    assert_eq!(all["members"][0]["member"]["user"]["id"], bid.as_str(), "newest joiner first");
+    let (st, _) = s.post(&format!("/guilds/{gid}/members-search"), &b, json!({})).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // DM previews, username check, mutual friends, app command index, GIFs.
+    let (_, dm) = s.post("/users/@me/channels", &a, json!({"recipient_id": bid})).await;
+    let dm_id = dm["id"].as_str().unwrap().to_string();
+    s.post(&format!("/channels/{dm_id}/messages"), &a, json!({"content": "hey"})).await;
+    let (st, pre) = s.post("/channels/preload-messages", &b, json!({"channel_ids": [dm_id, ch]})).await;
+    assert_eq!(st, 200, "{pre}");
+    assert_eq!(pre.as_array().unwrap().len(), 2);
+    let (_, p) = s.post("/users/@me/pomelo-attempt", &b, json!({"username": me_b["username"]})).await;
+    assert_eq!(p["taken"], false);
+    let (st, _) = s.post("/users/@me/pomelo-attempt", &b, json!({"username": "Bad Name"})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, mutual) = s.get(&format!("/users/{bid}/relationships"), &a).await;
+    assert_eq!((st, mutual), (StatusCode::OK, json!([])));
+    let (_, idx) = s.get(&format!("/guilds/{gid}/application-command-index"), &a).await;
+    assert_eq!(idx["application_commands"], json!([]));
+    let (st, _) = s.get("/gifs/trending?provider=tenor", &a).await;
+    assert_eq!(st, StatusCode::OK);
+}
