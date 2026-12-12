@@ -307,6 +307,10 @@ pub async fn remove_member(state: &State, gid: i64, user: &UserRow) -> ApiResult
     }
     state.dispatch_user(user.id, "GUILD_DELETE", json!({"id": gid.to_string()}));
     state.dispatch_guild(gid, "GUILD_MEMBER_REMOVE", json!({"guild_id": gid.to_string(), "user": user.public_json()}));
+    if user.bot {
+        // The app goes with its bot.
+        super::applications::on_bot_removed(state, gid, user.id).await?;
+    }
     Ok(())
 }
 

@@ -165,6 +165,7 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
         "read_state": versioned(caps, Caps::VERSIONED_READ_STATES, read_entries),
         "guilds": guilds,
         "guild_join_requests": crate::api::join_requests::for_ready(state, me.id).await.unwrap_or_default(),
+        "application": if me.bot { crate::api::applications::ready_application(state, me.id).await.unwrap_or(Value::Null) } else { Value::Null },
         "relationships": relationships,
         "game_relationships": [],
         "friend_suggestion_count": 0,

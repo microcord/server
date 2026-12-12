@@ -87,11 +87,54 @@ pub fn routes() -> Router<State> {
         .route("/channels/{channel_id}/webhooks", get(channel_webhooks).post(create))
         .route("/guilds/{guild_id}/webhooks", get(guild_webhooks))
         .route("/webhooks/{webhook_id}", get(get_hook).patch(patch_hook).delete(delete_hook))
-        .route("/webhooks/{webhook_id}/{token}", get(get_by_token).patch(patch_by_token).delete(delete_by_token).post(execute))
+        .route("/webhooks/{webhook_id}/{token}", get(get_by_token).patch(patch_by_token).delete(delete_by_token).post(execute_any))
         .route(
             "/webhooks/{webhook_id}/{token}/messages/{message_id}",
-            get(get_message).patch(edit_message).delete(delete_message),
+            get(get_message_any).patch(edit_message_any).delete(delete_message_any),
         )
+}
+
+// Interaction tokens share the webhook routes: followups and the original reply.
+
+async fn execute_any(AxState(state): AxState<State>, Path((id, token)): Path<(String, String)>, req: axum::extract::Request) -> ApiResult<Response> {
+    use axum::extract::{FromRequest, FromRequestParts};
+    if super::interactions::is_token(&token) {
+        let body = super::uploads::MessageBody::<Value>::from_request(req, &state).await?;
+        return super::interactions::followup(&state, &id, &token, body).await;
+    }
+    let (mut parts, body) = req.into_parts();
+    let q = match Query::<ExecuteQuery>::from_request_parts(&mut parts, &state).await {
+        Ok(q) => q.0,
+        Err(rej) => return Ok(rej.into_response()),
+    };
+    let body = super::uploads::MessageBody::<Execute>::from_request(axum::extract::Request::from_parts(parts, body), &state).await?;
+    execute(AxState(state), Path((id, token)), Query(q), body).await
+}
+
+async fn get_message_any(st: AxState<State>, Path((id, token, mid)): Path<(String, String, String)>, q: Query<ThreadQuery>) -> ApiResult<Json<Value>> {
+    if super::interactions::is_token(&token) {
+        return super::interactions::get_message(&st.0, &id, &token, &mid).await;
+    }
+    get_message(st, Path((id, token, mid)), q).await
+}
+
+async fn edit_message_any(AxState(state): AxState<State>, Path((id, token, mid)): Path<(String, String, String)>, req: axum::extract::Request) -> ApiResult<Json<Value>> {
+    use axum::extract::{FromRequest, FromRequestParts};
+    if super::interactions::is_token(&token) {
+        let body = super::uploads::MessageBody::<Value>::from_request(req, &state).await?;
+        return super::interactions::edit_message(&state, &id, &token, &mid, body).await;
+    }
+    let (mut parts, body) = req.into_parts();
+    let q = Query::<ThreadQuery>::from_request_parts(&mut parts, &state).await.map(|q| q.0).map_err(|e| ApiError::field("thread_id", "BASE_TYPE_INVALID", e.body_text()))?;
+    let body = super::uploads::MessageBody::<EditWebhookMessage>::from_request(axum::extract::Request::from_parts(parts, body), &state).await?;
+    edit_message(AxState(state), Path((id, token, mid)), Query(q), body).await
+}
+
+async fn delete_message_any(st: AxState<State>, Path((id, token, mid)): Path<(String, String, String)>, q: Query<ThreadQuery>) -> ApiResult<Response> {
+    if super::interactions::is_token(&token) {
+        return super::interactions::delete_message(&st.0, &id, &token, &mid).await;
+    }
+    delete_message(st, Path((id, token, mid)), q).await
 }
 
 fn unknown() -> ApiError {

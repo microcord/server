@@ -3,6 +3,9 @@
 pub mod auth;
 pub mod mfa;
 pub mod join_requests;
+pub mod applications;
+pub mod interactions;
+pub mod oauth2;
 pub mod channels;
 pub mod emojis;
 pub mod events;
@@ -56,10 +59,25 @@ impl FromRequestParts<State> for Auth {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .ok_or(ApiError::Unauthorized)?;
+        if let Some(tok) = header.strip_prefix("Bearer ").map(str::trim).filter(|t| t.starts_with("oa.")) {
+            // A third-party app's OAuth2 token: only the routes its scopes cover.
+            let g = oauth2::lookup(state, tok).await?.ok_or(ApiError::Unauthorized)?;
+            let need = oauth2::scope_for(&parts.method, parts.uri.path()).ok_or(ApiError::Unauthorized)?;
+            if !need.is_empty() && !g.scopes.iter().any(|s| s == need) {
+                return Err(ApiError::coded(axum::http::StatusCode::FORBIDDEN, 50001, "Missing Access"));
+            }
+            let user = g.user.clone().ok_or(ApiError::Unauthorized)?;
+            parts.extensions.insert(OAuthScopes(g.scopes));
+            return Ok(Auth(user));
+        }
         let user = authenticate(state, header).await?.ok_or(ApiError::Unauthorized)?;
         Ok(Auth(user))
     }
 }
+
+/// Set on requests made with an OAuth2 Bearer token.
+#[derive(Clone)]
+pub struct OAuthScopes(pub Vec<String>);
 
 /// Resolves a token to an active user.
 pub async fn authenticate(state: &State, token: &str) -> Result<Option<UserRow>, ApiError> {
@@ -88,6 +106,9 @@ fn routes() -> Router<State> {
         .merge(auth::routes())
         .merge(mfa::routes())
         .merge(join_requests::routes())
+        .merge(applications::routes())
+        .merge(interactions::routes())
+        .merge(oauth2::routes())
         .merge(users::routes())
         .merge(guilds::routes())
         .merge(channels::routes())

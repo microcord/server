@@ -31,6 +31,7 @@ pub struct Config {
     pub embeds: EmbedsConfig,
     pub search: SearchConfig,
     pub voice: VoiceConfig,
+    pub applications: ApplicationsConfig,
 }
 
 impl Default for Config {
@@ -52,6 +53,7 @@ impl Default for Config {
             embeds: EmbedsConfig::default(),
             search: SearchConfig::default(),
             voice: VoiceConfig::default(),
+            applications: ApplicationsConfig::default(),
         }
     }
 }
@@ -406,6 +408,28 @@ pub struct FeaturesConfig {
 impl Default for FeaturesConfig {
     fn default() -> Self {
         Self { premium_type: 0, guild_features: vec![] }
+    }
+}
+
+/// Developer applications, bots and interactions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApplicationsConfig {
+    /// Whether users may create applications at all.
+    pub enabled: bool,
+    pub max_per_user: i64,
+    /// How long an application has to answer an interaction.
+    pub interaction_timeout_ms: u64,
+    /// Lets interactions_endpoint_url point at loopback or private addresses.
+    /// Keep off on shared instances: the server posts to that address.
+    pub allow_private_endpoints: bool,
+    /// Check a new interactions_endpoint_url with a PING and a bad signature, like Discord.
+    pub verify_endpoints: bool,
+}
+
+impl Default for ApplicationsConfig {
+    fn default() -> Self {
+        Self { enabled: true, max_per_user: 25, interaction_timeout_ms: 3000, allow_private_endpoints: false, verify_endpoints: true }
     }
 }
 

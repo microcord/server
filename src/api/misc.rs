@@ -19,8 +19,6 @@ pub fn routes() -> Router<State> {
         .route("/gateway", get(gateway))
         .route("/gateway/bot", get(gateway_bot))
         .route("/instance", get(instance))
-        .route("/oauth2/applications/@me", get(own_application))
-        .route("/applications/@me", get(own_application))
         .route("/users/@me/relationships", get(list_relationships).post(send_request))
         .route("/users/@me/relationships/{user_id}", put(put_relationship).delete(delete_relationship).patch(patch_relationship))
         .route("/read-states/ack-bulk", post(ack_bulk))
@@ -50,7 +48,6 @@ pub fn routes() -> Router<State> {
         .route("/promotions", empty_list())
         .route("/sticker-packs", get(|| async { Json(json!({"sticker_packs": []})) }))
         .route("/guilds/{guild_id}/premium/subscriptions", empty_list())
-        .route("/guilds/{guild_id}/integrations", empty_list())
 }
 
 async fn gateway(AxState(state): AxState<State>) -> Json<Value> {
@@ -65,29 +62,6 @@ async fn gateway_bot(AxState(state): AxState<State>, Auth(_me): Auth) -> Json<Va
     }))
 }
 
-/// Bot libraries ask for "their" application at login. Every account here doubles as its own
-/// application, so a library can log in with a normal account token.
-async fn own_application(Auth(me): Auth) -> Json<Value> {
-    let user = me.public_json();
-    Json(json!({
-        "id": me.id.to_string(),
-        "name": me.username,
-        "icon": null,
-        "description": "",
-        "summary": "",
-        "type": null,
-        "bot_public": false,
-        "bot_require_code_grant": false,
-        "verify_key": "",
-        "flags": 0,
-        "owner": user,
-        "bot": user,
-        "team": null,
-        "rpc_origins": [],
-        "install_params": null,
-        "approximate_guild_count": 0,
-    }))
-}
 
 /// Not part of Discord: lets tools and mods discover how this instance is set up.
 async fn instance(AxState(state): AxState<State>) -> Json<Value> {

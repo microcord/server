@@ -20,7 +20,6 @@ use crate::permissions as perm;
 use crate::state::State;
 
 pub fn routes() -> Router<State> {
-    let empty_index = || get(|| async { Json(json!({"applications": [], "application_commands": [], "version": "0"})) });
     Router::new()
         .route("/guilds/{guild_id}/roles/{role_id}", get(get_role))
         .route("/guilds/{guild_id}/members-search", post(members_search))
@@ -33,10 +32,6 @@ pub fn routes() -> Router<State> {
         .route("/users/@me/pomelo-attempt", post(pomelo_attempt))
         .route("/users/@me/mentions/{message_id}", delete(delete_mention))
         .route("/channels/{channel_id}/thread-members/@me/settings", patch(thread_settings))
-        .route("/users/@me/application-command-index", empty_index())
-        .route("/guilds/{guild_id}/application-command-index", empty_index())
-        .route("/channels/{channel_id}/application-command-index", empty_index())
-        .route("/applications/{application_id}/application-command-index", empty_index())
         .route("/users/@me/affinities/v2/users", get(|| async { Json(json!({"user_affinities": []})) }))
         .route("/users/@me/affinities/channels", get(|| async { Json(json!({"channel_affinities": []})) }))
         .route("/users/@me/avatars", get(|| async { Json(json!([])) }))

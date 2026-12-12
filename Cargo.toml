@@ -47,6 +47,7 @@ aes-gcm = "0.10"
 p256 = { version = "0.13", features = ["ecdsa"] }
 sha1 = "0.10"
 ciborium = "0.2"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]

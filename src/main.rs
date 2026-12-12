@@ -99,6 +99,9 @@ async fn main() -> anyhow::Result<()> {
                     Err(e) => tracing::warn!("erasing deleted accounts failed: {e:?}"),
                     _ => {}
                 }
+                if let Err(e) = dcb::api::interactions::sweep(&state).await {
+                    tracing::warn!("sweeping old interactions failed: {e:?}");
+                }
                 if let Err(e) = dcb::api::mfa::sweep(&state).await {
                     tracing::warn!("sweeping two-factor tickets failed: {e}");
                 }

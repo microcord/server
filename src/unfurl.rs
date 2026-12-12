@@ -115,6 +115,25 @@ fn host_allowed(cfg: &EmbedsConfig, url: &reqwest::Url) -> bool {
     }
 }
 
+/// Whether the server may post to `url` (interaction endpoints and the like).
+pub fn outbound_allowed(url: &reqwest::Url, allow_private: bool) -> bool {
+    let cfg = EmbedsConfig { allow_private_networks: allow_private, blocked_hosts: vec![], ..EmbedsConfig::default() };
+    host_allowed(&cfg, url)
+}
+
+/// HTTP client for posting to developer-supplied URLs: no redirects, and names
+/// must resolve to public addresses unless `allow_private`.
+pub fn outbound_client(allow_private: bool, timeout_ms: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent("Discord-Interactions/1.0 (+https://discord.com)")
+        .timeout(Duration::from_millis(timeout_ms))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(GuardedResolver { allow_private }))
+        .no_proxy()
+        .build()
+        .expect("http client")
+}
+
 /// URLs in message content that Discord would preview: http(s) links not
 /// wrapped in `<...>`, with trailing punctuation trimmed. Deduplicated.
 pub fn extract_urls(content: &str, max: usize) -> Vec<String> {

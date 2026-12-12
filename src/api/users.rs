@@ -28,8 +28,21 @@ pub fn routes() -> Router<State> {
         .route("/users/{user_id}/profile", get(get_profile).patch(patch_profile))
 }
 
-async fn get_me(AxState(state): AxState<State>, Auth(me): Auth) -> Json<Value> {
-    Json(me.private_json(state.cfg.features.premium_type))
+async fn get_me(AxState(state): AxState<State>, Auth(me): Auth, oauth: Option<axum::Extension<super::OAuthScopes>>) -> Json<Value> {
+    let mut v = me.private_json(state.cfg.features.premium_type);
+    // An app with only `identify` doesn't see the email address or phone.
+    if let Some(axum::Extension(super::OAuthScopes(scopes))) = oauth {
+        if !scopes.iter().any(|s| s == "email") {
+            if let Some(o) = v.as_object_mut() {
+                o.remove("email");
+                o.remove("verified");
+            }
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("phone");
+        }
+    }
+    Json(v)
 }
 
 #[derive(Deserialize)]

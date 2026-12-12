@@ -428,6 +428,9 @@ struct CreateMessage {
     #[serde(default)]
     attachments: Option<Vec<super::uploads::AttachmentRef>>,
     poll: Option<Value>,
+    /// Buttons and menus; only bots may send them.
+    #[serde(default)]
+    components: Option<Vec<Value>>,
 }
 
 /// Parsed mentions of a message.
@@ -550,7 +553,16 @@ async fn create_message(
         Some(p) => Some(super::polls::parse(p, a.has(perm::SEND_POLLS))?),
         None => None,
     };
-    if content.trim().is_empty() && embeds.is_empty() && sticker_count == 0 && attachment_count == 0 && poll.is_none() {
+    let components = match &b.components {
+        Some(c) if !c.is_empty() => {
+            if !me.bot {
+                return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50035, "Only bots can send components"));
+            }
+            Some(super::interactions::check_components(c)?)
+        }
+        _ => None,
+    };
+    if content.trim().is_empty() && embeds.is_empty() && sticker_count == 0 && attachment_count == 0 && poll.is_none() && components.is_none() {
         return Err(ApiError::cannot_send_empty());
     }
     if content.chars().count() > state.cfg.limits.message_length {
@@ -685,6 +697,13 @@ async fn create_message(
     if let Some(p) = &poll {
         super::polls::insert(&state, row.id, a.ch.id, me.id, p).await?;
     }
+    let row = match components {
+        Some(c) => {
+            sqlx::query("UPDATE messages SET components = $2 WHERE id = $1").bind(row.id).bind(sqlx::types::Json(&c)).execute(&state.db).await?;
+            crate::models::MessageRow { components: sqlx::types::Json(c), ..row }
+        }
+        None => row,
+    };
 
     // The author has read their own message.
     sqlx::query(
@@ -742,6 +761,8 @@ struct EditMessage {
     embeds: Option<Vec<Value>>,
     /// The attachments to keep; any left out are removed.
     attachments: Option<Vec<super::uploads::AttachmentRef>>,
+    #[serde(default, with = "super::users::double_option")]
+    components: Option<Option<Vec<Value>>>,
 }
 
 async fn edit_message(
@@ -754,7 +775,7 @@ async fn edit_message(
     let mid = parse_id("message_id", &message_id)?;
     let m = state.messages.get(a.ch.id, mid).await?.ok_or_else(ApiError::unknown_message)?;
     let own = m.author_id == me.id;
-    if (b.content.is_some() || b.embeds.is_some() || b.attachments.is_some()) && !own {
+    if (b.content.is_some() || b.embeds.is_some() || b.attachments.is_some() || b.components.is_some()) && !own {
         return Err(ApiError::coded(StatusCode::FORBIDDEN, 50005, "Cannot edit a message authored by another user"));
     }
     if b.flags.is_some() && !own && !a.has(perm::MANAGE_MESSAGES) {
@@ -797,6 +818,14 @@ async fn edit_message(
         if own {
             sqlx::query("UPDATE messages SET embeds = $2 WHERE id = $1").bind(mid).bind(sqlx::types::Json(Value::Array(e))).execute(&state.db).await?;
         }
+    }
+    if let Some(c) = &b.components {
+        let c = match c {
+            Some(c) if !c.is_empty() && !me.bot => return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50035, "Only bots can send components")),
+            Some(c) => super::interactions::check_components(c)?,
+            None => Value::Array(vec![]),
+        };
+        sqlx::query("UPDATE messages SET components = $2 WHERE id = $1").bind(mid).bind(sqlx::types::Json(c)).execute(&state.db).await?;
     }
     if let Some(keep) = &b.attachments {
         let keep: Vec<String> = keep.iter().filter_map(|r| r.id.as_ref()).map(|v| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string())).collect();

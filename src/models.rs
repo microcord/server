@@ -345,6 +345,9 @@ pub struct RoleRow {
     pub managed: bool,
     pub mentionable: bool,
     pub flags: i32,
+    /// `{"bot_id": ...}` and the like for managed roles.
+    #[sqlx(default)]
+    pub tags: Option<sqlx::types::Json<Value>>,
 }
 
 impl RoleRow {
@@ -363,6 +366,7 @@ impl RoleRow {
             "icon": self.icon,
             "unicode_emoji": self.unicode_emoji,
             "flags": self.flags,
+            "tags": self.tags.as_ref().map(|t| t.0.clone()).unwrap_or_else(|| json!({})),
         })
     }
 }
@@ -568,9 +572,11 @@ pub struct MessageRow {
     pub sticker_items: sqlx::types::Json<Value>,
     pub webhook_id: Option<i64>,
     pub author_override: Option<sqlx::types::Json<Value>>,
+    /// Interaction fields (`application_id`, `interaction_metadata`, ...) merged into the object.
+    pub extra: Option<sqlx::types::Json<Value>>,
 }
 
-pub const MESSAGE_COLUMNS: &str = "id, channel_id, guild_id, author_id, content, edited_timestamp, tts, mention_everyone, mentions, mention_roles, type, flags, pinned, nonce, embeds, attachments, components, message_reference, sticker_items, webhook_id, author_override";
+pub const MESSAGE_COLUMNS: &str = "id, channel_id, guild_id, author_id, content, edited_timestamp, tts, mention_everyone, mentions, mention_roles, type, flags, pinned, nonce, embeds, attachments, components, message_reference, sticker_items, webhook_id, author_override, extra";
 
 impl MessageRow {
     /// Message object. `users` must contain the author and every mentioned user.
@@ -607,6 +613,11 @@ impl MessageRow {
         }
         if let Some(w) = self.webhook_id {
             v["webhook_id"] = json!(w.to_string());
+        }
+        if let Some(Value::Object(extra)) = self.extra.as_ref().map(|e| &e.0) {
+            for (k, x) in extra {
+                v[k.as_str()] = x.clone();
+            }
         }
         v
     }

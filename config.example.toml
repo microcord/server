@@ -158,3 +158,14 @@ enabled = true
 max_counted = 10000               # total_results stops counting here
 max_offset = 9975
 max_channels = 2000               # most channels covered by one guild-wide search
+
+[applications]
+# Developer applications, bots, slash commands and interactions.
+enabled = true
+max_per_user = 25
+# How long an app has to answer an interaction before the user sees a failure.
+interaction_timeout_ms = 3000
+# Allow interactions_endpoint_url on loopback/private addresses (the server POSTs there).
+allow_private_endpoints = false
+# Check a new endpoint with a PING and a bad signature, like Discord does.
+verify_endpoints = true

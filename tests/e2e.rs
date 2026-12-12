@@ -27,6 +27,10 @@ async fn server() -> Option<Server> {
 }
 
 async fn server_with(tweak: impl FnOnce(&mut dcb::config::Config)) -> Option<Server> {
+    // DCB_TEST_LOG=error shows server-side errors next to a failing test.
+    if let Ok(f) = std::env::var("DCB_TEST_LOG") {
+        let _ = tracing_subscriber::fmt().with_env_filter(f).with_test_writer().try_init();
+    }
     let url = std::env::var("DCB_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://dcb@127.0.0.1/dcb_test".into());
     let db = match sqlx::postgres::PgPoolOptions::new().max_connections(10).acquire_timeout(Duration::from_secs(3)).connect(&url).await {
         Ok(db) => db,
@@ -2624,4 +2628,241 @@ async fn member_verification_and_join_requests() {
     assert_eq!(st, 200);
     let (_, g) = s.get(&format!("/guilds/{gid}"), &a).await;
     assert!(!g["features"].as_array().unwrap().contains(&json!("MEMBER_VERIFICATION_GATE_ENABLED")));
+}
+
+/// A tiny interactions endpoint: checks Discord's signature scheme and answers.
+async fn interactions_endpoint(verify_key: String) -> String {
+    use axum::http::HeaderMap;
+    async fn handle(axum::extract::State(key): axum::extract::State<String>, h: HeaderMap, body: axum::body::Bytes) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        use ed25519_dalek::Verifier;
+        let hex = |s: &str| (0..s.len()).step_by(2).filter_map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect::<Vec<u8>>();
+        let pk: [u8; 32] = hex(&key).try_into().unwrap();
+        let pk = ed25519_dalek::VerifyingKey::from_bytes(&pk).unwrap();
+        let sig = hex(h.get("x-signature-ed25519").and_then(|v| v.to_str().ok()).unwrap_or(""));
+        let ts = h.get("x-signature-timestamp").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let mut msg = ts.into_bytes();
+        msg.extend_from_slice(&body);
+        let ok = sig.len() == 64 && pk.verify(&msg, &ed25519_dalek::Signature::from_slice(&sig).unwrap()).is_ok();
+        if !ok {
+            return (axum::http::StatusCode::UNAUTHORIZED, "invalid request signature").into_response();
+        }
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        if v["type"] == 1 {
+            return axum::Json(json!({"type": 1})).into_response();
+        }
+        axum::Json(json!({"type": 4, "data": {"content": format!("from http: {}", v["data"]["options"][0]["value"].as_str().unwrap_or(""))}})).into_response()
+    }
+    let app = axum::Router::new().route("/", axum::routing::post(handle)).with_state(verify_key);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}/")
+}
+
+#[tokio::test]
+async fn applications_commands_and_interactions() {
+    use reqwest::Method as M;
+    let Some(s) = server_with(|c| {
+        c.applications.interaction_timeout_ms = 1500;
+        c.applications.allow_private_endpoints = true;
+    })
+    .await
+    else {
+        return;
+    };
+    let (a, _) = s.user("app_owner").await;
+    let (b, b_id) = s.user("app_user").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+
+    // An application comes with a bot user and a signing key.
+    let (st, app) = s.post("/applications", &a, json!({"name": "Echo App"})).await;
+    assert_eq!(st, 201, "{app}");
+    let app_id = app["id"].as_str().unwrap().to_string();
+    assert_eq!(app["bot"]["bot"], true);
+    assert_eq!(app["verify_key"].as_str().unwrap().len(), 64);
+    let (st, t) = s.post(&format!("/applications/{app_id}/bot/reset"), &a, json!({})).await;
+    assert_eq!(st, 200, "{t}");
+    let bot = format!("Bot {}", t["token"].as_str().unwrap());
+    let mut gbot = Gw::connect(&s, "v=10").await;
+    let ready = gbot.identify(&bot, 0).await;
+    assert_eq!(ready["application"]["id"], json!(app_id));
+    // Someone else can't see or change it.
+    let (st, _) = s.get(&format!("/applications/{app_id}"), &b).await;
+    assert_eq!(st, 404);
+
+    // Installing in a guild needs Manage Server and adds the bot with a managed role.
+    let auth = format!("/oauth2/authorize?client_id={app_id}&scope=bot+applications.commands");
+    let (st, _) = s.post(&auth, &b, json!({"authorize": true, "guild_id": gid, "permissions": "2048"})).await;
+    assert_eq!(st, 403);
+    let (_, preview) = s.get(&auth, &a).await;
+    assert_eq!(preview["guilds"][0]["id"], json!(gid), "{preview}");
+    let (st, r) = s.post(&auth, &a, json!({"authorize": true, "guild_id": gid, "permissions": "2048"})).await;
+    assert_eq!(st, 200, "{r}");
+    assert!(r["location"].as_str().unwrap().contains(&gid));
+    let gc = gbot.wait("GUILD_CREATE").await;
+    assert_eq!(gc["id"], json!(gid));
+    let (_, roles) = s.get(&format!("/guilds/{gid}/roles"), &a).await;
+    assert!(roles.as_array().unwrap().iter().any(|r| r["managed"] == true && r["tags"]["bot_id"] == json!(app["bot"]["id"])), "{roles}");
+    let (_, ints) = s.get(&format!("/guilds/{gid}/integrations"), &a).await;
+    assert_eq!(ints[0]["application"]["id"], json!(app_id));
+
+    // Commands: checked, upserted by name, listed in the index.
+    let echo = json!({"name": "echo", "description": "Says it back", "options": [{"type": 3, "name": "text", "description": "What to say", "required": true}]});
+    let (st, e) = s.post(&format!("/applications/{app_id}/commands"), &bot, json!({"name": "Bad Name", "description": "x"})).await;
+    assert_eq!((st, e["code"].clone()), (StatusCode::BAD_REQUEST, json!(50035)), "{e}");
+    let (st, cmd) = s.post(&format!("/applications/{app_id}/commands"), &bot, echo.clone()).await;
+    assert_eq!(st, 201, "{cmd}");
+    let (st, cmd2) = s.post(&format!("/applications/{app_id}/commands"), &bot, echo.clone()).await;
+    assert_eq!((st, cmd2["id"].clone()), (StatusCode::OK, cmd["id"].clone()));
+    let cmd_id = cmd["id"].as_str().unwrap().to_string();
+    let (_, idx) = s.get(&format!("/channels/{ch}/application-command-index"), &b).await;
+    assert_eq!(idx["application_commands"][0]["name"], "echo", "{idx}");
+    assert_eq!(idx["applications"][0]["id"], json!(app_id));
+    let version = idx["application_commands"][0]["version"].clone();
+
+    // Running the command: the user hears the id, the bot gets the whole interaction.
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+    let run = |nonce: &str, text: &str| {
+        json!({"type": 2, "application_id": app_id, "guild_id": gid, "channel_id": ch, "nonce": nonce,
+               "data": {"id": cmd_id, "version": version, "name": "echo", "type": 1, "options": [{"type": 3, "name": "text", "value": text}]}})
+    };
+    let (st, e0) = s.post("/interactions", &b, json!({"type": 2, "channel_id": ch, "data": {"id": cmd_id, "type": 1, "options": []}})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a required option is missing: {e0}");
+    let (st, e) = s.post("/interactions", &b, run("n1", "hello")).await;
+    assert_eq!(st, 204, "{e}");
+    let mine = gb.wait("INTERACTION_CREATE").await;
+    assert_eq!(mine["nonce"], "n1");
+    let ix = gbot.wait("INTERACTION_CREATE").await;
+    assert_eq!((ix["id"].clone(), ix["data"]["options"][0]["value"].clone()), (mine["id"].clone(), json!("hello")));
+    assert_eq!(ix["member"]["user"]["id"], json!(b_id));
+    let tok = ix["token"].as_str().unwrap().to_string();
+    assert!(tok.starts_with("aW50ZXJhY3Rpb246"));
+    let cb = format!("/interactions/{}/{tok}/callback", ix["id"].as_str().unwrap());
+    let (st, _) = s.req(M::POST, &cb, None, Some(json!({"type": 4, "data": {"content": "hello back",
+        "components": [{"type": 1, "components": [{"type": 2, "style": 1, "custom_id": "btn", "label": "Press"}]}]}}))).await;
+    assert_eq!(st, 204);
+    let ok = gb.wait("INTERACTION_SUCCESS").await;
+    assert_eq!(ok["nonce"], "n1");
+    let reply = gb.wait("MESSAGE_CREATE").await;
+    assert_eq!((reply["type"].clone(), reply["content"].clone()), (json!(20), json!("hello back")), "{reply}");
+    assert_eq!(reply["interaction_metadata"]["user"]["id"], json!(b_id));
+    assert_eq!(reply["author"]["id"], app["bot"]["id"]);
+    let reply_id = reply["id"].as_str().unwrap().to_string();
+    let (st, e) = s.req(M::POST, &cb, None, Some(json!({"type": 4, "data": {"content": "again"}}))).await;
+    assert_eq!((st, e["code"].clone()), (StatusCode::BAD_REQUEST, json!(40060)));
+
+    // Followups: an ephemeral one reaches only the user; @original can be edited.
+    let (st, eph) = s.req(M::POST, &format!("/webhooks/{app_id}/{tok}"), None, Some(json!({"content": "just you", "flags": 64}))).await;
+    assert_eq!(st, 200, "{eph}");
+    let got = gb.wait("MESSAGE_CREATE").await;
+    assert_eq!((got["content"].clone(), got["flags"].clone()), (json!("just you"), json!(64)));
+    let (_, hist) = s.get(&format!("/channels/{ch}/messages?limit=5"), &a).await;
+    assert!(!hist.as_array().unwrap().iter().any(|m| m["content"] == "just you"));
+    let (st, ed) = s.req(M::PATCH, &format!("/webhooks/{app_id}/{tok}/messages/@original"), None, Some(json!({"content": "edited"}))).await;
+    assert_eq!((st, ed["content"].clone()), (StatusCode::OK, json!("edited")), "{ed}");
+    let up = gb.wait("MESSAGE_UPDATE").await;
+    assert_eq!(up["id"], json!(reply_id));
+
+    // A button nobody answers fails after the timeout.
+    let press = json!({"type": 3, "application_id": app_id, "guild_id": gid, "channel_id": ch, "message_id": reply_id, "nonce": "n2",
+                       "data": {"component_type": 2, "custom_id": "btn"}});
+    let (st, e) = s.post("/interactions", &b, press.clone()).await;
+    assert_eq!(st, 204, "{e}");
+    let pressed = gbot.wait("INTERACTION_CREATE").await;
+    assert_eq!((pressed["type"].clone(), pressed["data"]["custom_id"].clone()), (json!(3), json!("btn")));
+    let fail = gb.wait("INTERACTION_FAILURE").await;
+    assert_eq!(fail["nonce"], "n2");
+    let late = format!("/interactions/{}/{}/callback", pressed["id"].as_str().unwrap(), pressed["token"].as_str().unwrap());
+    let (st, e) = s.req(M::POST, &late, None, Some(json!({"type": 6}))).await;
+    assert_eq!((st, e["code"].clone()), (StatusCode::NOT_FOUND, json!(10062)));
+
+    // A modal: opened from the button, submitted, then the message is updated.
+    s.post("/interactions", &b, press.clone()).await;
+    let pressed = gbot.wait("INTERACTION_CREATE").await;
+    let cb = format!("/interactions/{}/{}/callback", pressed["id"].as_str().unwrap(), pressed["token"].as_str().unwrap());
+    let (st, e) = s.req(M::POST, &cb, None, Some(json!({"type": 9, "data": {"custom_id": "form", "title": "Tell me",
+        "components": [{"type": 1, "components": [{"type": 4, "custom_id": "answer", "style": 1, "label": "Answer"}]}]}}))).await;
+    assert_eq!(st, 204, "{e}");
+    let modal = gb.wait("INTERACTION_MODAL_CREATE").await;
+    assert_eq!(modal["custom_id"], "form");
+    let (st, e) = s.post("/interactions", &b, json!({"type": 5, "application_id": app_id, "guild_id": gid, "channel_id": ch, "nonce": "n3",
+        "data": {"id": modal["id"], "custom_id": "form", "components": [{"type": 1, "components": [{"type": 4, "custom_id": "answer", "value": "forty-two"}]}]}})).await;
+    assert_eq!(st, 204, "{e}");
+    let submit = gbot.wait("INTERACTION_CREATE").await;
+    assert_eq!(submit["data"]["components"][0]["components"][0]["value"], "forty-two", "{submit}");
+    let cb = format!("/interactions/{}/{}/callback", submit["id"].as_str().unwrap(), submit["token"].as_str().unwrap());
+    let (st, _) = s.req(M::POST, &cb, None, Some(json!({"type": 7, "data": {"content": "thanks", "components": []}}))).await;
+    assert_eq!(st, 204);
+    let up = gb.wait("MESSAGE_UPDATE").await;
+    assert_eq!((up["id"].clone(), up["content"].clone(), up["components"].clone()), (json!(reply_id), json!("thanks"), json!([])));
+
+    // Command permissions: the owner turns the command off for this user.
+    let pp = format!("/applications/{app_id}/guilds/{gid}/commands/{cmd_id}/permissions");
+    let (st, _) = s.req(M::PUT, &pp, Some(&bot), Some(json!({"permissions": []}))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "bots can't change their own command permissions");
+    let (st, p) = s.req(M::PUT, &pp, Some(&a), Some(json!({"permissions": [{"id": b_id, "type": 2, "permission": false}]}))).await;
+    assert_eq!(st, 200, "{p}");
+    gb.wait("GUILD_APPLICATION_COMMAND_INDEX_UPDATE").await;
+    let (_, idx) = s.get(&format!("/guilds/{gid}/application-command-index"), &b).await;
+    assert_eq!(idx["application_commands"], json!([]), "{idx}");
+    let (st, _) = s.post("/interactions", &b, run("n4", "x")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    s.req(M::PUT, &pp, Some(&a), Some(json!({"permissions": []}))).await;
+
+    // An HTTP interactions endpoint gets a signed request and answers in its response.
+    let url = interactions_endpoint(app["verify_key"].as_str().unwrap().to_string()).await;
+    let (st, e) = s.req(M::PATCH, &format!("/applications/{app_id}"), Some(&a), Some(json!({"interactions_endpoint_url": url}))).await;
+    assert_eq!(st, 200, "{e}");
+    let (st, _) = s.post("/interactions", &b, run("n5", "over http")).await;
+    assert_eq!(st, 204);
+    gb.wait("INTERACTION_SUCCESS").await;
+    let got = gb.wait("MESSAGE_CREATE").await;
+    assert_eq!(got["content"], "from http: over http", "{got}");
+
+    // OAuth2: authorization code, token exchange, and a Bearer token limited to its scopes.
+    let redirect = "https://example.com/callback";
+    s.req(M::PATCH, &format!("/applications/{app_id}"), Some(&a), Some(json!({"redirect_uris": [redirect]}))).await;
+    let (_, sec) = s.post(&format!("/applications/{app_id}/reset"), &a, json!({})).await;
+    let secret = sec["secret"].as_str().unwrap().to_string();
+    let (st, r) = s.post(&format!("/oauth2/authorize?client_id={app_id}&scope=identify&response_type=code&redirect_uri={redirect}&state=xyz"), &b, json!({"authorize": true})).await;
+    assert_eq!(st, 200, "{r}");
+    let loc = url::Url::parse(r["location"].as_str().unwrap()).unwrap();
+    let code = loc.query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
+    assert!(loc.query_pairs().any(|(k, v)| k == "state" && v == "xyz"));
+    let tokres: Value = s
+        .http
+        .post(format!("{}/api/v9/oauth2/token", s.api))
+        .basic_auth(&app_id, Some(&secret))
+        .form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect)])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bearer = format!("Bearer {}", tokres["access_token"].as_str().unwrap());
+    let (st, me) = s.get("/users/@me", &bearer).await;
+    assert_eq!((st, me["id"].clone()), (StatusCode::OK, json!(b_id)), "{me}");
+    assert!(me.get("email").is_none());
+    let (st, _) = s.get(&format!("/guilds/{gid}"), &bearer).await;
+    assert_eq!(st, 401);
+    let (st, _) = s.get("/users/@me/guilds", &bearer).await;
+    assert_eq!(st, 403, "no guilds scope");
+    let (_, info) = s.get("/oauth2/@me", &bearer).await;
+    assert_eq!(info["user"]["id"], json!(b_id));
+    // The same code can't be used twice.
+    let again = s.http.post(format!("{}/api/v9/oauth2/token", s.api)).basic_auth(&app_id, Some(&secret))
+        .form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect)]).send().await.unwrap();
+    assert_eq!(again.status(), 400);
+
+    // Removing the integration takes the bot and the guild's commands with it.
+    let (st, _) = s.req(M::DELETE, &format!("/guilds/{gid}/integrations/{app_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let gone = gbot.wait("GUILD_DELETE").await;
+    assert_eq!(gone["id"], json!(gid));
+    let (_, idx) = s.get(&format!("/guilds/{gid}/application-command-index"), &b).await;
+    assert_eq!(idx["applications"], json!([]), "{idx}");
 }
