@@ -22,6 +22,8 @@ cors_origins = ["*"]
 stub_unknown_routes = false            # true: answer unknown routes with 200 {} instead of 404
 log_unhandled_routes = true            # log routes clients hit that dcb doesn't implement (target dcb::compat)
 single_port = false                    # true: serve the gateway, CDN and voice WebSocket on api.bind too
+metrics = true                         # serve /metrics (Prometheus text) on every port; /healthz and /readyz are always there
+shutdown_grace_secs = 15               # on SIGTERM: gateway clients are told to reconnect, then open requests get this long
 
 [gateway]
 bind = "0.0.0.0:8081"

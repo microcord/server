@@ -13,6 +13,7 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod gateway;
+pub mod health;
 pub mod models;
 pub mod permissions;
 pub mod qbool;

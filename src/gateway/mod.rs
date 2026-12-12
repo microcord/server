@@ -85,11 +85,47 @@ pub struct Hub {
     pub resume_waits: DashMap<String, tokio::sync::oneshot::Sender<Value>>,
     /// Lazy member lists shared between sessions.
     pub lists: memberlist::ListCache,
+    /// Open gateway sockets, identified or not.
+    pub connections: std::sync::atomic::AtomicUsize,
+    /// Set on shutdown: new sockets are turned away and `/readyz` fails.
+    pub draining: AtomicBool,
 }
 
 impl Hub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Tells every connected client to reconnect (opcode 7, then a resumable close),
+    /// so a restart or a rolling deploy doesn't look like an outage. Returns how many.
+    pub async fn drain(&self) -> usize {
+        self.draining.store(true, Ordering::SeqCst);
+        let sessions: Vec<Arc<Session>> = self.sessions.iter().map(|s| s.value().clone()).collect();
+        let mut told = 0;
+        for s in sessions {
+            if let Some((_, tx)) = s.inner.lock().await.out.as_ref() {
+                let _ = tx.send(Out::Op(op_payload(op::RECONNECT, Value::Null)));
+                let _ = tx.send(Out::Close(close::UNKNOWN_ERROR, "Server restarting"));
+                told += 1;
+            }
+        }
+        told
+    }
+}
+
+/// Counts an open gateway socket for as long as it lives.
+struct ConnGuard(State);
+
+impl ConnGuard {
+    fn new(state: &State) -> Self {
+        state.gateway.connections.fetch_add(1, Ordering::Relaxed);
+        Self(state.clone())
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.gateway.connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -324,7 +360,12 @@ fn op_payload(op: u64, d: Value) -> Value {
 }
 
 async fn handle(state: State, socket: WebSocket, q: ConnectQuery) {
+    let _counted = ConnGuard::new(&state);
     let (mut sink, mut stream) = socket.split();
+    if state.gateway.draining.load(Ordering::SeqCst) {
+        let _ = sink.send(Message::Close(Some(CloseFrame { code: close::UNKNOWN_ERROR, reason: "Server restarting".into() }))).await;
+        return;
+    }
     let version = q.v.unwrap_or(state.cfg.api.default_version);
     let encoding = match q.encoding.as_deref() {
         None | Some("json") => Some(Encoding::Json),

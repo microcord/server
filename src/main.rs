@@ -140,7 +140,22 @@ async fn main() -> anyhow::Result<()> {
 
     // With api.single_port, the API's listener also serves the gateway, the CDN and
     // the voice WebSocket, so one TLS tunnel or proxy in front of it is enough.
+    // Every listener also answers /healthz, /readyz and /metrics.
     let single = cfg.api.single_port && cfg.has_role("api");
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut servers = tokio::task::JoinSet::new();
+    let mut serve = |name: &'static str, listener: tokio::net::TcpListener, app: axum::Router| {
+        let app = dcb::health::router(state.clone()).merge(app);
+        let mut stop = stop_rx.clone();
+        servers.spawn(async move {
+            let r = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .with_graceful_shutdown(async move {
+                    let _ = stop.wait_for(|s| *s).await;
+                })
+                .await;
+            (name, r)
+        });
+    };
     let mut gateway_app = None;
     let mut cdn_app = None;
     let mut voice_app = None;
@@ -152,9 +167,7 @@ async fn main() -> anyhow::Result<()> {
             let listener =
                 tokio::net::TcpListener::bind(&cfg.gateway.bind).await.with_context(|| format!("binding gateway to {}", cfg.gateway.bind))?;
             tracing::info!("gateway listening on {} (public {})", cfg.gateway.bind, cfg.gateway.public_url);
-            tasks.spawn(async move {
-                axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
-            });
+            serve("gateway", listener, app);
         }
     }
     if cfg.has_role("cdn") {
@@ -164,9 +177,7 @@ async fn main() -> anyhow::Result<()> {
         } else {
             let listener = tokio::net::TcpListener::bind(&cfg.cdn.bind).await.with_context(|| format!("binding cdn to {}", cfg.cdn.bind))?;
             tracing::info!("cdn listening on {} (public {})", cfg.cdn.bind, cfg.cdn.public_url);
-            tasks.spawn(async move {
-                axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
-            });
+            serve("cdn", listener, app);
         }
     }
     if cfg.has_role("voice") && cfg.voice.enabled {
@@ -177,9 +188,7 @@ async fn main() -> anyhow::Result<()> {
         } else {
             let listener = tokio::net::TcpListener::bind(&cfg.voice.bind).await.with_context(|| format!("binding voice to {}", cfg.voice.bind))?;
             tracing::info!("voice listening on {} (udp {}, public {}:{})", cfg.voice.bind, cfg.voice.udp_bind, _server.public_ip, _server.public_port);
-            tasks.spawn(async move {
-                axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
-            });
+            serve("voice", listener, app);
         }
     }
     if cfg.has_role("api") {
@@ -187,14 +196,66 @@ async fn main() -> anyhow::Result<()> {
         let app = if single { dcb::single_port::router(api, gateway_app, cdn_app, voice_app) } else { api };
         let listener = tokio::net::TcpListener::bind(&cfg.api.bind).await.with_context(|| format!("binding api to {}", cfg.api.bind))?;
         tracing::info!("api listening on {} (public {}){}", cfg.api.bind, cfg.api.public_url, if single { ", serving every role on this port" } else { "" });
-        tasks.spawn(async move {
-            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
-        });
+        serve("api", listener, app);
     }
+    drop(serve);
 
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
-        r = tasks.join_next() => if let Some(Err(e)) = r { anyhow::bail!("a server task failed: {e}") },
+        sig = shutdown_signal() => tracing::info!("{sig} received, shutting down"),
+        r = tasks.join_next() => anyhow::bail!("a background task stopped: {r:?}"),
+        r = servers.join_next(), if !servers.is_empty() => match r {
+            Some(Ok((name, Err(e)))) => anyhow::bail!("the {name} server stopped: {e}"),
+            r => anyhow::bail!("a server stopped: {r:?}"),
+        },
     }
+
+    // Stop taking new work, tell gateway clients to reconnect (they resume elsewhere
+    // or here after the restart), then give open requests a moment to finish.
+    let told = state.gateway.drain().await;
+    tracing::info!("told {told} gateway sessions to reconnect");
+    let _ = stop_tx.send(true);
+    let grace = Duration::from_secs(cfg.api.shutdown_grace_secs);
+    let started = std::time::Instant::now();
+    let finished = tokio::time::timeout(grace, async {
+        while servers.join_next().await.is_some() {}
+        // Upgraded sockets aren't tracked by the servers: wait for their close frames.
+        while state.gateway.connections.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    match finished {
+        Ok(()) => tracing::info!("stopped cleanly in {:.1}s", started.elapsed().as_secs_f64()),
+        Err(_) => tracing::warn!(
+            "{} gateway sockets and open requests didn't finish within {}s; exiting anyway",
+            state.gateway.connections.load(std::sync::atomic::Ordering::Relaxed),
+            grace.as_secs()
+        ),
+    }
+    tasks.abort_all();
     Ok(())
+}
+
+/// Waits for Ctrl-C, or SIGTERM where there is one (what Docker and systemd send).
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+                return "Ctrl-C";
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "Ctrl-C",
+            _ = term.recv() => "SIGTERM",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "Ctrl-C"
+    }
 }

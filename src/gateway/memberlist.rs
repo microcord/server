@@ -133,6 +133,15 @@ pub struct ListCache {
 }
 
 impl ListCache {
+    /// Lists held right now.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn generation(&self, guild_id: i64) -> u64 {
         self.generations.get(&guild_id).map(|g| *g).unwrap_or(0)
     }

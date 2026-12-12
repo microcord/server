@@ -113,6 +113,12 @@ pub struct ApiConfig {
     /// Serve the gateway, CDN and voice WebSocket on the API's port too (one
     /// tunnel or proxy covers everything).
     pub single_port: bool,
+    /// Serve `/metrics` (Prometheus text) on every listener. `/healthz` and `/readyz`
+    /// are always served.
+    pub metrics: bool,
+    /// On SIGTERM or Ctrl-C: how long to wait for open requests to finish after
+    /// gateway clients were told to reconnect, before exiting anyway.
+    pub shutdown_grace_secs: u64,
 }
 
 impl Default for ApiConfig {
@@ -126,6 +132,8 @@ impl Default for ApiConfig {
             stub_unknown_routes: false,
             log_unhandled_routes: true,
             single_port: false,
+            metrics: true,
+            shutdown_grace_secs: 15,
         }
     }
 }
