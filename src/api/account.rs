@@ -214,7 +214,7 @@ struct AudioChange {
 
 /// One protobuf field: number, wire type and the bytes after the tag
 /// (the varint, the fixed bytes, or the length-delimited contents).
-struct Field {
+pub(crate) struct Field {
     num: u64,
     wt: u8,
     data: Vec<u8>,
@@ -241,7 +241,7 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-fn parse(buf: &[u8]) -> Option<Vec<Field>> {
+pub(crate) fn parse(buf: &[u8]) -> Option<Vec<Field>> {
     let mut pos = 0;
     let mut out = vec![];
     while pos < buf.len() {

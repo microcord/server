@@ -129,7 +129,7 @@ pub fn native_extmap() -> HashMap<u8, String> {
 /// payload), from one ID map to another. Extensions the receiver has no ID for
 /// are dropped.
 pub fn remap_extensions(head: &mut Vec<u8>, rest: &mut Vec<u8>, from: &HashMap<u8, String>, to: &HashMap<u8, String>) {
-    if head[0] & 0x10 == 0 || from == to || head.len() < 16 {
+    if head.len() < 16 || head[0] & 0x10 == 0 || from == to {
         return;
     }
     let h = head.len();

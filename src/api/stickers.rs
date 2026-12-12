@@ -72,7 +72,7 @@ fn unknown() -> ApiError {
 }
 
 /// 1 PNG, 2 APNG, 3 Lottie, 4 GIF.
-fn format_of(data: &[u8]) -> Option<i16> {
+pub(crate) fn format_of(data: &[u8]) -> Option<i16> {
     match crate::storage::sniff(data) {
         "image/png" => Some(if data.windows(4).take(4096).any(|w| w == b"acTL") { 2 } else { 1 }),
         "image/gif" => Some(4),

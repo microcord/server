@@ -30,3 +30,5 @@ pub mod unfurl;
 pub mod store;
 pub mod views;
 pub mod voice;
+#[cfg(test)]
+mod fuzz_tests;
