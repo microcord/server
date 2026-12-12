@@ -4601,3 +4601,47 @@ async fn remote_auth_qr_login() {
     ws3.send(Message::Text(json!({"op": "nonce_proof", "nonce": "AAAA"}).to_string().into())).await.unwrap();
     assert_eq!(next(&mut ws3).await["closed"], 4002);
 }
+
+#[tokio::test]
+async fn small_client_routes() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("small_owner").await;
+    let (b, b_id) = s.user("small_member").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+
+    let (st, r) = s.post("/attachments/refresh-urls", &a, json!({"attachment_urls": ["https://cdn.example/a.png?ex=1"]})).await;
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["refreshed_urls"][0]["refreshed"], "https://cdn.example/a.png?ex=1");
+    let (st, _) = s.post("/attachments/refresh-urls", &a, json!({"attachment_urls": []})).await;
+    assert_eq!(st, 400);
+    let (st, r) = s.post("/unfurler/embed-urls", &a, json!({"urls": ["not a url"]})).await;
+    assert_eq!((st.as_u16(), r["embeds"].clone()), (200, json!([])));
+
+    // A role that can manage messages also gets pin and slowmode bypass after migrating.
+    let (st, role) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "mods", "permissions": (1u64 << 13).to_string()})).await;
+    assert_eq!(st, 200, "{role}");
+    let (st, _) = s.req(M::POST, &format!("/guilds/{gid}/migrate-pin-permission"), Some(&b), None).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.req(M::POST, &format!("/guilds/{gid}/migrate-pin-permission"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.req(M::POST, &format!("/guilds/{gid}/migrate-bypass-slowmode-permission"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (_, roles) = s.get(&format!("/guilds/{gid}/roles"), &a).await;
+    let mods = roles.as_array().unwrap().iter().find(|r| r["name"] == "mods").unwrap();
+    let p: u64 = mods["permissions"].as_str().unwrap().parse().unwrap();
+    assert_eq!(p, (1 << 13) | (1 << 51) | (1 << 52));
+
+    let (st, _) = s.req(M::POST, &format!("/users/@me/guilds/{gid}/member/ack-dm-upsell-settings"), Some(&b), None).await;
+    assert_eq!(st, 204);
+    let (_, m) = s.get(&format!("/guilds/{gid}/members/{b_id}"), &b).await;
+    assert_eq!(m["flags"].as_i64().unwrap() & (1 << 9), 1 << 9, "{m}");
+
+    let (st, _) = s.post("/users/@me/devices", &a, json!({"provider": "gcm", "token": "abc"})).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.req(M::POST, &format!("/channels/{ch}/safety-warnings/ack"), Some(&b), Some(json!({"warning_ids": ["1"]}))).await;
+    assert_eq!(st, 200);
+    let (st, _) = s.get("/sticker-packs/1", &a).await;
+    assert_eq!(st, 404);
+}
