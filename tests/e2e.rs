@@ -6643,3 +6643,49 @@ async fn game_claims_without_a_game_catalog() {
     let (st, v) = s.req(M::GET, "/applications/non-games/detectable", None, None).await;
     assert_eq!((st.as_u16(), v), (200, json!([])));
 }
+
+#[tokio::test]
+async fn partner_sdk_dm_summaries_and_moderation_metadata() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (dev, _) = s.user("psdk_dev").await;
+    let (c, c_id) = s.user("psdk_c").await;
+    let (d, d_id) = s.user("psdk_d").await;
+    let (e, e_id) = s.user("psdk_e").await;
+    let (_, app) = s.post("/applications", &dev, json!({"name": "Game"})).await;
+    let app_id = app["id"].as_str().unwrap().to_string();
+    s.req(M::PATCH, &format!("/applications/{app_id}"), Some(&dev), Some(json!({"integration_types_config": {"0": {}, "1": {}}}))).await;
+    let (_, t) = s.post(&format!("/applications/{app_id}/bot/reset"), &dev, json!({})).await;
+    let bot = format!("Bot {}", t["token"].as_str().unwrap());
+    for who in [&c, &d] {
+        let (st, r) = s.post(&format!("/oauth2/authorize?client_id={app_id}&scope=applications.commands&integration_type=1"), who, json!({"authorize": true, "integration_type": 1})).await;
+        assert_eq!(st, 200, "{r}");
+    }
+    let dm_with = async |x: &str, x_id: &str, y: &str, y_id: &str| -> String {
+        s.req(M::PUT, &format!("/users/@me/relationships/{y_id}"), Some(x), Some(json!({}))).await;
+        s.req(M::PUT, &format!("/users/@me/relationships/{x_id}"), Some(y), Some(json!({}))).await;
+        let (st, dm) = s.post("/users/@me/channels", x, json!({"recipient_id": y_id})).await;
+        assert_eq!(st, 200, "{dm}");
+        dm["id"].as_str().unwrap().to_string()
+    };
+    let dm = dm_with(&c, &c_id, &d, &d_id).await;
+    let (_, m) = s.post(&format!("/channels/{dm}/messages"), &c, json!({"content": "gg"})).await;
+    let mid = m["id"].as_str().unwrap().to_string();
+
+    let (st, v) = s.get("/partner-sdk/users/@me/channels", &d).await;
+    assert_eq!((st.as_u16(), v), (200, json!([{"user_id": c_id, "last_message_id": mid}])));
+
+    let path = format!("/partner-sdk/dms/{c_id}/{d_id}/messages/{mid}/moderation-metadata");
+    let (st, _) = s.req(M::PUT, &path, Some(&c), Some(json!({"metadata": {"flag": "ok"}}))).await;
+    assert_eq!(st, 403, "user accounts can't set it");
+    let (st, v) = s.req(M::PUT, &path, Some(&bot), Some(json!({"metadata": {"a": "1", "b": "2", "c": "3", "d": "4", "e": "5", "f": "6"}}))).await;
+    assert_eq!(st, 400, "{v}");
+    let (st, v) = s.req(M::PUT, &path, Some(&bot), Some(json!({"metadata": {"flag": "ok"}}))).await;
+    assert_eq!(st, 204, "{v}");
+
+    // Someone who never authorized the app is out of reach.
+    let dm2 = dm_with(&c, &c_id, &e, &e_id).await;
+    let (_, m2) = s.post(&format!("/channels/{dm2}/messages"), &c, json!({"content": "hi"})).await;
+    let (st, _) = s.req(M::PUT, &format!("/partner-sdk/dms/{c_id}/{e_id}/messages/{}/moderation-metadata", m2["id"].as_str().unwrap()), Some(&bot), Some(json!({"metadata": {}}))).await;
+    assert_eq!(st, 403);
+}

@@ -40,6 +40,7 @@ pub mod phone;
 pub mod recovery;
 pub mod directory;
 pub mod game_claims;
+pub mod partner_dms;
 pub mod member_guide;
 pub mod service_webhooks;
 pub mod misc;
@@ -209,6 +210,7 @@ fn routes() -> Router<State> {
         .merge(recovery::routes())
         .merge(directory::routes())
         .merge(game_claims::routes())
+        .merge(partner_dms::routes())
         .merge(member_guide::routes())
         .merge(misc::routes())
         .merge(reactions::routes())
