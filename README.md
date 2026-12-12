@@ -4,11 +4,12 @@ A self-hosted backend that speaks Discord's client API: REST under `/api/v6`–`
 the WebSocket gateway, and a small CDN. Written in Rust (axum, tokio, sqlx) on Postgres.
 The API reference used throughout is Discord Userdoccers.
 
-**Status: milestone 1, text only.** Accounts, guilds, channels, roles and permissions,
-members, bans, invites, messages, replies, mentions, pins, typing, read states, DMs and
-group DMs, friends and blocks, presence, the lazy member list, RESUME, and JSON/ETF with
-zlib-stream or zstd-stream compression. Avatars and attachments come in stage 2, voice in
-stage 5.
+**Status: milestone 1 done, stage 2 started.** Accounts, guilds, channels, roles and
+permissions, members, bans, invites, messages, replies, mentions, pins, typing, read
+states, DMs and group DMs, friends and blocks, presence, the lazy member list, RESUME, and
+JSON/ETF with zlib-stream or zstd-stream compression. From stage 2: avatars, banners,
+guild and group DM icons, attachments (both the upload-slot flow and multipart), and
+unicode reactions. Custom emojis, stickers and embeds are next; voice is stage 5.
 
 ## Run it
 
@@ -50,7 +51,8 @@ A client finds its servers through four values in its environment: `API_ENDPOINT
 use; dcb does not ship or patch any client.
 
 Bot libraries work by changing their base URLs. `scripts/discordpy_probe.py` does this for
-discord.py: it logs in, receives the guild, sends a message, gets one and replies.
+discord.py: it logs in, receives the guild, sends a message and a file, reacts, gets a
+message and replies.
 
 ## Tests
 
@@ -69,13 +71,14 @@ The end-to-end tests use `DCB_TEST_DATABASE_URL`
 - `src/gateway/`: sessions, READY, ETF, compression, presence, member list
 - `src/permissions.rs`: Discord's permission math, with overwrites and timeouts
 - `src/bus.rs`: event fan-out between the REST side and gateway sessions
-- `src/cdn.rs`: default avatars for now
+- `src/cdn.rs`: serves stored files at Discord CDN paths, takes direct uploads
+- `src/storage.rs`: where files live (local disk for now), image checks
 - `migrations/`: the Postgres schema
 
 ## Roadmap
 
 1. Text MVP (this)
-2. Avatars, icons, attachments, embeds, reactions, emojis, stickers
+2. Avatars, icons, attachments and reactions (done); custom emojis, stickers, embeds, member avatars
 3. Threads, forums, webhooks, audit log, search, scheduled events
 4. Shared event bus and horizontal scaling, Redis-backed rate limits
 5. Voice and video

@@ -18,6 +18,7 @@ pub struct AppState {
     pub messages: Arc<dyn MessageStore>,
     pub ratelimit: RateLimiter,
     pub gateway: Arc<crate::gateway::Hub>,
+    pub storage: Arc<dyn crate::storage::Storage>,
 }
 
 pub type State = Arc<AppState>;
@@ -27,7 +28,8 @@ impl AppState {
         let bus = crate::bus::from_config(&cfg.bus)?;
         let ids = SnowflakeGen::new(cfg.snowflake.worker_id, cfg.snowflake.process_id);
         let messages: Arc<dyn MessageStore> = Arc::new(crate::store::PgMessageStore::new(db.clone()));
-        Ok(Self { cfg: Arc::new(cfg), db, bus, ids, messages, ratelimit: RateLimiter::new(), gateway: Arc::new(crate::gateway::Hub::new()) })
+        let storage = crate::storage::from_config(&cfg.cdn)?;
+        Ok(Self { cfg: Arc::new(cfg), db, bus, ids, messages, ratelimit: RateLimiter::new(), gateway: Arc::new(crate::gateway::Hub::new()), storage })
     }
 
     pub fn next_id(&self) -> i64 {

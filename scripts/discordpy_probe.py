@@ -35,6 +35,11 @@ async def on_ready():
     chan = client.get_channel(int(ch))
     m = await chan.send("hello from discord.py")
     results["sent"] = m.content
+    import io
+    f = await chan.send("with a file", file=discord.File(io.BytesIO(b"file body"), filename="note.txt"))
+    results["file"] = (f.attachments[0].filename, f.attachments[0].size, (await f.attachments[0].read()).decode())
+    await m.add_reaction("\N{THUMBS UP SIGN}")
+    results["reaction_ok"] = True
     call("POST", f"/channels/{ch}/messages", human_tok, {"content": "hi bot"})
 
 @client.event
@@ -54,5 +59,5 @@ async def main():
         results["timeout"] = True
     print(json.dumps(results, indent=1))
 
-import logging; logging.basicConfig(level=logging.INFO)
+import logging; logging.basicConfig(level=logging.WARNING)
 asyncio.run(main())

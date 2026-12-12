@@ -5,6 +5,8 @@ pub mod channels;
 pub mod guilds;
 pub mod invites;
 pub mod misc;
+pub mod reactions;
+pub mod uploads;
 pub mod users;
 
 use std::time::Duration;
@@ -69,6 +71,7 @@ fn routes() -> Router<State> {
         .merge(channels::routes())
         .merge(invites::routes())
         .merge(misc::routes())
+        .merge(reactions::routes())
 }
 
 pub fn router(state: State) -> Router {

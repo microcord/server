@@ -44,6 +44,10 @@ struct PatchMe {
     email: Option<String>,
     password: Option<String>,
     new_password: Option<String>,
+    #[serde(default, with = "double_option")]
+    avatar: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    banner: Option<Option<String>>,
 }
 
 /// Tells "missing" apart from "null" for PATCH bodies.
@@ -123,6 +127,14 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
     if let Some(c) = &body.accent_color {
         sqlx::query("UPDATE users SET accent_color = $2 WHERE id = $1").bind(me.id).bind(c).execute(&mut *tx).await?;
     }
+    if let Some(a) = &body.avatar {
+        let hash = crate::storage::store_image(&state, "avatar", &format!("avatars/{}", me.id), a.as_deref()).await?;
+        sqlx::query("UPDATE users SET avatar = $2 WHERE id = $1").bind(me.id).bind(hash).execute(&mut *tx).await?;
+    }
+    if let Some(a) = &body.banner {
+        let hash = crate::storage::store_image(&state, "banner", &format!("banners/{}", me.id), a.as_deref()).await?;
+        sqlx::query("UPDATE users SET banner = $2 WHERE id = $1").bind(me.id).bind(hash).execute(&mut *tx).await?;
+    }
     if let Some(e) = &body.email {
         sqlx::query("UPDATE users SET email = $2, verified = false WHERE id = $1").bind(me.id).bind(e).execute(&mut *tx).await?;
     }
@@ -145,6 +157,12 @@ async fn patch_me(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Js
     let user = crate::db::user(&state.db, me.id).await?.ok_or(ApiError::Unauthorized)?;
     let mut out = user.private_json(cfg.features.premium_type);
     state.dispatch_user(me.id, "USER_UPDATE", out.clone());
+    // Other people see profile changes through each shared guild.
+    if body.avatar.is_some() || body.username.is_some() || body.global_name.is_some() || body.banner.is_some() {
+        for gid in crate::db::guild_ids_for_user(&state.db, me.id).await? {
+            let _ = super::guilds::member_update_dispatch(&state, gid, me.id).await;
+        }
+    }
     if let Some(t) = new_token {
         out["token"] = json!(t);
     }

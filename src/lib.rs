@@ -13,5 +13,6 @@ pub mod permissions;
 pub mod ratelimit;
 pub mod snowflake;
 pub mod state;
+pub mod storage;
 pub mod store;
 pub mod views;

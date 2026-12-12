@@ -17,7 +17,7 @@ path = "src/lib.rs"
 anyhow = "1"
 thiserror = "2"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["ws", "macros"] }
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
@@ -42,4 +42,4 @@ http = "1"
 
 [dev-dependencies]
 tokio-tungstenite = "0.26"
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart"] }

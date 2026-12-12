@@ -64,6 +64,8 @@ struct CreateGuild {
     description: Option<String>,
     #[serde(default)]
     region: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
 }
 
 async fn create_guild(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Json<CreateGuild>) -> ApiResult<Json<Value>> {
@@ -85,12 +87,14 @@ async fn create_guild(AxState(state): AxState<State>, Auth(me): Auth, Json(body)
     let voice = state.next_id();
 
     let mut tx = state.db.begin().await?;
-    sqlx::query("INSERT INTO guilds (id, name, owner_id, description, system_channel_id) VALUES ($1,$2,$3,$4,$5)")
+    let icon = crate::storage::store_image(&state, "icon", &format!("icons/{gid}"), body.icon.as_deref()).await?;
+    sqlx::query("INSERT INTO guilds (id, name, owner_id, description, system_channel_id, icon) VALUES ($1,$2,$3,$4,$5,$6)")
         .bind(gid)
         .bind(&name)
         .bind(me.id)
         .bind(&body.description)
         .bind(general)
+        .bind(icon)
         .execute(&mut *tx)
         .await?;
     sqlx::query("INSERT INTO roles (id, guild_id, name, permissions, position) VALUES ($1,$1,'@everyone',$2,0)")
@@ -178,6 +182,14 @@ struct PatchGuild {
     premium_progress_bar_enabled: Option<bool>,
     features: Option<Vec<String>>,
     owner_id: Option<String>,
+    #[serde(default, with = "double_option")]
+    icon: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    banner: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    splash: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    discovery_splash: Option<Option<String>>,
 }
 
 fn opt_channel(field: &str, v: &Option<String>) -> ApiResult<Option<i64>> {
@@ -229,6 +241,12 @@ async fn patch_guild(
     if let Some(c) = &b.public_updates_channel_id { set!("public_updates_channel_id", opt_channel("public_updates_channel_id", c)?); }
     if let Some(l) = &b.preferred_locale { set!("preferred_locale", l); }
     if let Some(p) = b.premium_progress_bar_enabled { set!("premium_progress_bar_enabled", p); }
+    if let Some(v) = &b.icon { set!("icon", crate::storage::store_image(&state, "icon", &format!("icons/{}", g.id), v.as_deref()).await?); }
+    if let Some(v) = &b.banner { set!("banner", crate::storage::store_image(&state, "banner", &format!("banners/{}", g.id), v.as_deref()).await?); }
+    if let Some(v) = &b.splash { set!("splash", crate::storage::store_image(&state, "splash", &format!("splashes/{}", g.id), v.as_deref()).await?); }
+    if let Some(v) = &b.discovery_splash {
+        set!("discovery_splash", crate::storage::store_image(&state, "discovery_splash", &format!("discovery-splashes/{}", g.id), v.as_deref()).await?);
+    }
     if let Some(f) = &b.features {
         // Only the toggleable community features; the rest come from config.
         let allowed = ["COMMUNITY", "NEWS", "DISCOVERABLE", "INVITES_DISABLED", "RAID_ALERTS_DISABLED"];
@@ -693,7 +711,7 @@ struct PatchMember {
     communication_disabled_until: Option<Option<chrono::DateTime<chrono::Utc>>>,
 }
 
-async fn member_update_dispatch(state: &State, gid: i64, uid: i64) -> ApiResult<Value> {
+pub(crate) async fn member_update_dispatch(state: &State, gid: i64, uid: i64) -> ApiResult<Value> {
     let m = crate::db::member(&state.db, gid, uid).await?.ok_or_else(ApiError::unknown_member)?;
     let u = crate::db::user(&state.db, uid).await?;
     let mut v = m.json(u.as_ref());

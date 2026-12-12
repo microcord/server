@@ -21,7 +21,12 @@ use crate::store::{NewMessage, Page};
 pub fn routes() -> Router<State> {
     Router::new()
         .route("/channels/{channel_id}", get(get_channel).patch(patch_channel).delete(delete_channel))
-        .route("/channels/{channel_id}/messages", get(list_messages).post(create_message))
+        .route(
+            "/channels/{channel_id}/messages",
+            get(list_messages).post(create_message).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route("/channels/{channel_id}/attachments", post(super::uploads::request_slots))
+        .route("/attachments/{*name}", axum::routing::delete(super::uploads::cancel))
         .route("/channels/{channel_id}/messages/bulk-delete", post(bulk_delete))
         .route("/channels/{channel_id}/messages/bulk_delete", post(bulk_delete))
         .route("/channels/{channel_id}/messages/pins", get(list_pins_v2))
@@ -141,8 +146,15 @@ async fn patch_channel(
             let n = if n.is_empty() { None } else { Some(n.chars().take(100).collect::<String>()) };
             sqlx::query("UPDATE channels SET name = $2 WHERE id = $1").bind(cid).bind(n).execute(&state.db).await?;
         }
-        if matches!(b_icon, Some(Value::Null)) {
-            sqlx::query("UPDATE channels SET icon = NULL WHERE id = $1").bind(cid).execute(&state.db).await?;
+        match &b_icon {
+            Some(Value::Null) => {
+                sqlx::query("UPDATE channels SET icon = NULL WHERE id = $1").bind(cid).execute(&state.db).await?;
+            }
+            Some(Value::String(uri)) => {
+                let hash = crate::storage::store_image(&state, "icon", &format!("channel-icons/{cid}"), Some(uri)).await?;
+                sqlx::query("UPDATE channels SET icon = $2 WHERE id = $1").bind(cid).bind(hash).execute(&state.db).await?;
+            }
+            _ => {}
         }
         let a = channel_access(&state, &channel_id, me.id).await?;
         let users = crate::db::users(&state.db, &a.recipients).await?;
@@ -350,7 +362,9 @@ async fn list_messages(
         Page::Latest
     };
     let msgs = state.messages.list(a.ch.id, page, limit).await?;
-    Ok(Json(Value::Array(crate::views::messages_json(&state, &msgs).await?)))
+    let mut v = crate::views::messages_json(&state, &msgs).await?;
+    crate::views::with_reactions(&state, me.id, &mut v).await?;
+    Ok(Json(Value::Array(v)))
 }
 
 async fn get_message(
@@ -363,6 +377,7 @@ async fn get_message(
     let mid = parse_id("message_id", &message_id)?;
     let m = state.messages.get(a.ch.id, mid).await?.ok_or_else(ApiError::unknown_message)?;
     let mut v = crate::views::messages_json(&state, std::slice::from_ref(&m)).await?;
+    crate::views::with_reactions(&state, me.id, &mut v).await?;
     Ok(Json(v.remove(0)))
 }
 
@@ -394,6 +409,8 @@ struct CreateMessage {
     flags: Option<i32>,
     #[serde(default)]
     sticker_ids: Option<Vec<String>>,
+    #[serde(default)]
+    attachments: Option<Vec<super::uploads::AttachmentRef>>,
 }
 
 /// Parsed mentions of a message.
@@ -466,7 +483,7 @@ async fn create_message(
     AxState(state): AxState<State>,
     Auth(me): Auth,
     Path(channel_id): Path<String>,
-    Json(b): Json<CreateMessage>,
+    super::uploads::MessageBody { payload: b, files }: super::uploads::MessageBody<CreateMessage>,
 ) -> ApiResult<Json<Value>> {
     let a = channel_access(&state, &channel_id, me.id).await?;
     if !channel_type::is_text_based(a.ch.kind) {
@@ -508,7 +525,11 @@ async fn create_message(
     }
     embeds.truncate(10);
     let sticker_count = b.sticker_ids.as_ref().map(|s| s.len()).unwrap_or(0);
-    if content.trim().is_empty() && embeds.is_empty() && sticker_count == 0 {
+    let attachment_count = b.attachments.as_ref().map(|a| a.len()).unwrap_or(0) + files.len();
+    if attachment_count > 0 {
+        a.require(perm::ATTACH_FILES)?;
+    }
+    if content.trim().is_empty() && embeds.is_empty() && sticker_count == 0 && attachment_count == 0 {
         return Err(ApiError::cannot_send_empty());
     }
     if content.chars().count() > state.cfg.limits.message_length {
@@ -593,6 +614,7 @@ async fn create_message(
     users.dedup();
 
     let flags = b.flags.unwrap_or(0) & (1 << 2 | 1 << 12); // SUPPRESS_EMBEDS, SUPPRESS_NOTIFICATIONS
+    let attachments = super::uploads::build_attachments(&state, me.id, a.ch.id, b.attachments.clone(), files).await?;
     let row = state
         .messages
         .insert(NewMessage {
@@ -609,6 +631,7 @@ async fn create_message(
             flags,
             nonce: nonce.clone(),
             embeds: Value::Array(embeds),
+            attachments: Value::Array(attachments),
             message_reference,
         })
         .await?;
@@ -743,6 +766,7 @@ async fn delete_message(
     if let Some(g) = a.ch.guild_id {
         ev["guild_id"] = json!(g.to_string());
     }
+    sqlx::query("DELETE FROM reactions WHERE message_id = $1").bind(mid).execute(&state.db).await?;
     state.dispatch(a.target(), "MESSAGE_DELETE", ev);
     Ok(no_content())
 }
@@ -777,6 +801,7 @@ async fn bulk_delete(
         ids.push(id);
     }
     let deleted = state.messages.bulk_delete(a.ch.id, &ids).await?;
+    sqlx::query("DELETE FROM reactions WHERE message_id = ANY($1)").bind(&deleted).execute(&state.db).await?;
     state.dispatch(
         a.target(),
         "MESSAGE_DELETE_BULK",
@@ -793,7 +818,9 @@ async fn list_pins(AxState(state): AxState<State>, Auth(me): Auth, Path(channel_
         return Ok(Json(json!([])));
     }
     let msgs = state.messages.pinned(a.ch.id).await?;
-    Ok(Json(Value::Array(crate::views::messages_json(&state, &msgs).await?)))
+    let mut v = crate::views::messages_json(&state, &msgs).await?;
+    crate::views::with_reactions(&state, me.id, &mut v).await?;
+    Ok(Json(Value::Array(v)))
 }
 
 async fn list_pins_v2(AxState(state): AxState<State>, Auth(me): Auth, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {

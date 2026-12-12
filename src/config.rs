@@ -244,6 +244,12 @@ pub struct LimitsConfig {
     pub username_min: usize,
     pub username_max: usize,
     pub invite_max_age_secs: i64,
+    /// Largest avatar, icon or banner accepted, in bytes.
+    pub image_max_bytes: usize,
+    /// Largest attachment accepted, in bytes.
+    pub attachment_max_bytes: usize,
+    /// Most attachments on one message.
+    pub attachments_per_message: usize,
 }
 
 impl Default for LimitsConfig {
@@ -259,6 +265,9 @@ impl Default for LimitsConfig {
             username_min: 2,
             username_max: 32,
             invite_max_age_secs: 604_800,
+            image_max_bytes: 10 * 1024 * 1024,
+            attachment_max_bytes: 25 * 1024 * 1024,
+            attachments_per_message: 10,
         }
     }
 }

@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 struct Server {
     api: String,
     gw: String,
+    cdn: String,
     http: Client,
 }
 
@@ -30,6 +31,8 @@ async fn server() -> Option<Server> {
 
     let api_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn = format!("http://{}", cdn_l.local_addr().unwrap());
     let api = format!("http://{}", api_l.local_addr().unwrap());
     let gw = format!("ws://{}", gw_l.local_addr().unwrap());
 
@@ -39,6 +42,8 @@ async fn server() -> Option<Server> {
     cfg.gateway.public_url = gw.clone();
     cfg.gateway.heartbeat_interval_ms = 5000;
     cfg.rate_limits.enabled = false;
+    cfg.cdn.public_url = cdn.clone();
+    cfg.cdn.local_path = std::env::temp_dir().join(format!("dcb-e2e-{}", rand_suffix())).to_string_lossy().into_owned();
     // Each in-process server is a separate "node", so give each its own snowflake worker id,
     // exactly as a multi-node deployment must.
     static WORKER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -51,7 +56,9 @@ async fn server() -> Option<Server> {
     tokio::spawn(async move { axum::serve(api_l, api_app).await.unwrap() });
     let gw_app = dcb::gateway::router(state.clone());
     tokio::spawn(async move { axum::serve(gw_l, gw_app).await.unwrap() });
-    Some(Server { api, gw, http: Client::new() })
+    let cdn_app = dcb::cdn::router(state.clone());
+    tokio::spawn(async move { axum::serve(cdn_l, cdn_app).await.unwrap() });
+    Some(Server { api, gw, cdn, http: Client::new() })
 }
 
 fn unique(prefix: &str) -> String {
@@ -497,4 +504,136 @@ async fn moderation() {
     let (st, _) = s.post(&format!("/invites/{}", inv["code"].as_str().unwrap()), &b, json!({})).await;
     assert_eq!(st, 200);
     assert_eq!(gb.wait("GUILD_CREATE").await["id"], gid);
+}
+
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+#[tokio::test]
+async fn avatars_and_icons() {
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("pic").await;
+    let (b, _) = s.user("viewer").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut gb = Gw::connect(&s, "v=9").await;
+    gb.identify(&b, 0).await;
+
+    let uri = format!("data:image/png;base64,{PNG_1X1}");
+    let (st, me) = s.req(reqwest::Method::PATCH, "/users/@me", Some(&a), Some(json!({"avatar": uri}))).await;
+    assert_eq!(st, 200, "{me}");
+    let hash = me["avatar"].as_str().unwrap().to_string();
+    assert_eq!(hash.len(), 32);
+    // Guild members hear about it.
+    let upd = gb.wait("GUILD_MEMBER_UPDATE").await;
+    assert_eq!(upd["user"]["avatar"], hash.as_str());
+    // The CDN serves it under any extension.
+    for ext in ["png", "webp"] {
+        let res = s.http.get(format!("{}/avatars/{a_id}/{hash}.{ext}?size=80", s.cdn)).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["content-type"], "image/png");
+    }
+    assert_eq!(s.http.get(format!("{}/avatars/{a_id}/nothere.png", s.cdn)).send().await.unwrap().status(), 404);
+    assert_eq!(s.http.get(format!("{}/avatars/..%2F..%2Fetc/passwd.png", s.cdn)).send().await.unwrap().status(), 404);
+
+    let (st, v) = s.req(reqwest::Method::PATCH, "/users/@me", Some(&a), Some(json!({"avatar": "data:image/png;base64,aGVsbG8="}))).await;
+    assert_eq!((st, v["errors"]["avatar"]["_errors"][0]["code"].clone()), (StatusCode::BAD_REQUEST, json!("IMAGE_INVALID")));
+    let (st, me) = s.req(reqwest::Method::PATCH, "/users/@me", Some(&a), Some(json!({"avatar": null}))).await;
+    assert_eq!(st, 200);
+    assert!(me["avatar"].is_null());
+
+    let (st, g) = s.req(reqwest::Method::PATCH, &format!("/guilds/{gid}"), Some(&a), Some(json!({"icon": uri}))).await;
+    assert_eq!(st, 200, "{g}");
+    let icon = g["icon"].as_str().unwrap();
+    assert_eq!(s.http.get(format!("{}/icons/{gid}/{icon}.png", s.cdn)).send().await.unwrap().status(), 200);
+    assert_eq!(gb.wait("GUILD_UPDATE").await["icon"], icon);
+}
+
+#[tokio::test]
+async fn attachments_both_ways() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("att").await;
+    let (_, ch) = s.guild(&a).await;
+    let png = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, PNG_1X1).unwrap();
+
+    // Multipart, as bots send it.
+    let form = reqwest::multipart::Form::new()
+        .text("payload_json", json!({"content": "see pic", "attachments": [{"id": 0, "description": "a dot"}]}).to_string())
+        .part("files[0]", reqwest::multipart::Part::bytes(png.clone()).file_name("dot.png"));
+    let res = s.http.post(format!("{}/api/v9/channels/{ch}/messages", s.api)).header("authorization", &a).multipart(form).send().await.unwrap();
+    let st = res.status();
+    let m: Value = res.json().await.unwrap();
+    assert_eq!(st, 200, "{m}");
+    let att = &m["attachments"][0];
+    assert_eq!(att["filename"], "dot.png");
+    assert_eq!((att["width"].clone(), att["height"].clone(), att["size"].clone()), (json!(1), json!(1), json!(png.len())));
+    assert_eq!(att["description"], "a dot");
+    let got = s.http.get(att["url"].as_str().unwrap()).send().await.unwrap();
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.bytes().await.unwrap().to_vec(), png);
+
+    // Upload slot, then PUT, then the message, as the desktop client does.
+    let (st, slots) = s.post(&format!("/channels/{ch}/attachments"), &a, json!({"files": [{"id": "7", "filename": "notes v2.txt", "file_size": 11}]})).await;
+    assert_eq!(st, 200, "{slots}");
+    let slot = &slots["attachments"][0];
+    assert_eq!(slot["id"], "7");
+    let put = s.http.put(slot["upload_url"].as_str().unwrap()).body("hello world").send().await.unwrap();
+    assert_eq!(put.status(), 200);
+    // A tampered upload URL is refused.
+    let bad = slot["upload_url"].as_str().unwrap().replace(".11.", ".99.");
+    assert_eq!(s.http.put(bad).body("x").send().await.unwrap().status(), 403);
+    let (st, m) = s
+        .post(&format!("/channels/{ch}/messages"), &a, json!({"content": "", "attachments": [{"id": "7", "filename": "notes v2.txt", "uploaded_filename": slot["upload_filename"]}]}))
+        .await;
+    assert_eq!(st, 200, "{m}");
+    let att = &m["attachments"][0];
+    assert_eq!(att["filename"], "notes_v2.txt");
+    assert_eq!(att["content_type"], "text/plain");
+    assert_eq!(s.http.get(att["url"].as_str().unwrap()).send().await.unwrap().text().await.unwrap(), "hello world");
+    // The slot is used up.
+    let (st, _) = s
+        .post(&format!("/channels/{ch}/messages"), &a, json!({"attachments": [{"id": "7", "uploaded_filename": slot["upload_filename"]}]}))
+        .await;
+    assert_eq!(st, 400);
+}
+
+#[tokio::test]
+async fn reactions_flow() {
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("reacter").await;
+    let (b, b_id) = s.user("reactee").await;
+    let (_, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    let mut ga = Gw::connect(&s, "v=9").await;
+    ga.identify(&a, 0).await;
+    let (_, m) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "react to me"})).await;
+    let mid = m["id"].as_str().unwrap();
+    let thumbs = "%F0%9F%91%8D";
+
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/channels/{ch}/messages/{mid}/reactions/{thumbs}/@me"), Some(&b), None).await;
+    assert_eq!(st, 204);
+    let ev = ga.wait("MESSAGE_REACTION_ADD").await;
+    assert_eq!((ev["user_id"].clone(), ev["emoji"]["name"].clone()), (json!(b_id), json!("👍")));
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/channels/{ch}/messages/{mid}/reactions/{thumbs}/@me"), Some(&a), None).await;
+    assert_eq!(st, 204);
+
+    let (_, got) = s.get(&format!("/channels/{ch}/messages/{mid}"), &b).await;
+    assert_eq!(got["reactions"][0]["count"], 2);
+    assert_eq!(got["reactions"][0]["me"], true);
+    let (_, users) = s.get(&format!("/channels/{ch}/messages/{mid}/reactions/{thumbs}"), &a).await;
+    assert_eq!(users.as_array().unwrap().len(), 2);
+
+    // Bob can't remove Alice's reaction, Alice (owner) can remove Bob's.
+    let (_, me_a) = s.get("/users/@me", &a).await;
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{ch}/messages/{mid}/reactions/{thumbs}/{}", me_a["id"].as_str().unwrap()), Some(&b), None).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{ch}/messages/{mid}/reactions/{thumbs}/{b_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    assert_eq!(ga.wait("MESSAGE_REACTION_REMOVE").await["user_id"], b_id);
+    let (st, v) = s.req(reqwest::Method::PUT, &format!("/channels/{ch}/messages/{mid}/reactions/blob:123/@me"), Some(&a), None).await;
+    assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(10014)));
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{ch}/messages/{mid}/reactions"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    ga.wait("MESSAGE_REACTION_REMOVE_ALL").await;
+    let (_, got) = s.get(&format!("/channels/{ch}/messages/{mid}"), &a).await;
+    assert!(got.get("reactions").is_none());
 }

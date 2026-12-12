@@ -118,3 +118,42 @@ async fn referenced(state: &State, m: &MessageRow) -> ApiResult<Value> {
     let users = message_users(state, std::slice::from_ref(&refd)).await?;
     Ok(refd.json(&users))
 }
+
+/// Adds `reactions` to rendered messages, with `me` set for `viewer`.
+pub async fn with_reactions(state: &State, viewer: i64, msgs: &mut [Value]) -> ApiResult<()> {
+    let ids: Vec<i64> = msgs.iter().filter_map(|m| m["id"].as_str()?.parse().ok()).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String, Option<i64>, String, i64, bool)> = sqlx::query_as(
+        "SELECT message_id, emoji_key, max(emoji_id), max(emoji_name), count(*), bool_or(user_id = $2)
+         FROM reactions WHERE message_id = ANY($1) GROUP BY message_id, emoji_key ORDER BY message_id, min(created_at)",
+    )
+    .bind(&ids)
+    .bind(viewer)
+    .fetch_all(&state.db)
+    .await?;
+    for m in msgs.iter_mut() {
+        let Some(id) = m["id"].as_str().and_then(|s| s.parse::<i64>().ok()) else { continue };
+        let list: Vec<Value> = rows
+            .iter()
+            .filter(|r| r.0 == id)
+            .map(|(_, _, eid, name, count, me)| {
+                serde_json::json!({
+                    "emoji": {"id": eid.map(|e| e.to_string()), "name": name},
+                    "count": count,
+                    "count_details": {"burst": 0, "normal": count},
+                    "burst_colors": [],
+                    "me": me,
+                    "me_burst": false,
+                    "burst_me": false,
+                    "burst_count": 0,
+                })
+            })
+            .collect();
+        if !list.is_empty() {
+            m["reactions"] = Value::Array(list);
+        }
+    }
+    Ok(())
+}

@@ -1,7 +1,7 @@
-//! CDN role. Uploads (avatars, attachments) arrive in stage 2; for now it serves
-//! the default avatars the client asks for, drawn as solid-colour PNGs.
+//! CDN role: serves stored avatars, icons and attachments at Discord's CDN paths,
+//! takes direct attachment uploads, and draws the default avatars.
 
-use axum::extract::Path;
+use axum::extract::{Path, State as AxState};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -12,8 +12,58 @@ use crate::state::State;
 pub fn router(state: State) -> Router {
     Router::new()
         .route("/embed/avatars/{file}", get(default_avatar))
+        .route("/{kind}/{id}/{file}", get(image))
+        .route("/attachments/{channel}/{attachment}/{file}", get(attachment))
+        .route("/ephemeral-attachments/{channel}/{attachment}/{file}", get(attachment))
+        .route("/_upload/{token}", axum::routing::put(crate::api::uploads::receive))
         .fallback(|| async { (StatusCode::NOT_FOUND, "Not found") })
         .with_state(state)
+}
+
+const IMAGE_KINDS: [&str; 7] = ["avatars", "banners", "icons", "splashes", "discovery-splashes", "channel-icons", "role-icons"];
+
+fn serve(data: Vec<u8>) -> Response {
+    let ct = crate::storage::sniff(&data);
+    (
+        [
+            (header::CONTENT_TYPE, ct),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
+        data,
+    )
+        .into_response()
+}
+
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "Not found").into_response()
+}
+
+/// `/avatars/<user>/<hash>.<ext>` and friends. Files are stored once, by hash; whatever
+/// extension the client asks for, it gets the original file.
+async fn image(AxState(state): AxState<State>, Path((kind, id, file)): Path<(String, String, String)>) -> Response {
+    if !IMAGE_KINDS.contains(&kind.as_str()) || id.parse::<u64>().is_err() {
+        return not_found();
+    }
+    let hash = file.split('.').next().unwrap_or("");
+    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return not_found();
+    }
+    match state.storage.get(&format!("{kind}/{id}/{hash}")).await {
+        Ok(Some(d)) => serve(d),
+        _ => not_found(),
+    }
+}
+
+async fn attachment(AxState(state): AxState<State>, Path((channel, attachment, file)): Path<(String, String, String)>) -> Response {
+    if channel.parse::<u64>().is_err() || attachment.parse::<u64>().is_err() || file != crate::storage::clean_filename(&file) {
+        return not_found();
+    }
+    match state.storage.get(&format!("attachments/{channel}/{attachment}/{file}")).await {
+        Ok(Some(d)) => serve(d),
+        _ => not_found(),
+    }
 }
 
 /// Discord's default avatar colours.
