@@ -56,6 +56,17 @@ pub async fn invite_json(state: &State, inv: &InviteRow, meta: bool, counts: boo
             v["inviter"] = u.public_json();
         }
     }
+    let (_, role_ids, _) = super::invite_targets::extras(state, &inv.code).await?;
+    if let (false, Some(gid)) = (role_ids.is_empty(), inv.guild_id) {
+        let roles = crate::db::roles(&state.db, gid).await?;
+        v["roles"] = Value::Array(
+            roles
+                .iter()
+                .filter(|r| role_ids.contains(&r.id))
+                .map(|r| json!({"id": r.id.to_string(), "name": r.name, "position": r.position, "color": r.color, "icon": r.icon, "unicode_emoji": r.unicode_emoji}))
+                .collect(),
+        );
+    }
     if meta {
         v["uses"] = json!(inv.uses);
         v["max_uses"] = json!(inv.max_uses);
@@ -79,11 +90,15 @@ struct InviteQuery {
     with_counts: Option<String>,
 }
 
-async fn get_invite(AxState(state): AxState<State>, Path(code): Path<String>, Query(q): Query<InviteQuery>) -> ApiResult<Json<Value>> {
+async fn get_invite(AxState(state): AxState<State>, auth: Option<Auth>, Path(code): Path<String>, Query(q): Query<InviteQuery>) -> ApiResult<Json<Value>> {
     if let Some(fi) = super::friend_invites::find(&state, &code).await? {
         return Ok(Json(super::friend_invites::json(&state, &fi, false).await?));
     }
     let inv = valid_invite(&state, &code).await?;
+    // A targeted invite doesn't exist for anyone it isn't meant for.
+    if !super::invite_targets::allows(&state, &inv, auth.map(|a| a.0.id)).await? {
+        return Err(ApiError::unknown_invite());
+    }
     let counts = q.with_counts.as_deref().and_then(crate::qbool::parse) != Some(false);
     Ok(Json(invite_json(&state, &inv, false, counts).await?))
 }
@@ -96,6 +111,9 @@ pub async fn join_with_invite(state: &State, user_id: i64, inv: &InviteRow) -> A
     }
     if crate::db::member(&state.db, gid, user_id).await?.is_some() {
         return Ok(false);
+    }
+    if !super::invite_targets::allows(state, inv, Some(user_id)).await? {
+        return Err(ApiError::unknown_invite());
     }
     // Paused invites (feature or AutoMod incident action) only let existing members through.
     if let Some(g) = crate::db::guild(&state.db, gid).await? {
@@ -120,6 +138,22 @@ pub async fn join_with_invite(state: &State, user_id: i64, inv: &InviteRow) -> A
             );
         }
         post_join_message(state, gid, user_id).await?;
+        // Roles the invite gives, if they still exist and still aren't managed.
+        let (_, role_ids, _) = super::invite_targets::extras(state, &inv.code).await?;
+        if !role_ids.is_empty() {
+            let r = sqlx::query(
+                "UPDATE members SET roles = ARRAY(SELECT DISTINCT x FROM unnest(roles || ARRAY(SELECT id FROM roles WHERE guild_id = $1 AND id = ANY($3) AND id <> $1 AND NOT managed)) x)
+                 WHERE guild_id = $1 AND user_id = $2",
+            )
+            .bind(gid)
+            .bind(user_id)
+            .bind(&role_ids)
+            .execute(&state.db)
+            .await?;
+            if r.rows_affected() > 0 {
+                super::guilds::member_update_dispatch(state, gid, user_id).await?;
+            }
+        }
     }
     Ok(added)
 }

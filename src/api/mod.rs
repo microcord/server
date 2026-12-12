@@ -60,6 +60,7 @@ pub mod lobbies;
 pub mod app_widgets;
 pub mod computed_perms;
 pub mod app_identities;
+pub mod invite_targets;
 
 use std::time::Duration;
 
@@ -190,6 +191,7 @@ fn routes() -> Router<State> {
         .merge(auth::routes())
         .merge(computed_perms::routes())
         .merge(app_identities::routes())
+        .merge(invite_targets::routes())
         .merge(mfa::routes())
         .merge(join_requests::routes())
         .merge(applications::routes())

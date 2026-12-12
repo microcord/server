@@ -6942,3 +6942,71 @@ async fn role_connection_delete_and_sku_subscriptions() {
     let (st, v) = s.get("/skus/1/subscriptions/2", &a).await;
     assert_eq!((st.as_u16(), v["code"].clone()), (404, json!(10032)));
 }
+
+#[tokio::test]
+async fn invites_for_chosen_users_and_with_roles() {
+    use reqwest::Method as M;
+    let Some(s) = server().await else { return };
+    let (a, _) = s.user("tgt_a").await;
+    let (b, b_id) = s.user("tgt_b").await;
+    let (c, c_id) = s.user("tgt_c").await;
+    let (gid, cid) = s.guild(&a).await;
+    let (_, role) = s.post(&format!("/guilds/{gid}/roles"), &a, json!({"name": "guests"})).await;
+    let rid = role["id"].as_str().unwrap().to_string();
+
+    let (st, inv) = s.post(&format!("/channels/{cid}/invites"), &a, json!({"target_user_ids": [b_id], "role_ids": [rid]})).await;
+    assert_eq!(st, 200, "{inv}");
+    assert_eq!(inv["roles"][0]["id"], rid.as_str(), "{inv}");
+    let code = inv["code"].as_str().unwrap().to_string();
+    let (st, _) = s.req(M::GET, &format!("/invites/{code}"), None, None).await;
+    assert_eq!(st, 404, "hidden from people it isn't for");
+    let (st, _) = s.get(&format!("/invites/{code}"), &c).await;
+    assert_eq!(st, 404);
+    let (st, _) = s.post(&format!("/invites/{code}"), &c, json!({})).await;
+    assert_eq!(st, 404);
+    let (st, v) = s.post(&format!("/invites/{code}"), &b, json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    let (_, m) = s.get(&format!("/guilds/{gid}/members/{b_id}"), &a).await;
+    assert_eq!(m["roles"], json!([rid]), "{m}");
+
+    // The list, as a CSV, and changes to it.
+    let res = s.http.get(format!("{}/api/v9/invites/{code}/target-users", s.api)).header("authorization", &a).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), format!("user_id\n{b_id}\n"));
+    let (st, _) = s.get(&format!("/invites/{code}/target-users"), &b).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.post(&format!("/invites/{code}/target-users/bulk-add"), &a, json!({"user_ids": [c_id]})).await;
+    assert_eq!(st, 204);
+    let (st, v) = s.get(&format!("/invites/{code}/target-users/job-status"), &a).await;
+    assert_eq!((st.as_u16(), v["status"].clone(), v["total_users"].clone()), (200, json!(2), json!(2)), "{v}");
+    let (st, _) = s.req(M::DELETE, &format!("/invites/{code}/target-users/{c_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.post(&format!("/invites/{code}"), &c, json!({})).await;
+    assert_eq!(st, 404);
+    let (st, _) = s.req(M::PUT, &format!("/invites/{code}/target-users/{c_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, v) = s.post(&format!("/invites/{code}"), &c, json!({})).await;
+    assert_eq!(st, 200, "{v}");
+
+    // A CSV upload: bad lines come back by number.
+    let form = reqwest::multipart::Form::new().part("target_users_file", reqwest::multipart::Part::bytes(b"user_id\nnope\n".to_vec()).file_name("t.csv"));
+    let res = s.http.put(format!("{}/api/v9/invites/{code}/target-users", s.api)).header("authorization", &a).multipart(form).send().await.unwrap();
+    assert_eq!(res.status(), 400);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v, json!({"target_users_file": ["Line 2: invalid user ID format"]}));
+    let form = reqwest::multipart::Form::new().part("target_users_file", reqwest::multipart::Part::bytes(format!("user_id\n{b_id}\n").into_bytes()).file_name("t.csv"));
+    let res = s.http.put(format!("{}/api/v9/invites/{code}/target-users", s.api)).header("authorization", &a).multipart(form).send().await.unwrap();
+    assert_eq!(res.status(), 204);
+
+    // Creating with a file, and roles need MANAGE_ROLES.
+    let form = reqwest::multipart::Form::new()
+        .text("payload_json", json!({"max_uses": 1}).to_string())
+        .part("target_users_file", reqwest::multipart::Part::bytes(format!("{c_id}\n").into_bytes()).file_name("t.csv"));
+    let res = s.http.post(format!("{}/api/v9/channels/{cid}/invites", s.api)).header("authorization", &a).multipart(form).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let (st, _) = s.post(&format!("/channels/{cid}/invites"), &b, json!({"role_ids": [rid]})).await;
+    assert_eq!(st, 403);
+    let (st, v) = s.post(&format!("/channels/{cid}/invites"), &b, json!({})).await;
+    assert_eq!(st, 200, "plain invites still work: {v}");
+    assert!(v.get("roles").is_none());
+}

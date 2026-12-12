@@ -110,8 +110,6 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/roles/{role_id}/connections/configuration", get(|AxState(state): AxState<State>, Auth(me): Auth, Path(p): Path<Vec<(String, String)>>| async move { in_guild(&state, &p, me.id, json!([])).await }).put(|Auth(_me): Auth| async move { refuse("Linked roles are not available on this server") }))
         .route("/guilds/{guild_id}/roles/{role_id}/connections/eligibility", get(|AxState(state): AxState<State>, Auth(me): Auth, Path(p): Path<Vec<(String, String)>>| async move { in_guild(&state, &p, me.id, json!([])).await }))
         .route("/guilds/{guild_id}/roles/{role_id}/connections/unassign", post(|Auth(_me): Auth| async move { refuse("Linked roles are not available on this server") }))
-        .route("/invites/{code}/target-users", get(|Auth(_me): Auth| async move { refuse("Invite target users are not available on this server") }).put(|Auth(_me): Auth| async move { refuse("Invite target users are not available on this server") }))
-        .route("/invites/{code}/target-users/job-status", get(|Auth(_me): Auth| async move { Json(json!({"status": 0, "total_users": 0, "processed_users": 0, "error_message": null})) }))
         .route("/activities", get(|Auth(_me): Auth| async move { Json(json!([])) }).post(|Auth(_me): Auth| async move { no_content() }))
         .route("/activities/statistics/applications/{application_id}", get(|Auth(_me): Auth| async move { Json(json!([])) }))
         .route("/users/@me/activities/statistics/applications", get(|Auth(_me): Auth| async move { Json(json!([])) }))

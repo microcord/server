@@ -1199,6 +1199,47 @@ struct CreateInvite {
     max_uses: Option<i32>,
     temporary: Option<bool>,
     unique: Option<bool>,
+    /// Only these users may see and accept it (at most 1000).
+    target_user_ids: Option<Vec<String>>,
+    /// Roles given to those who join with it.
+    role_ids: Option<Vec<String>>,
+}
+
+/// The body of an invite request: JSON, or a form with `payload_json` and a
+/// `target_users_file` CSV. Err is the 400 for a bad CSV.
+async fn invite_body(state: &State, req: axum::extract::Request) -> ApiResult<Result<(CreateInvite, Option<Vec<i64>>), Response>> {
+    use axum::extract::FromRequest;
+    let multipart = req.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("multipart/form-data"));
+    let bad_json = |e: serde_json::Error| ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("The request body contains invalid JSON. ({e})"));
+    if !multipart {
+        let bytes = axum::body::Bytes::from_request(req, state).await.map_err(|_| ApiError::coded(StatusCode::BAD_REQUEST, 50109, "The request body contains invalid JSON."))?;
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(Ok((CreateInvite::default(), None)));
+        }
+        return Ok(Ok((serde_json::from_slice(&bytes).map_err(bad_json)?, None)));
+    }
+    let mut mp = axum::extract::Multipart::from_request(req, state).await.map_err(|e| ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("Invalid form body ({e})")))?;
+    let bad = |e: axum::extract::multipart::MultipartError| ApiError::coded(StatusCode::BAD_REQUEST, 50109, format!("Invalid form body ({e})"));
+    let (mut body, mut file) = (CreateInvite::default(), None);
+    while let Some(mut f) = mp.next_field().await.map_err(bad)? {
+        let name = f.name().unwrap_or("").to_string();
+        let mut data = Vec::new();
+        while let Some(c) = f.chunk().await.map_err(bad)? {
+            data.extend_from_slice(&c);
+            if data.len() > 64 * 1024 {
+                return Err(ApiError::field(&name, "BINARY_TYPE_MAX_SIZE", "File cannot be larger than 64 kb."));
+            }
+        }
+        match name.as_str() {
+            "payload_json" => body = serde_json::from_slice(&data).map_err(bad_json)?,
+            "target_users_file" => match super::invite_targets::parse_csv(&String::from_utf8_lossy(&data)) {
+                Ok(ids) => file = Some(ids),
+                Err(errs) => return Ok(Err(super::invite_targets::csv_error(errs))),
+            },
+            _ => {}
+        }
+    }
+    Ok(Ok((body, file)))
 }
 
 fn invite_code() -> String {
@@ -1213,19 +1254,35 @@ async fn create_invite(
     Auth(me): Auth,
     AuditReason(reason): AuditReason,
     Path(channel_id): Path<String>,
-    body: Option<Json<CreateInvite>>,
-) -> ApiResult<Json<Value>> {
+    req: axum::extract::Request,
+) -> ApiResult<Response> {
+    use axum::response::IntoResponse;
     let a = channel_access(&state, &channel_id, me.id).await?;
     let Some(gid) = a.ch.guild_id else {
         return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50024, "Cannot execute action on this channel type"));
     };
     a.require(perm::CREATE_INSTANT_INVITE)?;
-    let b = body.map(|b| b.0).unwrap_or_default();
+    let (b, file) = match invite_body(&state, req).await? {
+        Ok(v) => v,
+        Err(resp) => return Ok(resp),
+    };
+    if file.is_some() && b.target_user_ids.is_some() {
+        return Err(ApiError::field("target_user_ids", "BASE_TYPE_INVALID", "target_user_ids and target_users_file can't be sent together."));
+    }
+    let targets = match (file, &b.target_user_ids) {
+        (Some(ids), _) if ids.len() > super::invite_targets::MAX_TARGETS => {
+            return Ok(super::invite_targets::csv_error(vec![format!("A file can list at most {} users", super::invite_targets::MAX_TARGETS)]))
+        }
+        (Some(ids), _) => Some(ids),
+        (None, Some(list)) => Some(super::invite_targets::parse_targets("target_user_ids", list)?),
+        (None, None) => None,
+    };
+    let role_ids = invite_roles(&state, gid, a.ctx.as_ref(), b.role_ids.as_deref().unwrap_or(&[])).await?;
     let max_age = b.max_age.unwrap_or(86400).clamp(0, state.cfg.limits.invite_max_age_secs.max(0));
     let max_uses = b.max_uses.unwrap_or(0).clamp(0, 100);
     let temporary = b.temporary.unwrap_or(false);
     // Reuse a matching invite unless asked for a unique one.
-    if b.unique != Some(true) {
+    if b.unique != Some(true) && targets.is_none() && role_ids.is_empty() {
         let existing = sqlx::query_as::<_, InviteRow>(
             "SELECT * FROM invites WHERE channel_id = $1 AND inviter_id = $2 AND max_age = $3 AND max_uses = $4 AND temporary = $5
              AND (expires_at IS NULL OR expires_at > now() + interval '1 hour') LIMIT 1",
@@ -1237,8 +1294,13 @@ async fn create_invite(
         .bind(temporary)
         .fetch_optional(&state.db)
         .await?;
+        // Never hand back a targeted invite or one that gives roles.
+        let existing = match existing {
+            Some(i) if super::invite_targets::extras(&state, &i.code).await?.0 || !super::invite_targets::extras(&state, &i.code).await?.1.is_empty() => None,
+            e => e,
+        };
         if let Some(inv) = existing.filter(|i| !i.expired()) {
-            return Ok(Json(super::invites::invite_json(&state, &inv, true, false).await?));
+            return Ok(Json(super::invites::invite_json(&state, &inv, true, false).await?).into_response());
         }
     }
     let expires_at = if max_age > 0 { Some(chrono::Utc::now() + chrono::Duration::seconds(max_age)) } else { None };
@@ -1264,13 +1326,45 @@ async fn create_invite(
         }
     }
     let inv = inv.ok_or_else(|| ApiError::Internal("could not allocate invite code".into()))?;
+    if !role_ids.is_empty() {
+        sqlx::query("UPDATE invites SET role_ids = $2 WHERE code = $1").bind(&inv.code).bind(&role_ids).execute(&state.db).await?;
+    }
+    if let Some(ids) = &targets {
+        super::invite_targets::set_targets(&state, &inv.code, ids, true).await?;
+    }
     let v = super::invites::invite_json(&state, &inv, true, false).await?;
     let mut ev = v.clone();
     ev["guild_id"] = json!(gid.to_string());
     ev["channel_id"] = json!(a.ch.id.to_string());
     state.dispatch(Target::Guild { guild_id: gid, channel_id: Some(a.ch.id) }, "INVITE_CREATE", ev);
     super::audit::log(&state, gid, me.id, 40, None, reason.as_deref(), json!([{"key": "code", "new_value": inv.code}, {"key": "channel_id", "new_value": a.ch.id.to_string()}, {"key": "max_uses", "new_value": inv.max_uses}, {"key": "max_age", "new_value": inv.max_age}])).await;
-    Ok(Json(v))
+    Ok(Json(v).into_response())
+}
+
+/// Checks the roles an invite would give: needs MANAGE_ROLES, and each role must be
+/// below the creator's highest, grant nothing they lack, and not be @everyone or managed.
+async fn invite_roles(state: &State, gid: i64, ctx: Option<&PermContext>, ids: &[String]) -> ApiResult<Vec<i64>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let ctx = ctx.ok_or_else(ApiError::missing_permissions)?;
+    if !ctx.has(perm::MANAGE_ROLES) {
+        return Err(ApiError::missing_permissions());
+    }
+    let roles = crate::db::roles(&state.db, gid).await?;
+    let (top, base) = (ctx.top_position(&roles), ctx.base());
+    let mut out = vec![];
+    for (i, s) in ids.iter().enumerate() {
+        let id = s.parse::<i64>().map_err(|_| ApiError::field(&format!("role_ids.{i}"), "NUMBER_TYPE_COERCE", format!("Value \"{s}\" is not snowflake.")))?;
+        let r = roles.iter().find(|r| r.id == id && r.id != gid && !r.managed).ok_or_else(ApiError::unknown_role)?;
+        if r.position >= top || (r.permissions as u64) & !base != 0 {
+            return Err(ApiError::missing_permissions());
+        }
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 async fn list_channel_invites(AxState(state): AxState<State>, Auth(me): Auth, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {
