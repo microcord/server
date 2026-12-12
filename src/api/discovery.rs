@@ -97,17 +97,6 @@ async fn discoverable_json(state: &State, g: &GuildRow, page: bool, with_categor
     Ok(v)
 }
 
-async fn discoverable_guilds(state: &State) -> ApiResult<Vec<GuildRow>> {
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM guilds WHERE $1 = ANY(features) ORDER BY id").bind(DISCOVERABLE).fetch_all(&state.db).await?;
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(g) = crate::db::guild(&state.db, id).await? {
-            out.push(g);
-        }
-    }
-    Ok(out)
-}
-
 type Pairs = Query<Vec<(String, String)>>;
 
 fn param<'a>(q: &'a [(String, String)], k: &str) -> Option<&'a str> {
@@ -131,14 +120,6 @@ fn num(q: &[(String, String)], k: &str, default: i64, max: i64) -> ApiResult<i64
     }
 }
 
-async fn page(state: &State, gs: Vec<GuildRow>, limit: i64, offset: i64, with_categories: bool) -> ApiResult<Json<Value>> {
-    let total = gs.len();
-    let mut out = vec![];
-    for g in gs.iter().skip(offset as usize).take(limit as usize) {
-        out.push(discoverable_json(state, g, false, with_categories).await?);
-    }
-    Ok(Json(json!({"guilds": out, "total": total, "limit": limit, "offset": offset})))
-}
 
 async fn list(AxState(state): AxState<State>, _: Auth, Query(q): Pairs) -> ApiResult<Json<Value>> {
     let guild_ids = ids(&q, "guild_ids")?;
@@ -147,37 +128,32 @@ async fn list(AxState(state): AxState<State>, _: Auth, Query(q): Pairs) -> ApiRe
         return Err(ApiError::field("guild_ids", "BASE_TYPE_MAX_LENGTH", "Must be 48 or fewer in length."));
     }
     let cats = ids(&q, "categories")?;
-    let mut gs = discoverable_guilds(&state).await?;
-    let (limit, offset) = if !guild_ids.is_empty() {
-        gs.retain(|g| guild_ids.contains(&g.id));
-        (48, 0)
-    } else if !app_ids.is_empty() {
-        let mut keep = vec![];
-        for g in gs {
-            let (_, p) = stored(&state, g.id).await?;
-            let games = p["game_application_ids"].as_array().cloned().unwrap_or_default();
-            if games.iter().any(|a| a.as_str().and_then(|s| s.parse().ok()).is_some_and(|a: i64| app_ids.contains(&a))) {
-                keep.push(g);
-            }
-        }
-        gs = keep;
-        (48, 0)
-    } else {
-        if !cats.is_empty() {
-            let mut keep = vec![];
-            for g in gs {
-                let (m, _) = stored(&state, g.id).await?;
-                let mine: Vec<i64> = std::iter::once(m["primary_category_id"].as_i64()).chain(m["category_ids"].as_array().into_iter().flatten().map(|c| c.as_i64())).flatten().collect();
-                if cats.iter().any(|c| mine.contains(c)) {
-                    keep.push(g);
-                }
-            }
-            gs = keep;
-        }
-        (num(&q, "limit", 30, 48)?, num(&q, "offset", 0, i64::MAX)?)
-    };
-    page(&state, gs, limit, offset, false).await
+    let (limit, offset) = if guild_ids.is_empty() && app_ids.is_empty() { (num(&q, "limit", 30, 48)?, num(&q, "offset", 0, i64::MAX)?) } else { (48, 0) };
+    let as_text = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>();
+    // One query, newest first: filtering guild by guild cost queries per guild.
+    let found: Vec<i64> = sqlx::query_scalar(
+        "SELECT g.id FROM guilds g LEFT JOIN guild_discovery gd ON gd.guild_id = g.id
+          WHERE $1 = ANY(g.features)
+            AND (cardinality($2::bigint[]) = 0 OR g.id = ANY($2))
+            AND (cardinality($3::text[]) = 0 OR (jsonb_typeof(gd.profile->'game_application_ids') = 'array' AND gd.profile->'game_application_ids' ?| $3))
+            AND (cardinality($2::bigint[]) > 0 OR cardinality($3::text[]) > 0 OR cardinality($4::bigint[]) = 0
+                 OR coalesce((gd.metadata->>'primary_category_id')::bigint, $5) = ANY($4)
+                 OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(
+                        CASE WHEN jsonb_typeof(gd.metadata->'category_ids') = 'array' THEN gd.metadata->'category_ids' ELSE '[]'::jsonb END) c
+                     WHERE c = ANY($6)))
+          ORDER BY g.id DESC",
+    )
+    .bind(DISCOVERABLE)
+    .bind(&guild_ids)
+    .bind(as_text(&app_ids))
+    .bind(&cats)
+    .bind(state.cfg.discovery.default_primary_category_id)
+    .bind(as_text(&cats))
+    .fetch_all(&state.db)
+    .await?;
+    page_of_ids(&state, found, limit, offset, false).await
 }
+
 
 /// Discoverable guilds matching a text query (and category), most members first,
 /// newest first among equals. One query, however many guilds there are: search
@@ -211,12 +187,12 @@ async fn matching(state: &State, query: &str, category: Option<i64>, published_o
 }
 
 /// A page of `ids`, loading only the guilds on it.
-async fn page_of_ids(state: &State, ids: Vec<i64>, limit: i64, offset: i64) -> ApiResult<Json<Value>> {
+async fn page_of_ids(state: &State, ids: Vec<i64>, limit: i64, offset: i64, with_categories: bool) -> ApiResult<Json<Value>> {
     let total = ids.len();
     let mut out = vec![];
     for id in ids.iter().skip(offset as usize).take(limit as usize) {
         if let Some(g) = crate::db::guild(&state.db, *id).await? {
-            out.push(discoverable_json(state, &g, false, true).await?);
+            out.push(discoverable_json(state, &g, false, with_categories).await?);
         }
     }
     Ok(Json(json!({"guilds": out, "total": total, "limit": limit, "offset": offset})))
@@ -232,13 +208,13 @@ async fn search(AxState(state): AxState<State>, _: Auth, Query(q): Pairs) -> Api
         None => None,
     };
     let ids = matching(&state, query, category, false).await?;
-    page_of_ids(&state, ids, num(&q, "limit", 24, 48)?, num(&q, "offset", 0, 2999)?).await
+    page_of_ids(&state, ids, num(&q, "limit", 24, 48)?, num(&q, "offset", 0, 2999)?, true).await
 }
 
 async fn search_published(AxState(state): AxState<State>, Query(q): Pairs) -> ApiResult<Json<Value>> {
     let limit = num(&q, "limit", 48, 48)?.max(1);
     let ids = matching(&state, param(&q, "query").unwrap_or(""), None, true).await?;
-    page_of_ids(&state, ids, limit, num(&q, "offset", 0, 2999)?).await
+    page_of_ids(&state, ids, limit, num(&q, "offset", 0, 2999)?, true).await
 }
 
 async fn categories(AxState(state): AxState<State>, Query(q): Pairs) -> Json<Value> {
