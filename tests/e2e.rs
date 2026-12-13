@@ -410,6 +410,134 @@ async fn ready_and_message_fanout() {
     assert_eq!(chunk["presences"][0]["status"], "online");
 }
 
+/// Rebuilds READY and READY_SUPPLEMENTAL the way Discord's web and mobile clients do
+/// (ReadyPayloadUtils): every user_id and recipient id must resolve against READY's
+/// `users`, or the client throws "Missing user[...] in compressed ready payload" and
+/// resets the socket. Returns the problems found.
+fn hydrate_like_discord_client(ready: &Value, supp: Option<&Value>) -> Vec<String> {
+    let mut problems = vec![];
+    let users: std::collections::HashMap<String, &Value> =
+        ready["users"].as_array().map(|a| a.iter().map(|u| (u["id"].as_str().unwrap_or("").to_string(), u)).collect()).unwrap_or_default();
+    let look = |problems: &mut Vec<String>, where_: &str, list: &Value| {
+        for item in list.as_array().into_iter().flatten() {
+            if let Some(id) = item.get("user_id").and_then(|v| v.as_str()) {
+                if !users.contains_key(id) {
+                    problems.push(format!("{where_}: missing user[{id}]"));
+                }
+            }
+        }
+    };
+    look(&mut problems, "relationships", &ready["relationships"]);
+    for ch in ready["private_channels"].as_array().into_iter().flatten() {
+        for id in ch["recipient_ids"].as_array().into_iter().flatten() {
+            if !users.contains_key(id.as_str().unwrap_or("")) {
+                problems.push(format!("private_channels {}: missing user {id}", ch["id"]));
+            }
+        }
+    }
+    let guilds = ready["guilds"].as_array().cloned().unwrap_or_default();
+    for (i, g) in guilds.iter().enumerate() {
+        if g["unavailable"] == true {
+            continue;
+        }
+        if g["channels"].as_array().is_none() {
+            problems.push(format!("guild {}: no channels array", g["id"]));
+        }
+        look(&mut problems, &format!("READY merged_members[{i}]"), &ready["merged_members"][i]);
+        look(&mut problems, &format!("READY merged_presences.guilds[{i}]"), &ready["merged_presences"]["guilds"][i]);
+    }
+    look(&mut problems, "READY merged_presences.friends", &ready["merged_presences"]["friends"]);
+    if !ready["notification_settings"]["flags"].is_number() {
+        problems.push("notification_settings.flags".into());
+    }
+    if let Some(supp) = supp {
+        // The supplemental payload is resolved against READY's users too.
+        look(&mut problems, "SUPPLEMENTAL merged_presences.friends", &supp["merged_presences"]["friends"]);
+        for (i, g) in supp["guilds"].as_array().into_iter().flatten().enumerate() {
+            look(&mut problems, &format!("SUPPLEMENTAL merged_members[{i}]"), &supp["merged_members"][i]);
+            look(&mut problems, &format!("SUPPLEMENTAL merged_presences.guilds[{i}]"), &supp["merged_presences"]["guilds"][i]);
+            if g["voice_states"].as_array().is_none() {
+                problems.push(format!("SUPPLEMENTAL guild {}: no voice_states array", g["id"]));
+            }
+            if guilds.get(i).map(|r| &r["id"]) != Some(&g["id"]) {
+                problems.push(format!("SUPPLEMENTAL guild {i} is not READY guild {i}"));
+            }
+        }
+    }
+    problems
+}
+
+#[tokio::test]
+async fn deduplicated_ready_resolves_every_user() {
+    let Some(s) = server().await else { return };
+    let (a, a_id) = s.user("dd_alice").await;
+    let (b, b_id) = s.user("dd_bob").await;
+    let (c, c_id) = s.user("dd_carol").await;
+    let (d, _) = s.user("dd_dave").await;
+    let (gid, ch) = s.guild(&a).await;
+    s.join(&a, &ch, &b).await;
+    s.join(&a, &ch, &c).await;
+    // A guild Alice joined but doesn't own.
+    let (_, bch) = s.guild(&b).await;
+    s.join(&b, &bch, &a).await;
+
+    // Carol is a friend, Dave's request is pending.
+    let (_, me_a) = s.get("/users/@me", &a).await;
+    let (st, _) = s.post("/users/@me/relationships", &c, json!({"username": me_a["username"], "discriminator": null})).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/users/@me/relationships/{c_id}"), Some(&a), Some(json!({}))).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.post("/users/@me/relationships", &d, json!({"username": me_a["username"], "discriminator": null})).await;
+    assert_eq!(st, 204);
+
+    // A DM and a group DM.
+    let (st, dm) = s.post("/users/@me/channels", &a, json!({"recipient_id": b_id})).await;
+    assert_eq!(st, 200, "{dm}");
+    let (st, group) = s.post("/users/@me/channels", &a, json!({"recipients": [b_id, c_id]})).await;
+    assert_eq!(st, 200, "{group}");
+
+    // Bob and Carol are online, so their presences are in the payload.
+    let mut gb = Gw::connect(&s, "v=9&encoding=json").await;
+    gb.identify(&b, MODERN_CAPS).await;
+    let mut gc = Gw::connect(&s, "v=9&encoding=json").await;
+    gc.identify(&c, MODERN_CAPS).await;
+
+    // The web client's capabilities (prioritized: READY then READY_SUPPLEMENTAL),
+    // then deduped without prioritizing (everything in READY).
+    for caps in [MODERN_CAPS, MODERN_CAPS & !(1 << 5)] {
+        let mut ga = Gw::connect(&s, "v=9&encoding=json&compress=zlib-stream").await;
+        let ready = ga.identify(&a, caps).await;
+        let supp = if caps & (1 << 5) != 0 { Some(ga.wait("READY_SUPPLEMENTAL").await) } else { None };
+        let problems = hydrate_like_discord_client(&ready, supp.as_ref());
+        assert!(problems.is_empty(), "caps {caps}: {problems:?}");
+
+        // Alice's own user is in users, as her full private user.
+        let users = ready["users"].as_array().unwrap();
+        let me = users.iter().find(|u| u["id"] == a_id).expect("own user in users");
+        assert_eq!(me, &ready["user"]);
+        // Her own member is in each guild's merged_members, by id only.
+        assert_eq!(ready["merged_members"].as_array().unwrap().len(), ready["guilds"].as_array().unwrap().len());
+        let i = ready["guilds"].as_array().unwrap().iter().position(|g| g["id"] == gid).unwrap();
+        let mine = &ready["merged_members"][i][0];
+        assert_eq!(mine["user_id"], a_id);
+        assert!(mine.get("user").is_none());
+        // DMs carry recipient ids, not users.
+        let pcs = ready["private_channels"].as_array().unwrap();
+        let g = pcs.iter().find(|p| p["id"] == group["id"]).expect("group DM in READY");
+        assert_eq!(g["recipient_ids"].as_array().unwrap().len(), 2);
+        assert!(g.get("recipients").is_none());
+        assert!(pcs.iter().any(|p| p["id"] == dm["id"]));
+        // Friend and pending request by id.
+        let rels = ready["relationships"].as_array().unwrap();
+        assert_eq!(rels.len(), 2, "{rels:?}");
+        assert!(rels.iter().all(|r| r["user_id"].is_string() && r.get("user").is_none()));
+        // Bob's online presence comes through for the shared guild.
+        let pres = supp.as_ref().map(|s| &s["merged_presences"]).unwrap_or(&ready["merged_presences"]);
+        assert!(pres["guilds"][i].as_array().unwrap().iter().any(|p| p["user"]["id"] == b_id || p["user_id"] == b_id), "{pres}");
+        assert!(pres["friends"].as_array().unwrap().iter().any(|p| p["user"]["id"] == c_id || p["user_id"] == c_id), "{pres}");
+    }
+}
+
 #[tokio::test]
 async fn hidden_channels_stay_hidden() {
     let Some(s) = server().await else { return };

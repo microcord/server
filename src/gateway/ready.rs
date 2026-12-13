@@ -219,6 +219,10 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
 
     let supplemental;
     if caps.dedupe() {
+        // Clients resolve every user_id in merged_members (the session's own member
+        // in each guild included) against this list alone, and reset the socket when
+        // one is missing, so the session's own user is always in it.
+        users.insert(me.id.to_string(), me.private_json(premium));
         ready["users"] = Value::Array(users.into_values().collect());
         let merged_presences = json!({"guilds": guild_presences, "friends": friend_presences});
         if caps.prioritized() {
