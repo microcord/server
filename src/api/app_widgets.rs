@@ -346,7 +346,16 @@ async fn featured_configs(AxState(state): AxState<State>, Auth(_me): Auth) -> Ap
     .fetch_all(&state.db)
     .await?;
     let (ids, configs) = by_app(&state, &rows).await?;
-    Ok(Json(json!({"application_ids": ids, "configs": configs})))
+    // The web client stores `applications` (it reads its length) and keys `configs` by app.
+    let mut applications = vec![];
+    for id in &ids {
+        if let Some(a) = id.as_str().and_then(|s| s.parse::<i64>().ok()) {
+            if let Some(app) = super::applications::app(&state, a).await? {
+                applications.push(app.partial_json(None));
+            }
+        }
+    }
+    Ok(Json(json!({"application_ids": ids, "applications": applications, "configs": configs})))
 }
 
 /// The layout definitions (`app_widgets.layout_definitions`), keyed by layout key.

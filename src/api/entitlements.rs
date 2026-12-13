@@ -11,7 +11,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::applications::{managed_app, unknown_application, AppRow};
+use super::applications::{managed_app, AppRow};
 use super::{no_content, parse_id, Auth};
 use crate::error::{ApiError, ApiResult};
 use crate::models::UserRow;
@@ -410,7 +410,11 @@ async fn mine(AxState(state): AxState<State>, Auth(me): Auth, Query(q): Query<Mi
 
 async fn mine_for_app(AxState(state): AxState<State>, Auth(me): Auth, Path(application_id): Path<String>, Query(q): Query<MineQuery>) -> ApiResult<Json<Value>> {
     let app_id = parse_id("application_id", &application_id)?;
-    super::applications::app(&state, app_id).await?.ok_or_else(unknown_application)?;
+    // Like Discord, an app this instance doesn't know just has no entitlements for the
+    // user: the web client asks for Nitro's app at every start.
+    if super::applications::app(&state, app_id).await?.is_none() {
+        return Ok(Json(json!([])));
+    }
     owned(&state, "user_id", me.id, Some(app_id), &q).await
 }
 

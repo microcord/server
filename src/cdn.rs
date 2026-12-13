@@ -23,7 +23,9 @@ pub fn router(state: State) -> Router {
         .route("/attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/ephemeral-attachments/{channel}/{attachment}/{file}", get(attachment))
         .route("/_upload/{token}", axum::routing::put(crate::api::uploads::receive))
-        .fallback(|| async { (StatusCode::NOT_FOUND, "Not found") })
+        // The web client loads its game list from the CDN host; this server has none.
+        .route("/detectables/{file}", get(detectables))
+        .fallback(|| async { not_found() })
         .with_state(state)
 }
 
@@ -46,7 +48,24 @@ fn serve(data: Vec<u8>) -> Response {
 }
 
 fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, "Not found").into_response()
+    // CORS on misses too, so a page on another origin sees the 404 and not a CORS error.
+    (StatusCode::NOT_FOUND, [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], "Not found").into_response()
+}
+
+/// `games-v1.json` and `non-games-v1.json`: this server has no game catalog.
+async fn detectables(Path(file): Path<String>) -> Response {
+    if !matches!(file.as_str(), "games-v1.json" | "non-games-v1.json") {
+        return not_found();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
+        "[]",
+    )
+        .into_response()
 }
 
 /// `/avatars/<user>/<hash>.<ext>` and friends. Files are stored once, by hash; whatever

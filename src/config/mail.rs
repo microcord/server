@@ -26,6 +26,9 @@ pub struct MailConfig {
     pub one_time_login: bool,
     /// Send a verification link when an account registers with an email address.
     pub verify_on_register: bool,
+    /// With no `smtp_url`, still make new accounts verify by the link written to the log
+    /// (an administrator passes it on). Off: they start verified, since no mail can reach them.
+    pub verify_without_smtp: bool,
 }
 
 impl Default for MailConfig {
@@ -40,6 +43,7 @@ impl Default for MailConfig {
             code_attempts: 5,
             one_time_login: true,
             verify_on_register: true,
+            verify_without_smtp: false,
         }
     }
 }

@@ -165,10 +165,14 @@ async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>
         None => None,
     };
 
+    // Without outgoing mail a verification link never arrives, so the official app would
+    // ask the user to verify forever. Then (or with verify_on_register off) the address
+    // counts as verified from the start, unless mail.verify_without_smtp says otherwise.
+    let verify_by_mail = cfg.mail.verify_on_register && (!cfg.mail.smtp_url.is_empty() || cfg.mail.verify_without_smtp);
     let id = state.next_id();
     let hash = crate::auth::hash_password(password).await?;
     let res = sqlx::query(
-        "INSERT INTO users (id, username, global_name, email, password_hash, date_of_birth, premium_type, phone) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+        "INSERT INTO users (id, username, global_name, email, password_hash, date_of_birth, premium_type, phone, verified) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
     .bind(id)
     .bind(&username)
@@ -178,6 +182,7 @@ async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>
     .bind(dob)
     .bind(cfg.features.premium_type as i16)
     .bind(&phone)
+    .bind(body.email.is_some() && !verify_by_mail)
     .execute(&state.db)
     .await;
     if let Err(sqlx::Error::Database(e)) = &res {
@@ -198,7 +203,7 @@ async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>
         }
     }
 
-    if let (Some(email), true) = (&body.email, cfg.mail.verify_on_register) {
+    if let (Some(email), true) = (&body.email, verify_by_mail) {
         super::email::send_verification(&state, id, email).await?;
     }
     let token = crate::auth::create_token(&cfg.security.token_secret, id, Utc::now().timestamp_millis());

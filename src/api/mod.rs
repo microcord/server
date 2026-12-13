@@ -53,6 +53,7 @@ pub mod member_guide;
 pub mod service_webhooks;
 pub mod misc;
 pub mod reactions;
+pub mod web_compat;
 pub mod stickers;
 pub mod threads;
 pub mod search;
@@ -256,6 +257,7 @@ fn routes() -> Router<State> {
         .merge(member_guide::routes())
         .merge(misc::routes())
         .merge(reactions::routes())
+        .merge(web_compat::routes())
         .merge(emojis::routes())
         .merge(stickers::routes())
         .merge(threads::routes())
@@ -320,11 +322,54 @@ pub fn router(state: State) -> Router {
             ])
     };
 
-    app.fallback(fallback)
+    let inner = app
+        .fallback(fallback)
         .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
         .layer(middleware::from_fn_with_state(state.clone(), log_errors))
         .layer(cors)
-        .with_state(state)
+        .with_state(state);
+    // Rewrite the path before routing: routes match the raw path, and clients send
+    // `%40me` for `@me` (the web client's reaction hover bar and badges do).
+    Router::new().fallback_service(tower::ServiceExt::map_request(inner, decode_at_signs))
+}
+
+/// Turns `%40` (any case) in the path into `@`, so `/users/%40me` routes like `/users/@me`.
+/// Only `@` is decoded: it is the one character route literals use that clients encode.
+fn decode_at_signs(mut req: Request) -> Request {
+    let uri = req.uri();
+    if !uri.path().contains("%4") {
+        return req;
+    }
+    let path = uri.path();
+    let mut out = String::with_capacity(path.len());
+    let mut rest = path;
+    let mut changed = false;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        if rest[i..].len() >= 3 && rest[i + 1..i + 3].eq_ignore_ascii_case("40") {
+            out.push('@');
+            changed = true;
+        } else {
+            out.push_str(&rest[i..(i + 3).min(rest.len())]);
+        }
+        rest = &rest[(i + 3).min(rest.len())..];
+    }
+    out.push_str(rest);
+    if !changed {
+        return req;
+    }
+    let pq = match uri.query() {
+        Some(q) => format!("{out}?{q}"),
+        None => out,
+    };
+    let mut parts = uri.clone().into_parts();
+    if let Ok(p) = pq.parse() {
+        parts.path_and_query = Some(p);
+        if let Ok(u) = axum::http::Uri::from_parts(parts) {
+            *req.uri_mut() = u;
+        }
+    }
+    req
 }
 
 async fn fallback(AxState(state): AxState<State>, method: Method, uri: axum::http::Uri) -> Response {
@@ -588,5 +633,28 @@ mod tests {
         assert_eq!(route_template("/api/users/@me"), "/users/@me");
         assert_eq!(major_param("/api/v9/channels/123/messages"), "123");
         assert_eq!(major_param("/api/v9/users/@me"), "");
+    }
+}
+
+#[cfg(test)]
+mod path_decoding_tests {
+    use super::decode_at_signs;
+    use axum::extract::Request;
+
+    fn path(uri: &str) -> String {
+        let req = Request::builder().uri(uri).body(axum::body::Body::empty()).unwrap();
+        decode_at_signs(req).uri().to_string()
+    }
+
+    #[test]
+    fn only_at_signs_are_decoded() {
+        assert_eq!(path("/api/v9/users/%40me/badges"), "/api/v9/users/@me/badges");
+        assert_eq!(
+            path("/api/v9/channels/1/messages/2/reactions/%F0%9F%98%86/%40me?location=Message%20Hover%20Bar&type=0"),
+            "/api/v9/channels/1/messages/2/reactions/%F0%9F%98%86/@me?location=Message%20Hover%20Bar&type=0"
+        );
+        assert_eq!(path("/api/v9/users/%40ME"), "/api/v9/users/@ME");
+        assert_eq!(path("/a/%2Fb/%4"), "/a/%2Fb/%4");
+        assert_eq!(path("/a?x=%40"), "/a?x=%40");
     }
 }

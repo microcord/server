@@ -188,7 +188,8 @@ pub async fn build(state: &State, me: &UserRow, session_id: &str, caps: Caps, cl
         "static_client_session_id": session_id,
         "auth_session_id_hash": "",
         "analytics_token": "",
-        "auth": {},
+        // The web client reads auth.authenticator_types to tell whether TOTP is on.
+        "auth": {"authenticator_types": me.authenticator_types},
         "country_code": cfg.instance.country_code,
         "geo_ordered_rtc_regions": ["local"],
         "consents": {"personalization": {"consented": false}},

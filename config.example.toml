@@ -196,6 +196,8 @@ code_ttl_secs = 900
 code_attempts = 5
 one_time_login = true             # offer a one-time login link in reset mail to accounts without two-factor
 verify_on_register = true
+verify_without_smtp = false       # with no smtp_url, new accounts start verified (no link could reach them);
+                                  # true: they verify by the link written to the log instead
 
 [discovery]
 # Server discovery. Discord doesn't publish its category list, so the built-in one

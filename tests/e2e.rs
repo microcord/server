@@ -68,6 +68,8 @@ async fn server_with(tweak: impl FnOnce(&mut dcb::config::Config)) -> Option<Ser
     cfg.snowflake.process_id = ((std::process::id() as u8) ^ (n / 32)) % 32;
     cfg.voice.endpoints = vec![voice.clone()];
     cfg.voice.udp_bind = "127.0.0.1:0".into();
+    // Tests read the logged verification mail, so accounts still verify by link.
+    cfg.mail.verify_without_smtp = true;
     tweak(&mut cfg);
     let state = Arc::new(dcb::state::AppState::new(cfg, db).unwrap());
 
@@ -957,6 +959,51 @@ async fn reactions_flow() {
     ga.wait("MESSAGE_REACTION_REMOVE_ALL").await;
     let (_, got) = s.get(&format!("/channels/{ch}/messages/{mid}"), &a).await;
     assert!(got.get("reactions").is_none());
+}
+
+/// Requests exactly as the official web client sends them: `%40me` for `@me`, the hover
+/// bar's query string, and the start-up calls that used to 404 or crash a store.
+#[tokio::test]
+async fn web_client_request_shapes() {
+    // No smtp_url: nothing can deliver a verification link, so accounts start verified
+    // (the web client otherwise shows "check your email" forever).
+    let Some(s) = server_with(|c| c.mail.verify_without_smtp = false).await else { return };
+    let (a, a_id) = s.user("webby").await;
+    let (_, me) = s.get("/users/@me", &a).await;
+    assert_eq!(me["verified"], true);
+    let (_, ch) = s.guild(&a).await;
+    let (_, m) = s.post(&format!("/channels/{ch}/messages"), &a, json!({"content": "hover me"})).await;
+    let mid = m["id"].as_str().unwrap();
+
+    let laugh = "/reactions/%F0%9F%98%86/%40me";
+    let (st, v) = s.req(reqwest::Method::PUT, &format!("/channels/{ch}/messages/{mid}{laugh}?location=Message%20Hover%20Bar&type=0"), Some(&a), None).await;
+    assert_eq!(st, 204, "{v}");
+    let (_, got) = s.get(&format!("/channels/{ch}/messages/{mid}"), &a).await;
+    assert_eq!((got["reactions"][0]["emoji"]["name"].clone(), got["reactions"][0]["me"].clone()), (json!("😆"), json!(true)));
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{ch}/messages/{mid}{laugh}?location=Message%20Hover%20Bar&burst=false"), Some(&a), None).await;
+    assert_eq!(st, 204);
+
+    let (st, v) = s.get("/users/%40me/badges", &a).await;
+    assert_eq!((st, v), (StatusCode::OK, json!({"badges": []})));
+
+    let (st, feed) = s.get("/content-inventory/users/@me?for_game_profile=false&feature=inbox", &a).await;
+    assert_eq!(st, 200);
+    assert!(feed["entries"].as_array().unwrap().is_empty());
+    assert!(feed["expired_at"].is_string() && feed["refresh_stale_inbox_after_ms"].is_u64());
+    let (st, v) = s.get(&format!("/content-inventory/users/{a_id}/outbox"), &a).await;
+    assert_eq!((st, v), (StatusCode::OK, json!({"entries": []})));
+
+    let (st, v) = s.get("/widget-configs/featured", &a).await;
+    assert_eq!(st, 200);
+    assert!(v["applications"].is_array() && v["configs"].is_object(), "{v}");
+
+    // Discord's own app id (Nitro): unknown here, so no entitlements rather than a 404.
+    let (st, v) = s.get("/users/@me/applications/521842831262875670/entitlements?exclude_consumed=true", &a).await;
+    assert_eq!((st, v), (StatusCode::OK, json!([])));
+
+    let mut ga = Gw::connect(&s, "v=9&encoding=json&compress=zlib-stream").await;
+    let ready = ga.identify(&a, MODERN_CAPS).await;
+    assert!(ready["auth"]["authenticator_types"].is_array(), "AuthenticationStore.hasTOTPEnabled reads it");
 }
 
 #[tokio::test]
