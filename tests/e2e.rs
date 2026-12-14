@@ -1001,6 +1001,55 @@ async fn web_client_request_shapes() {
     let (st, v) = s.get("/users/@me/applications/521842831262875670/entitlements?exclude_consumed=true", &a).await;
     assert_eq!((st, v), (StatusCode::OK, json!([])));
 
+    // The Nitro settings page looks Nitro's plans up by id and crashes ("Plan not found")
+    // without them; every purchase type needs a price.
+    let (_, plans) = s.get("/store/published-listings/skus/521847234246082599/subscription-plans?revenue_surface=0", &a).await;
+    let monthly = plans.as_array().unwrap().iter().find(|p| p["id"] == "511651880837840896").expect("Nitro Monthly");
+    assert_eq!((monthly["interval"].clone(), monthly["interval_count"].clone()), (json!(1), json!(1)));
+    assert_eq!(monthly["prices"]["0"]["country_prices"]["prices"][0]["currency"], "usd");
+    assert!(monthly["prices"]["0"]["payment_source_prices"].is_object());
+    let (_, none) = s.get("/store/published-listings/skus/123/subscription-plans", &a).await;
+    assert_eq!(none, json!([]));
+    let (_, offer) = s.post("/users/@me/billing/user-offer", &a, json!({"allow_triggers": true})).await;
+    assert_eq!((offer["user_trial_offer"].clone(), offer["user_discount_offer"].clone()), (Value::Null, Value::Null));
+    let (_, seq) = s.get("/collectibles-collection-sequenced-offers", &a).await;
+    assert_eq!(seq["promotions"], json!([]));
+
+    // Profile badges, telemetry and the empty lists the client fetches in the background.
+    let (_, b) = s.get(&format!("/users/{a_id}/badges/17?with_progress=false"), &a).await;
+    assert_eq!((b["badge_id"].clone(), b["owned"].clone()), (json!(17), json!(false)));
+    let (st, _) = s.req(reqwest::Method::POST, "/users/@me/badges/17/acknowledge", Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.post("/beaker", &a, json!({"events": []})).await;
+    assert_eq!(st, 204);
+    for (path, want) in [
+        ("/soundboard-sounds/catalog", json!({"default_sounds": [], "premium_sounds": []})),
+        ("/users/@me/gift-intent-dismissals", json!({"dismissals": []})),
+        ("/users/@me/program-rewards", json!({"rewards": []})),
+        ("/users/@me/virtual-currency/total-redeemed", json!({"total_redeemed": 0})),
+        ("/users/@me/scheduled-messages", json!([])),
+        ("/emoji-packs", json!([])),
+    ] {
+        let (st, v) = s.get(path, &a).await;
+        assert_eq!((st, v), (StatusCode::OK, want), "{path}");
+    }
+    let (gid, _) = s.guild(&a).await;
+    let (_, top) = s.get(&format!("/guilds/{gid}/top-soundboard-sounds"), &a).await;
+    assert_eq!(top, json!({"items": []}));
+
+    // Saved messages: the web client reads reminders and bookmark ids at start-up and
+    // pages through bookmarks separately.
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/users/@me/saved-messages/{ch}/{mid}"), Some(&a), None).await;
+    assert_eq!(st, 200);
+    let (_, v) = s.get("/users/@me/saved-messages?bookmark_ids=true", &a).await;
+    assert_eq!((v["reminders"].clone(), v["bookmark_ids"].clone()), (json!([]), json!([mid])));
+    let (_, v) = s.get("/users/@me/saved-messages/bookmarks?limit=25", &a).await;
+    assert_eq!((v["results"][0]["save_data"]["message_id"].clone(), v["has_more"].clone()), (json!(mid), json!(false)));
+    let due = "2030-01-01T00:00:00+00:00";
+    s.req(reqwest::Method::PUT, &format!("/users/@me/saved-messages/{ch}/{mid}"), Some(&a), Some(json!({"due_at": due}))).await;
+    let (_, v) = s.get("/users/@me/saved-messages?bookmark_ids=true", &a).await;
+    assert_eq!((v["reminders"].as_array().unwrap().len(), v["bookmark_ids"].clone()), (1, json!([])));
+
     let mut ga = Gw::connect(&s, "v=9&encoding=json&compress=zlib-stream").await;
     let ready = ga.identify(&a, MODERN_CAPS).await;
     assert!(ready["auth"]["authenticator_types"].is_array(), "AuthenticationStore.hasTOTPEnabled reads it");
@@ -2122,6 +2171,10 @@ async fn voice_token_dies_with_the_voice_state() {
     let mut ga = Gw::connect(&s, "v=9&encoding=json").await;
     let ra = ga.identify(&a, MODERN_CAPS).await;
     let sa = ra["session_id"].as_str().unwrap().to_string();
+    voice_join(&mut ga, &aid, &gid, Some(&vch)).await;
+    // The web client's Disconnect button sends no guild id at all; that leaves too.
+    let (left, _) = voice_join(&mut ga, &aid, "", None).await;
+    assert_eq!(left["channel_id"], Value::Null);
     let (_, server_a) = voice_join(&mut ga, &aid, &gid, Some(&vch)).await;
     let token = server_a.unwrap()["token"].clone();
     // Leaving (or being kicked) removes the voice state; the token is still unexpired.

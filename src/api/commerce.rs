@@ -42,6 +42,68 @@ fn safety_unavailable() -> Response {
     ApiError::coded(StatusCode::BAD_REQUEST, 0, "Account appeals are not available on this server").into_response()
 }
 
+/// Discord's own Nitro and server boost plans, by the SKU they belong to: (plan id,
+/// name, interval, interval count). The official clients look these up by id while
+/// drawing the Nitro and boost settings pages and stop with "Plan not found" when one
+/// is missing, so the plans are listed even though nothing can be bought here.
+const PREMIUM_PLANS: &[(&str, &[(&str, &str, u8, u8)])] = &[
+    // Nitro Basic
+    ("978380684370378762", &[("978380692553465866", "Nitro Basic Monthly", 1, 1), ("1024422698568122368", "Nitro Basic Yearly", 2, 1)]),
+    // Nitro Classic
+    ("521846918637420545", &[("511651871736201216", "Nitro Classic Monthly", 1, 1), ("511651876987469824", "Nitro Classic Yearly", 2, 1)]),
+    // Nitro
+    (
+        "521847234246082599",
+        &[
+            ("511651880837840896", "Nitro Monthly", 1, 1),
+            ("511651885459963904", "Nitro Yearly", 2, 1),
+            ("642251038925127690", "Nitro 3 Month", 1, 3),
+            ("944037208325619722", "Nitro 6 Month", 1, 6),
+            ("1432523012455792640", "Nitro Squad Monthly", 1, 1),
+        ],
+    ),
+    // Legacy Nitro
+    ("521842865731534868", &[("511651856145973248", "Nitro Monthly (Legacy)", 1, 1), ("511651860671627264", "Nitro Yearly (Legacy)", 2, 1)]),
+    // Server boost
+    (
+        "590663762298667008",
+        &[
+            ("590665532894740483", "Server Boost Monthly", 1, 1),
+            ("590665538238152709", "Server Boost Yearly", 2, 1),
+            ("944037355453415424", "Server Boost 3 Month", 1, 3),
+            ("944037391444738048", "Server Boost 6 Month", 1, 6),
+        ],
+    ),
+];
+
+/// The plans of one SKU as `subscription-plans` returns them. Prices are zero in every
+/// purchase type (default, gift, sale, upgrade and mobile ones), since no plan is sold.
+fn sku_plans(sku: &str) -> Vec<Value> {
+    let Some((_, plans)) = PREMIUM_PLANS.iter().find(|(s, _)| *s == sku) else { return Vec::new() };
+    let price = json!({
+        "country_prices": {"country_code": "US", "prices": [{"currency": "usd", "amount": 0, "exponent": 2}]},
+        "payment_source_prices": {},
+    });
+    let prices: serde_json::Map<String, Value> = (0..=8).map(|t: u8| (t.to_string(), price.clone())).collect();
+    plans
+        .iter()
+        .map(|(id, name, interval, count)| {
+            json!({
+                "id": id,
+                "name": name,
+                "sku_id": sku,
+                "interval": interval,
+                "interval_count": count,
+                "tax_inclusive": true,
+                "currency": "usd",
+                "price": 0,
+                "price_tier": null,
+                "prices": prices,
+            })
+        })
+        .collect()
+}
+
 pub fn routes() -> Router<State> {
     Router::new()
         .route("/billing/popup-bridge/{type}", post(|Auth(_me): Auth| async move { unavailable().await }))
@@ -58,7 +120,10 @@ pub fn routes() -> Router<State> {
         .route("/users/@me/billing/payment-sources/{payment_source_id}", get(|Auth(_me): Auth| async move { not_found(0, "404: Not Found") }).patch(|Auth(_me): Auth| async move { unavailable().await }).delete(|Auth(_me): Auth| async move { not_found(0, "404: Not Found") }))
         .route("/users/@me/billing/paypal/billing-agreement-tokens", post(|Auth(_me): Auth| async move { unavailable().await }))
         .route("/users/@me/billing/stripe/setup-intents", post(|Auth(_me): Auth| async move { unavailable().await }))
-        .route("/users/@me/billing/user-offer", post(|Auth(_me): Auth| async move { unavailable().await }))
+        // The client asks here which Nitro trial or discount it may offer; there is none.
+        .route("/users/@me/billing/user-offer", post(|Auth(_me): Auth| async move { Json(json!({"user_trial_offer": null, "user_discount_offer": null, "available_nudge": null, "should_trigger_offer": false, "offer_created": false})) }))
+        // The Shop's timed collection offers: one window that ended long ago, with nothing in it.
+        .route("/collectibles-collection-sequenced-offers", get(|Auth(_me): Auth| async move { Json(json!({"collection_id": "0", "starts_at": "2015-05-13T00:00:00+00:00", "ends_at": "2015-05-13T00:00:00+00:00", "promotions": [], "help_center_article_id": null})) }))
         .route("/users/@me/billing/user-offer/redeem", post(|Auth(_me): Auth| async move { unavailable().await }))
         .route("/billing/verify-purchase-request", post(|Auth(_me): Auth| async move { unavailable().await }))
         .route("/store/email/resend-payment-verification", post(|Auth(_me): Auth| async move { unavailable().await }))
@@ -100,7 +165,7 @@ pub fn routes() -> Router<State> {
         .route("/store/published-listings/skus", get(||  async move { Json(json!([])) }))
         .route("/store/published-listings/skus/subscription-plans", get(|Auth(_me): Auth| async move { Json(json!([])) }))
         .route("/store/published-listings/skus/{sku_id}", get(|Auth(_me): Auth| async move { not_found(10028, "Unknown Store Listing") }))
-        .route("/store/published-listings/skus/{sku_id}/subscription-plans", get(|Auth(_me): Auth| async move { Json(json!([])) }))
+        .route("/store/published-listings/skus/{sku_id}/subscription-plans", get(|Auth(_me): Auth, Path(sku): Path<String>| async move { Json(Value::Array(sku_plans(&sku))) }))
         // Discord's API docs: a SKU's subscriptions. No SKU exists here.
         .route("/skus/{sku_id}/subscriptions", get(|Auth(_me): Auth| async move { not_found(10027, "Unknown SKU") }))
         .route("/skus/{sku_id}/subscriptions/{subscription_id}", get(|Auth(_me): Auth| async move { not_found(10027, "Unknown SKU") }))

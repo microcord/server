@@ -1,8 +1,10 @@
 //! Every role on one port: requests under `/api` and `/.well-known` go to the API, WebSocket
 //! upgrades to the gateway or the voice server, everything else to the CDN.
 //!
-//! Gateway and voice both connect to `/`; the query tells them apart. Gateway
-//! URLs carry `encoding=`/`compress=` or `v=9` and up, voice URLs `v=4` to `v=8`.
+//! Gateway and voice both connect to `/`; the path or query tells them apart. A path
+//! under `/voice` is always voice. Gateway URLs carry `encoding=` or `compress=`. Voice
+//! URLs carry only `v=`: `v=4` to `v=8` from older clients and `v=9` or `v=10` from the
+//! current web client, so a bare `?v=N` goes to voice when this process runs it.
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -30,14 +32,17 @@ fn pick(req: &Request<Body>, api: &Router, gateway: Option<&Router>, cdn: Option
     }
     let upgrade = req.headers().get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if upgrade {
-        return if is_gateway(req.uri().query().unwrap_or("")) { gateway.cloned() } else { voice.cloned() };
+        if path == "/voice" || path.starts_with("/voice/") {
+            return voice.cloned();
+        }
+        return if is_gateway(req.uri().query().unwrap_or(""), voice.is_some()) { gateway.cloned() } else { voice.cloned() };
     }
     cdn.cloned().or_else(|| Some(api.clone()))
 }
 
-fn is_gateway(query: &str) -> bool {
+fn is_gateway(query: &str, has_voice: bool) -> bool {
     let mut v = None;
-    for pair in query.split('&') {
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, val) = pair.split_once('=').unwrap_or((pair, ""));
         match k {
             "encoding" | "compress" => return true,
@@ -45,18 +50,28 @@ fn is_gateway(query: &str) -> bool {
             _ => {}
         }
     }
-    !matches!(v, Some(4..=8))
+    match v {
+        Some(4..=8) => false,
+        // The web client opens voice with `?v=9` or `?v=10` and nothing else.
+        Some(_) => !has_voice,
+        None => true,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn tells_gateway_from_voice() {
-        assert!(super::is_gateway("encoding=json&v=9&compress=zlib-stream"));
-        assert!(super::is_gateway("v=10"));
-        assert!(super::is_gateway(""));
-        assert!(!super::is_gateway("v=8"));
-        assert!(!super::is_gateway("v=4"));
+        assert!(super::is_gateway("encoding=json&v=9&compress=zlib-stream", true));
+        assert!(super::is_gateway("v=10&encoding=json", true));
+        assert!(super::is_gateway("", true));
+        assert!(!super::is_gateway("v=8", true));
+        assert!(!super::is_gateway("v=4", true));
+        // The web client's voice socket: `wss://endpoint/?v=9`.
+        assert!(!super::is_gateway("v=9", true));
+        assert!(!super::is_gateway("v=10", true));
+        // Without a voice role a bare version can only mean the gateway.
+        assert!(super::is_gateway("v=10", false));
     }
 
     #[tokio::test]

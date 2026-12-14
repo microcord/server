@@ -3,7 +3,7 @@
 //! an answer, and a few gateway requests. Notification settings are in
 //! `notification_settings.rs`, guild settings pages in `guild_pages.rs`.
 
-use axum::extract::{Path, State as AxState};
+use axum::extract::{Path, Query, State as AxState};
 use axum::response::Response;
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
@@ -31,6 +31,7 @@ pub fn routes() -> Router<State> {
         .route("/users/@me/dms/{user_id}", get(dm_with))
         // Saved messages.
         .route("/users/@me/saved-messages", get(list_saved))
+        .route("/users/@me/saved-messages/bookmarks", get(list_bookmarks))
         .route("/users/@me/saved-messages/{channel_id}/{message_id}", put(save).delete(unsave))
         // Account pages that only need an answer.
         .route("/users/@me/consent", get(consent).post(accepted))
@@ -212,7 +213,16 @@ async fn dm_with(AxState(state): AxState<State>, Auth(me): Auth, Path(uid): Path
 
 /// One saved message the way Discord sends it: `save_data` plus the message,
 /// which is null when the caller can no longer see it.
-async fn saved_json(state: &State, me: i64, cid: i64, mid: i64, at: chrono::DateTime<chrono::Utc>) -> ApiResult<Value> {
+type SavedRow = (i64, i64, chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>);
+
+async fn saved_json(
+    state: &State,
+    me: i64,
+    cid: i64,
+    mid: i64,
+    at: chrono::DateTime<chrono::Utc>,
+    due_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> ApiResult<Value> {
     let (ch, msg) = match channel_access(state, &cid.to_string(), me).await {
         Ok(a) => {
             let msg = match state.messages.get(cid, mid).await? {
@@ -240,38 +250,116 @@ async fn saved_json(state: &State, me: i64, cid: i64, mid: i64, at: chrono::Date
             "channel_summary": channel_summary,
             "message_summary": message_summary,
             "notes": "",
-            "due_at": null,
+            "due_at": due_at.map(|d| d.to_rfc3339()),
         },
         "message": msg,
     }))
 }
 
-async fn list_saved(AxState(state): AxState<State>, Auth(me): Auth) -> ApiResult<Json<Value>> {
-    let rows: Vec<(i64, i64, chrono::DateTime<chrono::Utc>)> =
-        sqlx::query_as("SELECT channel_id, message_id, saved_at FROM saved_messages WHERE user_id = $1 ORDER BY saved_at DESC LIMIT 200").bind(me.id).fetch_all(&state.db).await?;
-    let mut out = vec![];
-    for (cid, mid, at) in rows {
-        out.push(saved_json(&state, me.id, cid, mid, at).await?);
+async fn saved_rows_json(state: &State, me: i64, rows: Vec<SavedRow>) -> ApiResult<Vec<Value>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for (cid, mid, at, due) in rows {
+        out.push(saved_json(state, me, cid, mid, at, due).await?);
     }
-    // `results` is what the client reads; `saved_messages` stays for anything built on the docs.
-    Ok(Json(json!({"saved_messages": out, "results": out})))
+    Ok(out)
 }
 
-/// Saves a message and answers the saved message, which SAVED_MESSAGE_CREATE also carries.
-async fn save(AxState(state): AxState<State>, Auth(me): Auth, Path((cid, mid)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+#[derive(Deserialize, Default)]
+struct SavedQuery {
+    #[serde(default, deserialize_with = "crate::qbool::opt")]
+    bookmark_ids: Option<bool>,
+}
+
+/// Every saved message. The web client asks with `bookmark_ids=true` and reads
+/// `reminders` (saved messages with a due time) and `bookmark_ids` (message IDs of the
+/// rest, whose messages it pages in from `/saved-messages/bookmarks`). `results` and
+/// `saved_messages` keep the older shape for clients that read every saved message.
+async fn list_saved(AxState(state): AxState<State>, Auth(me): Auth, Query(q): Query<SavedQuery>) -> ApiResult<Json<Value>> {
+    let rows: Vec<SavedRow> = sqlx::query_as(
+        "SELECT channel_id, message_id, saved_at, due_at FROM saved_messages WHERE user_id = $1 ORDER BY saved_at DESC LIMIT 200",
+    )
+    .bind(me.id)
+    .fetch_all(&state.db)
+    .await?;
+    if q.bookmark_ids == Some(true) {
+        let bookmark_ids: Vec<String> = rows.iter().filter(|r| r.3.is_none()).map(|r| r.1.to_string()).collect();
+        let reminders = saved_rows_json(&state, me.id, rows.into_iter().filter(|r| r.3.is_some()).collect()).await?;
+        return Ok(Json(json!({"reminders": reminders, "bookmark_ids": bookmark_ids})));
+    }
+    let out = saved_rows_json(&state, me.id, rows).await?;
+    let reminders: Vec<Value> = out.iter().filter(|v| !v["save_data"]["due_at"].is_null()).cloned().collect();
+    let bookmark_ids: Vec<Value> = out.iter().filter(|v| v["save_data"]["due_at"].is_null()).map(|v| v["save_data"]["message_id"].clone()).collect();
+    Ok(Json(json!({"saved_messages": out, "results": out, "reminders": reminders, "bookmark_ids": bookmark_ids})))
+}
+
+#[derive(Deserialize, Default)]
+struct BookmarksQuery {
+    before: Option<String>,
+    limit: Option<i64>,
+}
+
+/// Bookmarks (saved messages without a due time), newest first, paged by `saved_at`.
+async fn list_bookmarks(AxState(state): AxState<State>, Auth(me): Auth, Query(q): Query<BookmarksQuery>) -> ApiResult<Json<Value>> {
+    let limit = q.limit.unwrap_or(25).clamp(1, 100);
+    let before = match q.before.as_deref().filter(|b| !b.is_empty()) {
+        Some(b) => Some(
+            chrono::DateTime::parse_from_rfc3339(b)
+                .map_err(|_| ApiError::field("before", "DATE_TIME_TYPE_INVALID", "Could not interpret \"before\" as a date."))?
+                .with_timezone(&chrono::Utc),
+        ),
+        None => None,
+    };
+    let mut rows: Vec<SavedRow> = sqlx::query_as(
+        "SELECT channel_id, message_id, saved_at, due_at FROM saved_messages \
+         WHERE user_id = $1 AND due_at IS NULL AND ($2::timestamptz IS NULL OR saved_at < $2) \
+         ORDER BY saved_at DESC LIMIT $3",
+    )
+    .bind(me.id)
+    .bind(before)
+    .bind(limit + 1)
+    .fetch_all(&state.db)
+    .await?;
+    let has_more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let results = saved_rows_json(&state, me.id, rows).await?;
+    Ok(Json(json!({"results": results, "has_more": has_more})))
+}
+
+#[derive(Deserialize, Default)]
+struct SaveBody {
+    due_at: Option<String>,
+}
+
+/// Saves a message (a reminder when `due_at` is given, a bookmark otherwise) and answers
+/// the saved message, which SAVED_MESSAGE_CREATE also carries.
+async fn save(
+    AxState(state): AxState<State>,
+    Auth(me): Auth,
+    Path((cid, mid)): Path<(String, String)>,
+    body: Option<Json<SaveBody>>,
+) -> ApiResult<Json<Value>> {
     let a = channel_access(&state, &cid, me.id).await?;
     let mid = parse_id("message_id", &mid)?;
     state.messages.get(a.ch.id, mid).await?.ok_or_else(ApiError::unknown_message)?;
+    let due_at = match body.and_then(|b| b.0.due_at).filter(|d| !d.is_empty()) {
+        Some(d) => Some(
+            chrono::DateTime::parse_from_rfc3339(&d)
+                .map_err(|_| ApiError::field("due_at", "DATE_TIME_TYPE_INVALID", "Could not interpret \"due_at\" as a date."))?
+                .with_timezone(&chrono::Utc),
+        ),
+        None => None,
+    };
     let at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
-        "INSERT INTO saved_messages (user_id, channel_id, message_id) VALUES ($1, $2, $3) \
-         ON CONFLICT (user_id, message_id) DO UPDATE SET channel_id = EXCLUDED.channel_id RETURNING saved_at",
+        "INSERT INTO saved_messages (user_id, channel_id, message_id, due_at) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (user_id, message_id) DO UPDATE SET channel_id = EXCLUDED.channel_id, due_at = EXCLUDED.due_at RETURNING saved_at",
     )
     .bind(me.id)
     .bind(a.ch.id)
     .bind(mid)
+    .bind(due_at)
     .fetch_one(&state.db)
     .await?;
-    let v = saved_json(&state, me.id, a.ch.id, mid, at).await?;
+    let v = saved_json(&state, me.id, a.ch.id, mid, at, due_at).await?;
     state.dispatch_user(me.id, "SAVED_MESSAGE_CREATE", v.clone());
     Ok(Json(v))
 }

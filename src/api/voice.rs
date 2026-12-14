@@ -194,6 +194,11 @@ fn id_of(v: &Value) -> Option<i64> {
 /// Refusals are silent, as on Discord: the client just doesn't get the updates.
 pub async fn gateway_update(state: &State, user_id: i64, session_id: &str, d: &Value) -> ApiResult<()> {
     let Some(guild_id) = d.get("guild_id").and_then(id_of) else {
+        // No guild: a DM call, or (with no channel either) "disconnect from voice",
+        // which is what the web client's Disconnect button sends. Either way this
+        // session leaves the guild voice channel it is in, as a user is in one voice
+        // channel at a time.
+        leave_guilds(state, user_id, session_id).await?;
         return super::calls::gateway_update(state, user_id, session_id, d).await;
     };
     let old = row(state, guild_id, user_id).await?;
@@ -247,6 +252,23 @@ pub async fn gateway_update(state: &State, user_id: i64, session_id: &str, d: &V
     let new_session = old.as_ref().map(|o| o.session_id.as_str()) != Some(session_id);
     if moving || new_session {
         server_update(state, user_id, guild_id, channel_id, session_id);
+    }
+    Ok(())
+}
+
+/// Takes the user out of every guild voice channel this session joined.
+async fn leave_guilds(state: &State, user_id: i64, session_id: &str) -> ApiResult<()> {
+    let rows: Vec<VoiceRow> = sqlx::query_as(&format!("{SELECT} WHERE v.user_id = $1 AND v.session_id = $2")).bind(user_id).bind(session_id).fetch_all(&state.db).await?;
+    for r in rows {
+        let gone = sqlx::query("DELETE FROM voice_states WHERE guild_id = $1 AND user_id = $2 AND session_id = $3")
+            .bind(r.guild_id)
+            .bind(user_id)
+            .bind(session_id)
+            .execute(&state.db)
+            .await?;
+        if gone.rows_affected() > 0 {
+            announce_left(state, &r).await?;
+        }
     }
     Ok(())
 }

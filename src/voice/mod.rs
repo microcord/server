@@ -381,8 +381,10 @@ struct ConnectQuery {
 
 /// Largest voice gateway message a client may send.
 const MAX_PAYLOAD: usize = 64 * 1024;
-/// How long a connection may go without identifying or resuming.
-const IDENTIFY_DEADLINE: Duration = Duration::from_secs(10);
+/// How long a connection may go without identifying or resuming. The web client
+/// heartbeats but holds its Identify until its media code has loaded, which can take
+/// well over ten seconds on a slow machine, so this matches the main gateway's 30.
+const IDENTIFY_DEADLINE: Duration = Duration::from_secs(30);
 /// Messages a client may send per minute; well above what clients need.
 const MESSAGES_PER_MINUTE: u32 = 600;
 /// A send to a client that stops reading gives up after this long.

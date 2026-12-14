@@ -21,6 +21,9 @@ use crate::state::State;
 pub fn routes() -> Router<State> {
     Router::new()
         .route("/soundboard-default-sounds", get(default_sounds))
+        // The web client's sound picker reads Discord's built-in sounds from here.
+        .route("/soundboard-sounds/catalog", get(|Auth(_me): Auth| async { Json(json!({"default_sounds": [], "premium_sounds": []})) }))
+        .route("/guilds/{guild_id}/top-soundboard-sounds", get(top_sounds))
         .route("/guilds/{guild_id}/soundboard-sounds", get(list).post(create))
         .route("/guilds/{guild_id}/soundboard-sounds/{sound_id}", get(get_one).patch(modify).delete(remove))
         .route("/channels/{channel_id}/send-soundboard-sound", post(send))
@@ -56,6 +59,12 @@ pub async fn guild_sounds_json(state: &State, guild_id: i64) -> ApiResult<Vec<Va
 /// This server ships no built-in sounds; clients show only the guilds' own.
 async fn default_sounds() -> Json<Value> {
     Json(json!([]))
+}
+
+/// The guild's most played sounds. This server keeps no play counts, so the list is empty.
+async fn top_sounds(AxState(state): AxState<State>, Auth(me): Auth, Path(gid): Path<String>) -> ApiResult<Json<Value>> {
+    guild_access(&state, &gid, me.id).await?;
+    Ok(Json(json!({"items": []})))
 }
 
 async fn with_users(state: &State, rows: &[Row], show: bool) -> ApiResult<Vec<Value>> {
