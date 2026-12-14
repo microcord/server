@@ -5,6 +5,7 @@
 //! under `/voice` is always voice. Gateway URLs carry `encoding=` or `compress=`. Voice
 //! URLs carry only `v=`: `v=4` to `v=8` from older clients and `v=9` or `v=10` from the
 //! current web client, so a bare `?v=N` goes to voice when this process runs it.
+//! `/remote-auth` (QR login) always goes to the gateway.
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -34,6 +35,10 @@ fn pick(req: &Request<Body>, api: &Router, gateway: Option<&Router>, cdn: Option
     if upgrade {
         if path == "/voice" || path.starts_with("/voice/") {
             return voice.cloned();
+        }
+        // The QR login socket lives on the gateway and connects with `?v=2`.
+        if path == "/remote-auth" || path.starts_with("/remote-auth/") {
+            return gateway.cloned();
         }
         return if is_gateway(req.uri().query().unwrap_or(""), voice.is_some()) { gateway.cloned() } else { voice.cloned() };
     }
@@ -89,6 +94,24 @@ mod tests {
             let res = app.clone().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
             let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
             assert_eq!(body, want, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn qr_login_socket_goes_to_the_gateway_not_voice() {
+        use axum::body::Body;
+        use axum::extract::Request;
+        use axum::routing::get;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let named = |n: &'static str| Router::new().fallback(get(move || async move { n }));
+        let app = super::router(named("api"), Some(named("gateway")), Some(named("cdn")), Some(named("voice")));
+        for (uri, want) in [("/remote-auth/?v=2", "gateway"), ("/remote-auth?v=2", "gateway"), ("/?v=9", "voice"), ("/?encoding=json&v=9", "gateway")] {
+            let req = Request::get(uri).header("upgrade", "websocket").body(Body::empty()).unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            assert_eq!(body, want, "{uri}");
         }
     }
 }

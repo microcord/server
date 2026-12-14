@@ -36,6 +36,7 @@ max_large_threshold = 250              # largest large_threshold a client may as
 full_member_request_secs = 30           # opcode 8 for a whole guild: once per this per session, else RATE_LIMITED
 reaction_debounce_ms = 1000             # clients with DEBOUNCE_MESSAGE_REACTIONS get others' reactions batched this long
 remote_auth_origins = []                # page origins allowed to open the QR login socket at /remote-auth; empty = the api and gateway origins
+                                        # running the official web client on discord.com through a userscript? add "https://discord.com"
 max_payload_bytes = 65536               # largest message a client may send
 messages_per_minute = 120              # per connection, heartbeats included; more closes it with 4008
 identifies_per_minute = 12             # per user, across all connections

@@ -162,6 +162,8 @@ pub struct RaQuery {
 
 pub async fn upgrade(AxState(state): AxState<State>, axum::extract::Query(q): axum::extract::Query<RaQuery>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
     if !origin_ok(&state, &headers) {
+        let origin = headers.get("origin").and_then(|v| v.to_str().ok()).unwrap_or_default();
+        tracing::warn!(origin, "refused the QR login socket from this page origin; add it to gateway.remote_auth_origins to allow it");
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
     ws.max_message_size(64 * 1024).max_frame_size(64 * 1024).on_upgrade(move |socket| session(state, socket, q.v))
