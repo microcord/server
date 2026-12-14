@@ -139,18 +139,24 @@ async fn patch_channel(
         if a.ch.kind != channel_type::GROUP_DM {
             return Err(ApiError::coded(StatusCode::BAD_REQUEST, 50024, "Cannot execute action on this channel type"));
         }
+        let mut notices = vec![];
         if let Some(n) = &b.name {
             let n = n.trim();
             let n = if n.is_empty() { None } else { Some(n.chars().take(100).collect::<String>()) };
-            sqlx::query("UPDATE channels SET name = $2 WHERE id = $1").bind(cid).bind(n).execute(&state.db).await?;
+            if n != a.ch.name {
+                sqlx::query("UPDATE channels SET name = $2 WHERE id = $1").bind(cid).bind(&n).execute(&state.db).await?;
+                notices.push((4, n.unwrap_or_default()));
+            }
         }
         match &b_icon {
             Some(Value::Null) => {
                 sqlx::query("UPDATE channels SET icon = NULL WHERE id = $1").bind(cid).execute(&state.db).await?;
+                notices.push((5, String::new()));
             }
             Some(Value::String(uri)) => {
                 let hash = crate::storage::store_image(&state, "icon", &format!("channel-icons/{cid}"), Some(uri)).await?;
                 sqlx::query("UPDATE channels SET icon = $2 WHERE id = $1").bind(cid).bind(hash).execute(&state.db).await?;
+                notices.push((5, String::new()));
             }
             _ => {}
         }
@@ -158,6 +164,9 @@ async fn patch_channel(
         let users = crate::db::users(&state.db, &a.recipients).await?;
         for r in &a.recipients {
             state.dispatch_user(*r, "CHANNEL_UPDATE", super::users::private_channel_json(&a.ch, &a.recipients, &users, *r));
+        }
+        for (kind, content) in notices {
+            group_notice(&state, cid, &a.recipients, me.id, kind, content, vec![]).await?;
         }
         return Ok(Json(super::users::private_channel_json(&a.ch, &a.recipients, &users, me.id)));
     }
@@ -236,8 +245,15 @@ async fn patch_channel(
     Ok(Json(v))
 }
 
+#[derive(Deserialize, Default)]
+struct LeaveQuery {
+    #[serde(default, deserialize_with = "crate::qbool::opt")]
+    silent: Option<bool>,
+}
+
 async fn delete_channel(AxState(state): AxState<State>, Auth(me): Auth,
-    AuditReason(reason): AuditReason, Path(channel_id): Path<String>) -> ApiResult<Json<Value>> {
+    AuditReason(reason): AuditReason, Path(channel_id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<LeaveQuery>) -> ApiResult<Json<Value>> {
     let a = channel_access(&state, &channel_id, me.id).await?;
     if channel_type::is_thread(a.ch.kind) {
         return super::threads::delete(&state, me.id, &a, reason.as_deref()).await;
@@ -256,7 +272,7 @@ async fn delete_channel(AxState(state): AxState<State>, Auth(me): Auth,
             super::audit::log(&state, gid, me.id, 12, Some(a.ch.id), reason.as_deref(), json!([{"key": "name", "old_value": a.ch.name}])).await;
         }
         None if a.ch.kind == channel_type::GROUP_DM => {
-            leave_group(&state, &a, me.id).await?;
+            leave_group(&state, &a, me.id, me.id, q.silent.unwrap_or(false)).await?;
         }
         None => {
             // Closing a DM only hides it for the caller.
@@ -266,7 +282,42 @@ async fn delete_channel(AxState(state): AxState<State>, Auth(me): Auth,
     Ok(Json(v))
 }
 
-pub(super) async fn leave_group(state: &State, a: &Access, user_id: i64) -> ApiResult<()> {
+/// A group DM's system message (recipient added or removed, name or icon changed), sent to
+/// `to`, as Discord shows them in the conversation.
+async fn group_notice(state: &State, channel_id: i64, to: &[i64], author: i64, kind: i16, content: String, mentions: Vec<i64>) -> ApiResult<()> {
+    let id = state.next_id();
+    let row = state
+        .messages
+        .insert(crate::store::NewMessage {
+            id,
+            channel_id,
+            guild_id: None,
+            author_id: author,
+            content,
+            tts: false,
+            mention_everyone: false,
+            mentions,
+            mention_roles: vec![],
+            kind,
+            flags: 0,
+            nonce: None,
+            embeds: json!([]),
+            attachments: json!([]),
+            sticker_items: json!([]),
+            message_reference: None,
+            webhook_id: None,
+            author_override: None,
+        })
+        .await?;
+    sqlx::query("UPDATE channels SET last_message_id = $2 WHERE id = $1").bind(channel_id).bind(id).execute(&state.db).await?;
+    let mut v = crate::views::messages_json(state, std::slice::from_ref(&row)).await?.remove(0);
+    v["channel_type"] = json!(channel_type::GROUP_DM);
+    state.dispatch(Target::Users(to.to_vec()), "MESSAGE_CREATE", v);
+    Ok(())
+}
+
+/// `actor` removed `user_id` (or left, when they're the same). `silent` skips the notice.
+pub(super) async fn leave_group(state: &State, a: &Access, user_id: i64, actor: i64, silent: bool) -> ApiResult<()> {
     super::calls::recipient_removed(state, a.ch.id, user_id).await?;
     sqlx::query("DELETE FROM channel_recipients WHERE channel_id = $1 AND user_id = $2").bind(a.ch.id).bind(user_id).execute(&state.db).await?;
     let remaining: Vec<i64> = a.recipients.iter().copied().filter(|r| *r != user_id).collect();
@@ -281,7 +332,10 @@ pub(super) async fn leave_group(state: &State, a: &Access, user_id: i64) -> ApiR
         sqlx::query("UPDATE channels SET owner_id = $2 WHERE id = $1").bind(a.ch.id).bind(remaining[0]).execute(&state.db).await?;
     }
     let user = users.get(&user_id).map(|u| u.public_json()).unwrap_or_else(|| deleted_user_json(user_id));
-    state.dispatch(Target::Users(remaining), "CHANNEL_RECIPIENT_REMOVE", json!({"channel_id": a.ch.id.to_string(), "user": user}));
+    state.dispatch(Target::Users(remaining.clone()), "CHANNEL_RECIPIENT_REMOVE", json!({"channel_id": a.ch.id.to_string(), "user": user}));
+    if !silent {
+        group_notice(state, a.ch.id, &remaining, actor, 2, String::new(), vec![user_id]).await?;
+    }
     Ok(())
 }
 
@@ -321,6 +375,7 @@ async fn add_recipient(
         json!({"channel_id": a.ch.id.to_string(), "user": user.public_json()}),
     );
     state.dispatch_user(uid, "CHANNEL_CREATE", super::users::private_channel_json(&a.ch, &all, &users, uid));
+    group_notice(&state, a.ch.id, &all, me.id, 1, String::new(), vec![uid]).await?;
     Ok(no_content())
 }
 
@@ -340,7 +395,7 @@ async fn remove_recipient(
     if !a.recipients.contains(&uid) {
         return Err(ApiError::unknown_user());
     }
-    leave_group(&state, &a, uid).await?;
+    leave_group(&state, &a, uid, me.id, false).await?;
     Ok(no_content())
 }
 

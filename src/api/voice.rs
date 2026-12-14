@@ -265,6 +265,8 @@ pub async fn clear_after_restart(state: &State) -> ApiResult<()> {
     }
     sqlx::query("UPDATE call_messages SET ended_at = now() WHERE ended_at IS NULL AND message_id IN (SELECT message_id FROM calls)").execute(&mut *tx).await?;
     sqlx::query("DELETE FROM calls").execute(&mut *tx).await?;
+    // The channels are empty now, so their session timers stop too.
+    sqlx::query("UPDATE channels SET voice_started_at = NULL WHERE voice_started_at IS NOT NULL").execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }

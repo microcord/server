@@ -3708,6 +3708,8 @@ async fn thread_list_sync() {
     let sid = secret["id"].as_str().unwrap().to_string();
     let (_, open_t) = s.post(&format!("/channels/{general}/threads"), &a, json!({"name": "open talk", "type": 11})).await;
     let (_, hidden_t) = s.post(&format!("/channels/{sid}/threads"), &a, json!({"name": "staff talk", "type": 11})).await;
+    let open_id = open_t["id"].as_str().unwrap();
+    let (_, latest) = s.post(&format!("/channels/{open_id}/messages"), &a, json!({"content": "latest in thread"})).await;
 
     let mut gb = Gw::connect(&s, "v=9").await;
     gb.identify(&b, MODERN_CAPS).await;
@@ -3718,6 +3720,9 @@ async fn thread_list_sync() {
     let ids: Vec<&str> = sync["threads"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
     assert_eq!(ids, vec![open_t["id"].as_str().unwrap()], "{sync}");
     assert!(sync.get("channel_ids").is_none());
+    // With each thread's latest message, which the client shows under the starter message.
+    let recent = sync["most_recent_messages"].as_array().unwrap();
+    assert_eq!((recent.len(), recent[0]["id"].clone(), recent[0]["channel_id"].clone()), (1, latest["id"].clone(), json!(open_id)), "{sync}");
 
     // A message in the hidden channel doesn't reach Bob; then he's let in and gets its threads.
     s.post(&format!("/channels/{sid}/messages"), &a, json!({"content": "plans"})).await;
@@ -7636,6 +7641,30 @@ async fn adding_to_a_dm_makes_a_group() {
     let mut want = vec![b_id.as_str(), c_id.as_str()];
     want.sort();
     assert_eq!(got, want);
+
+    // Renaming, adding, removing and leaving each leave a system message, as on Discord;
+    // ?silent=true leaves without one.
+    let gid = g["id"].as_str().unwrap();
+    let (d, d_id) = s.user("dmgrp_d").await;
+    let (st, _) = s.req(reqwest::Method::PATCH, &format!("/channels/{gid}"), Some(&a), Some(json!({"name": "Fun Group"}))).await;
+    assert_eq!(st, 200);
+    let (st, _) = s.req(reqwest::Method::PATCH, &format!("/channels/{gid}"), Some(&a), Some(json!({"name": "Fun Group"}))).await;
+    assert_eq!(st, 200);
+    let (st, _) = s.req(reqwest::Method::PUT, &format!("/channels/{gid}/recipients/{d_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{gid}/recipients/{c_id}"), Some(&a), None).await;
+    assert_eq!(st, 204);
+    let (_, hist) = s.get(&format!("/channels/{gid}/messages?limit=10"), &a).await;
+    let seen: Vec<(i64, String, Vec<String>)> = hist.as_array().unwrap().iter().rev().map(|m| {
+        (m["type"].as_i64().unwrap(), m["content"].as_str().unwrap().to_string(), m["mentions"].as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap().to_string()).collect())
+    }).collect();
+    assert_eq!(seen, vec![(4, "Fun Group".to_string(), vec![]), (1, String::new(), vec![d_id.clone()]), (2, String::new(), vec![c_id.clone()])]);
+    let (_, ch) = s.get(&format!("/channels/{gid}"), &a).await;
+    assert_eq!(ch["last_message_id"], hist[0]["id"]);
+    let (st, _) = s.req(reqwest::Method::DELETE, &format!("/channels/{gid}?silent=true"), Some(&d), None).await;
+    assert_eq!(st, 200);
+    let (_, after) = s.get(&format!("/channels/{gid}/messages?limit=10"), &a).await;
+    assert_eq!(after.as_array().unwrap().len(), 3);
 }
 
 #[tokio::test]

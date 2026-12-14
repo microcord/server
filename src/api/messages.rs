@@ -722,7 +722,7 @@ async fn bulk_leave(AxState(state): AxState<State>, Auth(me): Auth, Json(b): Jso
     for id in &b.channel_ids {
         let Ok(a) = channel_access(&state, id, me.id).await else { continue };
         if a.ch.kind == channel_type::GROUP_DM {
-            leave_group(&state, &a, me.id).await?;
+            leave_group(&state, &a, me.id, me.id, false).await?;
         }
     }
     Ok(no_content())

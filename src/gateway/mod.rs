@@ -1317,7 +1317,21 @@ pub async fn thread_list_sync(state: &State, gid: i64, user_id: i64, channel_ids
         threads.retain(|t| t.parent_id.is_some_and(|p| chs.contains(&p)));
     }
     let (threads, members) = crate::api::threads::visible_threads(state, gid, user_id, threads).await.ok()?;
-    let mut v = json!({"guild_id": gid.to_string(), "threads": threads, "members": members});
+    // Each thread's latest message, which the client shows under the thread's starter message.
+    let mut latest = vec![];
+    for t in &threads {
+        let ids = (t["id"].as_str().and_then(|x| x.parse::<i64>().ok()), t["last_message_id"].as_str().and_then(|x| x.parse::<i64>().ok()));
+        if let (Some(tid), Some(mid)) = ids {
+            if let Ok(Some(m)) = state.messages.get(tid, mid).await {
+                latest.push(m);
+            }
+        }
+    }
+    let mut most_recent = crate::views::messages_json(state, &latest).await.ok()?;
+    for m in &mut most_recent {
+        m["guild_id"] = json!(gid.to_string());
+    }
+    let mut v = json!({"guild_id": gid.to_string(), "threads": threads, "members": members, "most_recent_messages": most_recent});
     if let Some(chs) = channel_ids {
         v["channel_ids"] = json!(chs.iter().map(|c| c.to_string()).collect::<Vec<_>>());
     }
