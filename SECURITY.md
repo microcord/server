@@ -48,7 +48,11 @@ where a value can only come from you. Before exposing an instance:
    `Content-Security-Policy`, but a separate origin is the stronger protection.
 10. **Keep the database private.** Only the server processes need to reach Postgres, and
     the database user needs no rights beyond its own database.
-11. **Back up** the database and the `cdn` storage (or the S3 bucket) regularly.
+11. **Keep admin accounts few and protected.** Admins (set with `admin.users` or
+    `dcb admin grant`) can disable, ban and delete any account and delete any server
+    from `/admin`. Turn on two-factor for them; the panel then asks for a code at login.
+    Only open the panel over HTTPS, and set `admin.enabled = false` if you don't use it.
+12. **Back up** the database and the `cdn` storage (or the S3 bucket) regularly.
 
 ## What the server protects against
 

@@ -24,6 +24,29 @@ struct Args {
     /// Run database migrations and exit.
     #[arg(long)]
     migrate_only: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Manage admin panel access and instance settings from the shell.
+    Admin {
+        #[command(subcommand)]
+        action: AdminCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum AdminCmd {
+    /// Make an account an admin (by username, email or user id).
+    Grant { user: String },
+    /// Take admin rights away from an account.
+    Revoke { user: String },
+    /// List admin accounts.
+    List,
+    /// Set who can register: open, invite or closed. "config" goes back to the config file.
+    Registration { mode: String },
 }
 
 #[tokio::main]
@@ -57,6 +80,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if args.migrate_only {
         return Ok(());
+    }
+    if let Some(Command::Admin { action }) = args.command {
+        return admin_command(&cfg, &db, action).await;
     }
 
     // Held for the life of the process so no other process takes the same ids.
@@ -272,4 +298,74 @@ async fn shutdown_signal() -> &'static str {
         let _ = tokio::signal::ctrl_c().await;
         "Ctrl-C"
     }
+}
+
+/// `dcb admin ...`: works on the database directly, so it runs without the server.
+async fn admin_command(cfg: &Config, db: &sqlx::PgPool, action: AdminCmd) -> anyhow::Result<()> {
+    async fn find(db: &sqlx::PgPool, who: &str) -> anyhow::Result<(i64, String)> {
+        let id = who.parse::<i64>().ok();
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, username FROM users WHERE NOT deleted AND NOT bot AND (id = $2 OR lower(email) = lower($1) OR (lower(username) = lower($1) AND discriminator = 0)) LIMIT 1",
+        )
+        .bind(who)
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+        row.with_context(|| format!("no account found for {who:?}"))
+    }
+    async fn audit(db: &sqlx::PgPool, action: &str, target: Option<i64>, detail: serde_json::Value) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO admin_audit_log (admin_id, action, target_type, target_id, detail, ip) VALUES (NULL, $1, $2, $3, $4, 'cli')")
+            .bind(action)
+            .bind(if target.is_some() { "user" } else { "instance" })
+            .bind(target)
+            .bind(detail)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+    match action {
+        AdminCmd::Grant { user } => {
+            let (id, name) = find(db, &user).await?;
+            sqlx::query("UPDATE users SET admin = true WHERE id = $1").bind(id).execute(db).await?;
+            audit(db, "user.grant-admin", Some(id), serde_json::json!({"username": name})).await?;
+            println!("{name} ({id}) is now an admin. Log in at {}/admin", cfg.api.public_url.trim_end_matches('/'));
+        }
+        AdminCmd::Revoke { user } => {
+            let (id, name) = find(db, &user).await?;
+            sqlx::query("UPDATE users SET admin = false WHERE id = $1").bind(id).execute(db).await?;
+            sqlx::query("DELETE FROM admin_sessions WHERE user_id = $1").bind(id).execute(db).await?;
+            audit(db, "user.revoke-admin", Some(id), serde_json::json!({"username": name})).await?;
+            println!("{name} ({id}) is no longer an admin.");
+            if !cfg.admin.users.is_empty() {
+                println!("Note: accounts named in admin.users in the config stay admins.");
+            }
+        }
+        AdminCmd::List => {
+            let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, username FROM users WHERE admin AND NOT deleted ORDER BY id").fetch_all(db).await?;
+            for (id, name) in &rows {
+                println!("{id}\t{name}");
+            }
+            for name in &cfg.admin.users {
+                println!("(config)\t{name}");
+            }
+            if rows.is_empty() && cfg.admin.users.is_empty() {
+                println!("No admins yet. Run: dcb admin grant <username>");
+            }
+        }
+        AdminCmd::Registration { mode } => {
+            let mode = mode.to_lowercase();
+            let set = match mode.as_str() {
+                "config" | "default" | "reset" => None,
+                m if dcb::api::admin::MODES.contains(&m) => Some(m),
+                _ => anyhow::bail!("registration must be open, invite, closed or config"),
+            };
+            dcb::api::admin::store_registration_mode(cfg, db, set, None).await?;
+            audit(db, "registration.set", None, serde_json::json!({"to": set.unwrap_or(&cfg.registration.mode), "from_panel": set.is_some()})).await?;
+            match set {
+                Some(m) => println!("Registration is now {m}. Running servers pick this up at once."),
+                None => println!("Registration follows the config file again ({}).", cfg.registration.mode),
+            }
+        }
+    }
+    Ok(())
 }

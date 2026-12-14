@@ -1,5 +1,6 @@
 //! REST API.
 
+pub mod admin;
 pub mod auth;
 pub mod mfa;
 pub mod join_requests;
@@ -295,6 +296,9 @@ pub fn router(state: State) -> Router {
     }
     app = app.nest("/api", routes());
     app = app.route("/.well-known/spacebar", axum::routing::get(misc::well_known_spacebar));
+    if state.cfg.admin.enabled {
+        app = app.nest("/admin", admin::routes()).route("/admin/", axum::routing::get(admin::page));
+    }
 
     let cors = {
         let any_origin = cfg.cors_origins.iter().any(|o| o == "*");
@@ -420,6 +424,7 @@ fn major_param(path: &str) -> &str {
 /// Routes that check a password or code, or create an account (see `rate_limits.auth_per_minute`).
 const AUTH_ROUTES: &[&str] = &[
     "/auth/login",
+    "/admin/api/login",
     "/auth/register",
     "/auth/mfa/{kind}",
     "/auth/handoff/exchange",

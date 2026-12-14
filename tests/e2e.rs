@@ -7777,3 +7777,249 @@ async fn client_compat_routes_answer() {
     let (st, v) = s.req(reqwest::Method::POST, &format!("/channels/{ch}/thread-members/@me"), Some(&a), None).await;
     assert_eq!((st, v["code"].clone()), (StatusCode::BAD_REQUEST, json!(50024)), "not a thread: {v}");
 }
+
+/// A logged-in admin panel session: (cookie header value, csrf token).
+async fn admin_login(s: &Server, login: &str) -> (StatusCode, Value, Option<String>) {
+    let res = s
+        .http
+        .post(format!("{}/admin/api/login", s.api))
+        .json(&json!({"login": login, "password": "correct horse battery"}))
+        .send()
+        .await
+        .unwrap();
+    let st = res.status();
+    let cookie = res
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .map(|c| c.split(';').next().unwrap().to_string());
+    let v: Value = serde_json::from_str(&res.text().await.unwrap()).unwrap_or(Value::Null);
+    (st, v, cookie)
+}
+
+async fn admin_req(s: &Server, method: reqwest::Method, path: &str, cookie: &str, csrf: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+    let mut r = s.http.request(method, format!("{}/admin/api{path}", s.api)).header("cookie", cookie);
+    if let Some(c) = csrf {
+        r = r.header("x-csrf-token", c);
+    }
+    if let Some(b) = body {
+        r = r.json(&b);
+    }
+    let res = r.send().await.unwrap();
+    let st = res.status();
+    (st, serde_json::from_str(&res.text().await.unwrap()).unwrap_or(Value::Null))
+}
+
+/// Each test server gets its own bus channel, so the registration switch of one test
+/// doesn't close sign-ups for the others sharing the database.
+async fn admin_server() -> Option<Server> {
+    let chan = unique("admintest");
+    server_with(move |c| c.bus.channel = chan).await
+}
+
+async fn username_of(s: &Server, token: &str) -> String {
+    s.get("/users/@me", token).await.1["username"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn admin_panel_needs_an_admin_and_csrf() {
+    let Some(s) = admin_server().await else { return };
+    // The page itself is served with a strict content security policy.
+    let res = s.http.get(format!("{}/admin", s.api)).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.headers()["content-security-policy"].to_str().unwrap().contains("script-src 'self'"));
+    assert!(res.text().await.unwrap().contains("/admin/admin.js"));
+    // Without a login, the API refuses.
+    let (st, _) = admin_req(&s, reqwest::Method::GET, "/stats", "dcb_admin=nope", None, None).await;
+    assert_eq!(st, 401);
+
+    let (_, plain_id) = s.user("notadmin").await;
+    let plain = sqlx::query_scalar::<_, String>("SELECT username FROM users WHERE id = $1").bind(plain_id.parse::<i64>().unwrap()).fetch_one(&s.state.db).await.unwrap();
+    let (st, v, cookie) = admin_login(&s, &plain).await;
+    assert_eq!(st, 400, "{v}");
+    assert_eq!(v["errors"]["login"]["_errors"][0]["code"], "NOT_ADMIN");
+    assert!(cookie.is_none());
+    let (st, v, _) = admin_login(&s, "nobody-at-all-here").await;
+    assert_eq!((st, v["errors"]["login"]["_errors"][0]["code"].clone()), (StatusCode::BAD_REQUEST, json!("INVALID_LOGIN")));
+
+    let (_, admin_id) = s.user("boss").await;
+    sqlx::query("UPDATE users SET admin = true WHERE id = $1").bind(admin_id.parse::<i64>().unwrap()).execute(&s.state.db).await.unwrap();
+    let name: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1").bind(admin_id.parse::<i64>().unwrap()).fetch_one(&s.state.db).await.unwrap();
+    let (st, v, cookie) = admin_login(&s, &name).await;
+    assert_eq!(st, 200, "{v}");
+    let cookie = cookie.expect("a session cookie");
+    assert!(cookie.starts_with("dcb_admin="));
+    let csrf = v["csrf"].as_str().unwrap().to_string();
+
+    let (st, v) = admin_req(&s, reqwest::Method::GET, "/stats", &cookie, None, None).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["users"].as_i64().unwrap() >= 2);
+    assert_eq!(v["registration"]["mode"], "open");
+    // Changes need the CSRF token, and a browser Origin of this server.
+    let (st, _) = admin_req(&s, reqwest::Method::PUT, "/registration", &cookie, None, Some(json!({"mode": "closed"}))).await;
+    assert_eq!(st, 403);
+    let (st, _) = admin_req(&s, reqwest::Method::PUT, "/registration", &cookie, Some("wrong"), Some(json!({"mode": "closed"}))).await;
+    assert_eq!(st, 403);
+    let res = s
+        .http
+        .put(format!("{}/admin/api/registration", s.api))
+        .header("cookie", &cookie)
+        .header("x-csrf-token", &csrf)
+        .header("origin", "https://evil.example")
+        .json(&json!({"mode": "closed"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let (st, v) = admin_req(&s, reqwest::Method::PUT, "/registration", &cookie, Some(&csrf), Some(json!({"mode": "nonsense"}))).await;
+    assert_eq!(st, 400, "{v}");
+
+    // Logging out ends the session.
+    let (st, _) = admin_req(&s, reqwest::Method::POST, "/logout", &cookie, Some(&csrf), None).await;
+    assert_eq!(st, 204);
+    let (st, _) = admin_req(&s, reqwest::Method::GET, "/stats", &cookie, None, None).await;
+    assert_eq!(st, 401);
+}
+
+#[tokio::test]
+async fn admin_registration_switch_works_at_runtime() {
+    let Some(s) = admin_server().await else { return };
+    let (tok, _) = s.user("regboss").await;
+    let name = username_of(&s, &tok).await;
+    // Named in the config instead of the database.
+    let s = {
+        let chan = s.state.cfg.bus.channel.clone();
+        let name = name.clone();
+        server_with(move |c| {
+            c.bus.channel = chan;
+            c.admin.users = vec![name];
+        })
+        .await
+        .unwrap()
+    };
+    let (st, v, cookie) = admin_login(&s, &name).await;
+    assert_eq!(st, 200, "{v}");
+    let (cookie, csrf) = (cookie.unwrap(), v["csrf"].as_str().unwrap().to_string());
+
+    let (st, v) = admin_req(&s, reqwest::Method::PUT, "/registration", &cookie, Some(&csrf), Some(json!({"mode": "closed"}))).await;
+    assert_eq!((st, v["mode"].clone(), v["from_panel"].clone()), (StatusCode::OK, json!("closed"), json!(true)));
+    let u = unique("late");
+    let (st, v) = s
+        .req(reqwest::Method::POST, "/auth/register", None, Some(json!({"username": u, "password": "correct horse battery", "email": format!("{u}@example.com"), "consent": true})))
+        .await;
+    assert_eq!(st, 400, "{v}");
+    assert_eq!(v["code"], 50035);
+    assert_eq!(v["errors"]["email"]["_errors"][0]["code"], "REGISTRATION_DISABLED");
+    let (_, v) = s.req(reqwest::Method::GET, "/instance", None, None).await;
+    assert_eq!(v["registration"], "closed");
+
+    let (st, v) = admin_req(&s, reqwest::Method::PUT, "/registration", &cookie, Some(&csrf), Some(json!({"mode": "invite"}))).await;
+    assert_eq!((st, v["mode"].clone()), (StatusCode::OK, json!("invite")));
+    let (st, v) = s
+        .req(reqwest::Method::POST, "/auth/register", None, Some(json!({"username": u, "password": "correct horse battery", "consent": true})))
+        .await;
+    assert_eq!((st, v["errors"]["invite"]["_errors"][0]["code"].clone()), (StatusCode::BAD_REQUEST, json!("BASE_TYPE_REQUIRED")), "{v}");
+
+    // Null goes back to the config file's mode.
+    let (st, v) = admin_req(&s, reqwest::Method::PUT, "/registration", &cookie, Some(&csrf), Some(json!({"mode": null}))).await;
+    assert_eq!((st, v["mode"].clone(), v["from_panel"].clone()), (StatusCode::OK, json!("open"), json!(false)));
+    s.user("onceagain").await;
+
+    let (st, v) = admin_req(&s, reqwest::Method::GET, "/audit", &cookie, None, None).await;
+    assert_eq!(st, 200);
+    let actions: Vec<&str> = v["entries"].as_array().unwrap().iter().filter_map(|e| e["action"].as_str()).collect();
+    assert!(actions.iter().filter(|a| **a == "registration.set").count() >= 3, "{actions:?}");
+}
+
+#[tokio::test]
+async fn admin_manages_users_and_servers() {
+    let Some(s) = admin_server().await else { return };
+    let (boss_tok, boss_id) = s.user("chief").await;
+    sqlx::query("UPDATE users SET admin = true WHERE id = $1").bind(boss_id.parse::<i64>().unwrap()).execute(&s.state.db).await.unwrap();
+    let boss = username_of(&s, &boss_tok).await;
+    let (_, v, cookie) = admin_login(&s, &boss).await;
+    let (cookie, csrf) = (cookie.unwrap(), v["csrf"].as_str().unwrap().to_string());
+    let post = |path: String, body: Option<Value>| {
+        let (cookie, csrf) = (cookie.clone(), csrf.clone());
+        let s = &s;
+        async move { admin_req(s, reqwest::Method::POST, &path, &cookie, Some(&csrf), body).await }
+    };
+
+    let (bad_tok, bad_id) = s.user("spammer").await;
+    let bad = username_of(&s, &bad_tok).await;
+    let (st, v) = admin_req(&s, reqwest::Method::GET, &format!("/users?q={bad}"), &cookie, None, None).await;
+    assert_eq!((st, v["total"].clone()), (StatusCode::OK, json!(1)), "{v}");
+    assert_eq!(v["users"][0]["id"], bad_id.as_str());
+
+    // Banning logs them out and stops logins.
+    let (st, v) = post(format!("/users/{bad_id}/ban"), Some(json!({"reason": "spam"}))).await;
+    assert_eq!((st, v["disabled"].clone(), v["ban_reason"].clone()), (StatusCode::OK, json!(true), json!("spam")), "{v}");
+    let (st, _) = s.get("/users/@me", &bad_tok).await;
+    assert_eq!(st, 401);
+    let (st, v) = s.req(reqwest::Method::POST, "/auth/login", None, Some(json!({"login": bad, "password": "correct horse battery"}))).await;
+    assert_eq!((st, v["errors"]["login"]["_errors"][0]["code"].clone()), (StatusCode::BAD_REQUEST, json!("ACCOUNT_DISABLED")), "{v}");
+    let (_, v) = admin_req(&s, reqwest::Method::GET, "/users?filter=banned", &cookie, None, None).await;
+    assert!(v["users"].as_array().unwrap().iter().any(|u| u["id"] == bad_id.as_str()));
+    let (st, _) = post(format!("/users/{bad_id}/unban"), None).await;
+    assert_eq!(st, 200);
+    let (st, v) = s.req(reqwest::Method::POST, "/auth/login", None, Some(json!({"login": bad, "password": "correct horse battery"}))).await;
+    assert_eq!(st, 200, "{v}");
+
+    // An admin can't lock themselves out.
+    let (st, _) = post(format!("/users/{boss_id}/disable"), None).await;
+    assert_eq!(st, 403);
+    let (st, _) = post(format!("/users/{boss_id}/revoke-admin"), None).await;
+    assert_eq!(st, 403);
+
+    // Servers: list and delete.
+    let (gid, _) = s.guild(&bad_tok_fresh(&s, &bad).await).await;
+    let (st, v) = admin_req(&s, reqwest::Method::GET, &format!("/guilds?q={gid}"), &cookie, None, None).await;
+    assert_eq!((st, v["guilds"][0]["id"].clone()), (StatusCode::OK, json!(gid)), "{v}");
+    let (st, _) = admin_req(&s, reqwest::Method::DELETE, &format!("/guilds/{gid}"), &cookie, Some(&csrf), None).await;
+    assert_eq!(st, 204);
+    let (_, v) = admin_req(&s, reqwest::Method::GET, &format!("/guilds?q={gid}"), &cookie, None, None).await;
+    assert_eq!(v["total"], 0);
+
+    // Deleting a user erases them, along with servers they own.
+    let fresh = bad_tok_fresh(&s, &bad).await;
+    let (gid2, _) = s.guild(&fresh).await;
+    let (st, _) = admin_req(&s, reqwest::Method::DELETE, &format!("/users/{bad_id}"), &cookie, Some(&csrf), None).await;
+    assert_eq!(st, 204);
+    let deleted: bool = sqlx::query_scalar("SELECT deleted FROM users WHERE id = $1").bind(bad_id.parse::<i64>().unwrap()).fetch_one(&s.state.db).await.unwrap();
+    assert!(deleted);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM guilds WHERE id = $1").bind(gid2.parse::<i64>().unwrap()).fetch_one(&s.state.db).await.unwrap();
+    assert_eq!(left, 0);
+
+    let (_, v) = admin_req(&s, reqwest::Method::GET, "/audit", &cookie, None, None).await;
+    let actions: Vec<&str> = v["entries"].as_array().unwrap().iter().filter_map(|e| e["action"].as_str()).collect();
+    for a in ["user.ban", "user.unban", "guild.delete", "user.delete", "login"] {
+        assert!(actions.contains(&a), "{a} missing from {actions:?}");
+    }
+}
+
+async fn bad_tok_fresh(s: &Server, login: &str) -> String {
+    let (st, v) = s.req(reqwest::Method::POST, "/auth/login", None, Some(json!({"login": login, "password": "correct horse battery"}))).await;
+    assert_eq!(st, 200, "{v}");
+    v["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn admin_login_asks_for_two_factor_code() {
+    let Some(s) = admin_server().await else { return };
+    let (tok, id) = s.user("mfaboss").await;
+    let name = username_of(&s, &tok).await;
+    sqlx::query("UPDATE users SET admin = true, mfa_enabled = true WHERE id = $1").bind(id.parse::<i64>().unwrap()).execute(&s.state.db).await.unwrap();
+    let (st, v, cookie) = admin_login(&s, &name).await;
+    assert_eq!((st, v["errors"]["code"]["_errors"][0]["code"].clone()), (StatusCode::BAD_REQUEST, json!("MFA_REQUIRED")), "{v}");
+    assert!(cookie.is_none());
+    let res = s
+        .http
+        .post(format!("{}/admin/api/login", s.api))
+        .json(&json!({"login": name, "password": "correct horse battery", "code": "000000"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["errors"]["code"]["_errors"][0]["code"], "INVALID_CODE");
+}

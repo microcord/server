@@ -140,6 +140,53 @@ and a missing channel, guild, message or user answers its own code (10003, 10004
 The old `api.stub_unknown_routes` setting is ignored: it answered unknown routes with
 `200 []`, which clients read as an empty result and which hid real misses.
 
+## Admin panel
+
+dcb serves a web admin panel at `<api.public_url>/admin` (with `api.single_port`, on the
+same port as everything else). From it an admin can:
+
+- switch registration between **open**, **invite only** (a server invite code is
+  needed to sign up) and **closed**, at runtime, with no restart, on every process
+- see instance stats: users, new sign-ups, servers, channels, messages, database size,
+  gateway connections
+- find users by username, name, email, phone or id, and disable, ban (with a reason),
+  unban, log out everywhere, verify their email, make or unmake admins, or delete them
+- find servers by name, id or owner, and delete them
+- read the audit log of every admin action (who, what, when, from which address)
+
+Only admin accounts can log in, with their normal email or username and password, plus
+a two-factor code if the account has two-factor on. Name the first admin in the config:
+
+```toml
+[admin]
+users = ["manti"]          # usernames or user ids
+```
+
+or from the shell, which works on the database directly (the server needn't be running):
+
+```sh
+dcb --config dcb.toml admin grant manti      # docker: docker compose run --rm dcb admin grant manti
+dcb --config dcb.toml admin list
+dcb --config dcb.toml admin revoke someone
+dcb --config dcb.toml admin registration closed   # open | invite | closed | config
+```
+
+The registration mode starts from `registration.mode` in the config. A change made in the
+panel or with `dcb admin registration` is stored in the database and wins over the
+config until you press "Use the config file's setting" (or run `admin registration
+config`). While registration is closed, `POST /auth/register` answers Discord's
+`400 Invalid Form Body` (code 50035) with `REGISTRATION_DISABLED` on the email, username
+and phone fields, so the official clients print "Registration is closed on this server"
+under the sign-up form. `GET /api/instance` reports the mode in force.
+
+The panel's login is a cookie (HttpOnly, SameSite=Strict, `Secure` and `__Host-` prefixed
+behind HTTPS) that only works for the panel, never as an API token. Every change also
+needs the session's CSRF token and, from a browser, an `Origin` of this server. Logins are
+rate limited like `/auth/login`, a password change or "log out everywhere" ends panel
+sessions too, and an admin can't disable, ban, unadmin or delete their own account from
+the panel. Serve it over HTTPS only. `admin.enabled = false` turns it off;
+`admin.session_hours` sets how long a login lasts.
+
 ## Point a client at it
 
 A client finds its servers through four values in its environment: `API_ENDPOINT`
@@ -310,7 +357,7 @@ one of them partway (or, with `OUTAGE=1`, stopping Postgres for a few seconds).
 [`ARCHITECTURE.md`](ARCHITECTURE.md) explains how the parts fit together and the
 conventions API code follows.
 
-- `src/api/`: REST routes, one file per area (`auth`, `users`, `guilds`, `channels`,
+- `src/api/`: REST routes, one file per area (`auth`, `admin` for the admin panel, `users`, `guilds`, `channels`,
   `threads`, `webhooks`, `announce`, `search`, `lookups`, `templates`, `automod`, `polls`,
   `calls`, `streams`, `stage`, `soundboard`, ...)
 - `src/gateway/`: sessions, READY, ETF, compression, presence, member list
@@ -319,6 +366,7 @@ conventions API code follows.
 - `src/cdn.rs`: serves stored files at Discord CDN paths, takes direct uploads
 - `src/voice/`: voice WebSocket, transport encryption, DAVE key exchange (`dave.rs`), UDP relay; `src/api/voice.rs`: voice states
 - `src/storage.rs`: where files live (local disk), image checks; `src/s3.rs`: S3-compatible storage
+- `assets/admin/`: the admin panel's page, script and styles (built into the binary)
 - `migrations/`: the Postgres schema (never edit an applied migration; add a new file)
 - `scripts/cloudflare-tunnel.sh`: runs dcb on one port behind a Cloudflare quick tunnel
 - `Dockerfile`, `docker-compose.yml`, `docker/`: the image, a Postgres + dcb setup, its config and Caddyfile

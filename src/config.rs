@@ -44,6 +44,7 @@ pub struct Config {
     pub applications: ApplicationsConfig,
     pub automod: AutomodConfig,
     pub sms: SmsConfig,
+    pub admin: AdminConfig,
 }
 
 impl Default for Config {
@@ -71,6 +72,7 @@ impl Default for Config {
             applications: ApplicationsConfig::default(),
             automod: AutomodConfig::default(),
             sms: SmsConfig::default(),
+            admin: AdminConfig::default(),
         }
     }
 }
@@ -347,6 +349,25 @@ pub struct RegistrationConfig {
 impl Default for RegistrationConfig {
     fn default() -> Self {
         Self { mode: "open".into(), require_date_of_birth: false, minimum_age: 13 }
+    }
+}
+
+/// The admin panel at `/admin` on the api port.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdminConfig {
+    /// Serve the panel. It only lets in accounts marked as admins.
+    pub enabled: bool,
+    /// Usernames (or user ids) that are admins whatever the database says.
+    /// The usual way to name the first admin; `dcb admin grant <user>` is the other.
+    pub users: Vec<String>,
+    /// How long a panel login lasts.
+    pub session_hours: u32,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self { enabled: true, users: vec![], session_hours: 12 }
     }
 }
 
@@ -678,6 +699,9 @@ impl Config {
         }
         if !["open", "invite", "closed"].contains(&self.registration.mode.as_str()) {
             anyhow::bail!("registration.mode must be open, invite or closed");
+        }
+        if self.admin.session_hours == 0 {
+            anyhow::bail!("admin.session_hours must be at least 1");
         }
         if !self.api.versions.contains(&self.api.default_version) {
             anyhow::bail!("api.default_version must be one of api.versions");

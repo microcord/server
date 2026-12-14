@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Admin panel</title>
+<link rel="stylesheet" href="/admin/admin.css">
+<script src="/admin/admin.js" defer></script>
+</head>
+<body>
+<div id="login" class="card narrow" hidden>
+  <h1>Admin panel</h1>
+  <p class="muted">Log in with an admin account of this server.</p>
+  <form id="login-form" autocomplete="on">
+    <label>Email or username <input name="login" autocomplete="username" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <label id="code-row" hidden>Two-factor code <input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="123456 or a backup code"></label>
+    <button type="submit">Log in</button>
+    <p id="login-error" class="error" role="alert"></p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header>
+    <strong id="instance-name">dcb</strong> <span class="muted">admin</span>
+    <nav>
+      <button data-tab="overview" class="tab">Overview</button>
+      <button data-tab="users" class="tab">Users</button>
+      <button data-tab="guilds" class="tab">Servers</button>
+      <button data-tab="audit" class="tab">Audit log</button>
+    </nav>
+    <span class="spacer"></span>
+    <span id="me" class="muted"></span>
+    <button id="logout" class="ghost">Log out</button>
+  </header>
+  <p id="flash" class="flash" role="status" hidden></p>
+
+  <section id="tab-overview" hidden>
+    <div class="card">
+      <h2>Registration</h2>
+      <p class="muted">Who can make a new account. Changes apply at once, on every server process, without a restart.</p>
+      <div class="segmented" id="reg-buttons">
+        <button data-mode="open">Open</button>
+        <button data-mode="invite">Invite only</button>
+        <button data-mode="closed">Closed</button>
+      </div>
+      <p id="reg-note" class="muted"></p>
+      <button id="reg-reset" class="ghost" hidden>Use the config file's setting</button>
+    </div>
+    <div class="grid" id="stats"></div>
+  </section>
+
+  <section id="tab-users" hidden>
+    <form class="toolbar" id="user-search">
+      <input name="q" type="search" placeholder="Search username, name, email, phone or id">
+      <select name="filter">
+        <option value="all">Everyone</option>
+        <option value="people">People</option>
+        <option value="bots">Bots</option>
+        <option value="admins">Admins</option>
+        <option value="disabled">Disabled</option>
+        <option value="banned">Banned</option>
+        <option value="deleted">Deleted</option>
+      </select>
+      <button type="submit">Search</button>
+    </form>
+    <table>
+      <thead><tr><th>User</th><th>Email</th><th>Joined</th><th>Servers</th><th>Status</th><th></th></tr></thead>
+      <tbody id="users"></tbody>
+    </table>
+    <div class="pager" id="users-pager"></div>
+  </section>
+
+  <section id="tab-guilds" hidden>
+    <form class="toolbar" id="guild-search">
+      <input name="q" type="search" placeholder="Search server name, server id or owner id">
+      <button type="submit">Search</button>
+    </form>
+    <table>
+      <thead><tr><th>Server</th><th>Owner</th><th>Members</th><th>Channels</th><th>Created</th><th></th></tr></thead>
+      <tbody id="guilds"></tbody>
+    </table>
+    <div class="pager" id="guilds-pager"></div>
+  </section>
+
+  <section id="tab-audit" hidden>
+    <table>
+      <thead><tr><th>When</th><th>Admin</th><th>Action</th><th>Target</th><th>Details</th><th>Address</th></tr></thead>
+      <tbody id="audit"></tbody>
+    </table>
+    <div class="pager" id="audit-pager"></div>
+  </section>
+</div>
+</body>
+</html>

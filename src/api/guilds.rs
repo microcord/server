@@ -295,11 +295,17 @@ async fn delete_guild(AxState(state): AxState<State>, Auth(me): Auth, Path(guild
     if g.owner_id != me.id {
         return Err(ApiError::missing_permissions());
     }
-    let members = crate::db::member_ids(&state.db, g.id).await?;
-    sqlx::query("DELETE FROM messages WHERE guild_id = $1").bind(g.id).execute(&state.db).await?;
-    sqlx::query("DELETE FROM guilds WHERE id = $1").bind(g.id).execute(&state.db).await?;
-    state.dispatch(Target::Users(members), "GUILD_DELETE", json!({"id": g.id.to_string()}));
+    erase_guild(&state, g.id).await?;
     Ok(no_content())
+}
+
+/// Deletes a guild with its messages and tells its members. Also used by the admin panel.
+pub async fn erase_guild(state: &State, guild_id: i64) -> ApiResult<()> {
+    let members = crate::db::member_ids(&state.db, guild_id).await?;
+    sqlx::query("DELETE FROM messages WHERE guild_id = $1").bind(guild_id).execute(&state.db).await?;
+    sqlx::query("DELETE FROM guilds WHERE id = $1").bind(guild_id).execute(&state.db).await?;
+    state.dispatch(Target::Users(members), "GUILD_DELETE", json!({"id": guild_id.to_string()}));
+    Ok(())
 }
 
 async fn leave_alias(state: AxState<State>, auth: Auth, path: Path<String>) -> ApiResult<Response> {

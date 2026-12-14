@@ -63,8 +63,9 @@ pub fn validate_username(name: &str, min: usize, max: usize, errs: &mut FormErro
 
 async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>) -> ApiResult<Json<Value>> {
     let cfg = &state.cfg;
-    if cfg.registration.mode == "closed" {
-        return Err(ApiError::coded(axum::http::StatusCode::FORBIDDEN, 50001, "Registration is disabled on this instance."));
+    let mode = super::admin::registration_mode(&state).await;
+    if mode == "closed" {
+        return Err(registration_closed());
     }
     let mut errs = FormErrors::default();
 
@@ -133,7 +134,7 @@ async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>
             }
         }
         None => {
-            if cfg.registration.mode == "invite" {
+            if mode == "invite" {
                 errs.add("invite", "BASE_TYPE_REQUIRED", "An invite is required to register on this instance.");
             }
             None
@@ -208,6 +209,18 @@ async fn register(AxState(state): AxState<State>, Json(body): Json<RegisterBody>
     }
     let token = crate::auth::create_token(&cfg.security.token_secret, id, Utc::now().timestamp_millis());
     Ok(Json(json!({ "token": token, "show_verification_form": false })))
+}
+
+/// What POST /auth/register answers while registration is closed: Discord's Invalid
+/// Form Body with the reason on the fields the sign-up forms show, so official clients
+/// print it under the form instead of a generic failure.
+pub fn registration_closed() -> ApiError {
+    let msg = "Registration is closed on this server. Ask an admin for an account.";
+    let mut errs = FormErrors::default();
+    for field in ["email", "username", "phone"] {
+        errs.add(field, "REGISTRATION_DISABLED", msg);
+    }
+    ApiError::Form(errs)
 }
 
 fn suggest_username(global: &str) -> String {

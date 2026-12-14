@@ -97,8 +97,8 @@ struct RegisterPhone {
 /// POST /auth/register/phone: texts a code; /phone-verifications/verify turns it
 /// into the `phone_token` that POST /auth/register takes.
 async fn register_phone(AxState(state): AxState<State>, Json(b): Json<RegisterPhone>) -> ApiResult<Response> {
-    if state.cfg.registration.mode == "closed" {
-        return Err(ApiError::coded(StatusCode::FORBIDDEN, 50001, "Registration is disabled on this instance."));
+    if super::admin::registration_mode(&state).await == "closed" {
+        return Err(super::auth::registration_closed());
     }
     if !sms::enabled(&state.cfg.sms) {
         return Err(sms::unavailable());

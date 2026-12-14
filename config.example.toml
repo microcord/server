@@ -107,9 +107,21 @@ webauthn_origins = []                  # extra page origins allowed to use secur
 account_deletion_days = 14             # a self-deleted account can be restored by logging in until then
 
 [registration]
-mode = "open"                          # "open", "invite" (needs an invite code) or "closed"
+# "open", "invite" (needs an invite code) or "closed". Admins can change this while the
+# server runs, in the admin panel or with `dcb admin registration closed`; that setting
+# wins over this one until it is reset ("Use the config file's setting").
+mode = "open"
 require_date_of_birth = false
 minimum_age = 13
+
+[admin]
+# A web admin panel at <api.public_url>/admin: stats, the registration switch, users
+# (disable, ban, log out, delete, make admin), servers (delete) and an audit log of
+# every admin action. Only admin accounts can log in. Name the first admin here or with
+#   dcb --config dcb.toml admin grant <username>
+enabled = true
+users = []                             # usernames or user ids that are always admins, e.g. ["manti"]
+session_hours = 12                     # how long a panel login lasts
 
 [limits]
 message_length = 2000

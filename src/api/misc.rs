@@ -83,7 +83,7 @@ async fn instance(AxState(state): AxState<State>) -> Json<Value> {
         "cdn": c.cdn.public_url,
         "api_versions": c.api.versions,
         "default_api_version": c.api.default_version,
-        "registration": c.registration.mode,
+        "registration": super::admin::registration_mode(&state).await,
     }))
 }
 

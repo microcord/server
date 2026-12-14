@@ -251,7 +251,7 @@ fn uuid_like() -> String {
 const FACTOR_TRIES_PER_HOUR: u32 = 20;
 
 /// Checks one factor for a user. `ticket` binds WebAuthn challenges.
-async fn check_factor(state: &State, user_id: i64, kind: &str, data: &str, ticket: &str) -> ApiResult<()> {
+pub(crate) async fn check_factor(state: &State, user_id: i64, kind: &str, data: &str, ticket: &str) -> ApiResult<()> {
     state.ratelimit.enforce("mfa_factor", &user_id.to_string(), FACTOR_TRIES_PER_HOUR, std::time::Duration::from_secs(3600)).await?;
     match kind {
         "totp" => {
@@ -745,29 +745,37 @@ async fn close_account(state: &State, me: &UserRow, headers: &HeaderMap, passwor
 pub async fn purge_deleted(state: &State) -> ApiResult<u64> {
     let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM users WHERE deletion_scheduled_at < now() AND NOT deleted").fetch_all(&state.db).await?;
     for id in &ids {
-        let Some(user) = crate::db::user(&state.db, *id).await? else { continue };
-        for gid in crate::db::guild_ids_for_user(&state.db, *id).await? {
-            let _ = super::guilds::remove_member(state, gid, &user).await;
-        }
-        let others: Vec<(i64, i16)> = sqlx::query_as("DELETE FROM relationships WHERE target_id = $1 RETURNING user_id, type").bind(id).fetch_all(&state.db).await?;
-        for (other, kind) in others {
-            state.dispatch_user(other, "RELATIONSHIP_REMOVE", json!({"id": id.to_string(), "type": kind}));
-        }
-        let mut tx = state.db.begin().await?;
-        for q in [
-            "DELETE FROM relationships WHERE user_id = $1",
-            "DELETE FROM user_notes WHERE user_id = $1 OR target_id = $1",
-            "DELETE FROM webauthn_credentials WHERE user_id = $1",
-            "DELETE FROM mfa_backup_codes WHERE user_id = $1",
-            "UPDATE users SET deleted = true, disabled = true, username = 'deleted_user_' || to_hex(id), global_name = NULL,
-                avatar = NULL, banner = NULL, bio = '', pronouns = '', accent_color = NULL, settings = '{}'::jsonb, settings_proto = '', email = NULL, phone = NULL,
-                password_hash = NULL, totp_secret = NULL, authenticator_types = '{}', mfa_enabled = false,
-                deletion_scheduled_at = NULL
-             WHERE id = $1",
-        ] {
-            sqlx::query(q).bind(id).execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
+        erase_user(state, *id).await?;
     }
     Ok(ids.len() as u64)
+}
+
+/// Erases one account now, as `purge_deleted` does when the grace period ends.
+/// Also used by the admin panel.
+pub async fn erase_user(state: &State, id: i64) -> ApiResult<()> {
+    let Some(user) = crate::db::user(&state.db, id).await? else { return Ok(()) };
+    for gid in crate::db::guild_ids_for_user(&state.db, id).await? {
+        let _ = super::guilds::remove_member(state, gid, &user).await;
+    }
+    let others: Vec<(i64, i16)> = sqlx::query_as("DELETE FROM relationships WHERE target_id = $1 RETURNING user_id, type").bind(id).fetch_all(&state.db).await?;
+    for (other, kind) in others {
+        state.dispatch_user(other, "RELATIONSHIP_REMOVE", json!({"id": id.to_string(), "type": kind}));
+    }
+    let mut tx = state.db.begin().await?;
+    for q in [
+        "DELETE FROM relationships WHERE user_id = $1",
+        "DELETE FROM user_notes WHERE user_id = $1 OR target_id = $1",
+        "DELETE FROM webauthn_credentials WHERE user_id = $1",
+        "DELETE FROM mfa_backup_codes WHERE user_id = $1",
+        "DELETE FROM admin_sessions WHERE user_id = $1",
+        "UPDATE users SET deleted = true, disabled = true, username = 'deleted_user_' || to_hex(id), global_name = NULL,
+            avatar = NULL, banner = NULL, bio = '', pronouns = '', accent_color = NULL, settings = '{}'::jsonb, settings_proto = '', email = NULL, phone = NULL,
+            password_hash = NULL, totp_secret = NULL, authenticator_types = '{}', mfa_enabled = false,
+            deletion_scheduled_at = NULL, admin = false
+         WHERE id = $1",
+    ] {
+        sqlx::query(q).bind(id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
