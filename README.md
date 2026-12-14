@@ -89,6 +89,37 @@ The image runs as a non-root user (uid 65532) on a distroless base with no shell
 reads its config from `DCB_CONFIG` (`/etc/dcb/dcb.toml`) and takes the usual flags, for
 example `docker compose run --rm dcb --print-config`.
 
+### Manage it with manage.sh
+
+`./manage.sh` wraps the everyday Docker chores in one command. Run it from the checkout
+(it works from its own directory). When `.env` sets `DCB_DOMAIN`, it includes the Caddy
+HTTPS service (`--profile tls`) by itself; `--tls` and `--no-tls` override that.
+
+```sh
+./manage.sh start                 # start everything and wait until dcb answers /readyz
+./manage.sh stop                  # stop the containers (nothing is removed)
+./manage.sh restart               # recreate dcb so .env and docker/dcb.toml changes apply
+./manage.sh restart all           # ... or every service; or name them: restart caddy
+./manage.sh status                # containers, whether dcb answers, HTTPS, newest backup
+./manage.sh logs                  # follow dcb's logs; logs db, logs caddy, logs all
+./manage.sh rebuild               # build the image from this checkout and restart (--no-cache)
+./manage.sh update                # git pull, back up, rebuild, restart (./update.sh does this)
+./manage.sh pull                  # run the published image instead of building one
+./manage.sh backup                # database dump to backups/, keeps the newest 7
+./manage.sh backups               # list them
+./manage.sh restore backups/dcb-2026-12-14-120000.sql.gz   # asks first, backs up the current one
+./manage.sh psql                  # a psql prompt in the database
+./manage.sh admin grant manti     # dcb admin ...: grant, revoke, list, registration
+./manage.sh registration closed   # open | invite | closed | config
+./manage.sh config                # the settings dcb ends up with
+./manage.sh down                  # remove the containers; volumes (data, uploads, certs) stay
+```
+
+`--dry-run` prints the docker commands without running them, and `-y` skips the restore
+question. `BACKUP_DIR`, `BACKUP_KEEP` and `HEALTH_TIMEOUT` change where backups go, how
+many are kept and how long it waits for dcb. Backups cover the database; uploaded files
+stay in the `dcb-data` volume.
+
 ### With HTTPS
 
 The official app needs HTTPS and WSS. With a domain pointed at the host and ports 80/443
