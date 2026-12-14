@@ -427,6 +427,11 @@ fn hydrate_like_discord_client(ready: &Value, supp: Option<&Value>) -> Vec<Strin
                     problems.push(format!("{where_}: missing user[{id}]"));
                 }
             }
+            // PresenceStore picks a user's newest presence by this at READY_SUPPLEMENTAL
+            // and throws "reading 'status'" when none has it.
+            if item.get("status").is_some() && !item["processed_at_timestamp"].is_number() {
+                problems.push(format!("{where_}: presence without processed_at_timestamp"));
+            }
         }
     };
     look(&mut problems, "relationships", &ready["relationships"]);
@@ -2361,12 +2366,14 @@ async fn dm_calls_ring_connect_and_end() {
     assert_eq!(call["channel_id"], dm.as_str());
     assert_eq!(call["message_id"], msg["id"]);
     assert_eq!(call["ringing"], json!([bid]));
+    assert_eq!(call["ongoing_rings"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec![bid.to_string()]));
     assert_eq!(call["voice_states"][0]["user_id"], aid.as_str());
 
     // B declines the ring, A rings again.
     let (st, _) = s.req(reqwest::Method::POST, &format!("/channels/{dm}/call/stop-ringing"), Some(&b), Some(json!({}))).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
-    assert_eq!(gb.wait("CALL_UPDATE").await["ringing"], json!([]));
+    let upd = gb.wait("CALL_UPDATE").await;
+    assert_eq!((upd["ringing"].clone(), upd["ongoing_rings"].clone()), (json!([]), json!({})));
     assert_eq!(ga.wait("CALL_UPDATE").await["ringing"], json!([]));
     let (st, _) = s.req(reqwest::Method::POST, &format!("/channels/{dm}/call/ring"), Some(&a), Some(json!({"recipients": null}))).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
@@ -4956,6 +4963,19 @@ async fn greet_summaries_handoff_and_signup_usernames() {
     assert_eq!(st, 400);
     let (st, _) = s.post(&format!("/channels/{ch}/greet"), &a, json!({"sticker_ids": []})).await;
     assert_eq!(st, 400);
+
+    // The web client's "Wave to …" button in a DM sends the built-in wave sticker, then draws it from its pack.
+    let (st, dm) = s.post("/users/@me/channels", &a, json!({"recipient_id": b_id})).await;
+    assert_eq!(st, 200, "{dm}");
+    let dm = dm["id"].as_str().unwrap();
+    let (st, m) = s.post(&format!("/channels/{dm}/greet"), &a, json!({"sticker_ids": ["749054660769218631"]})).await;
+    assert_eq!(st, 200, "{m}");
+    assert_eq!(m["sticker_items"], json!([{"id": "749054660769218631", "name": "Wave", "format_type": 3}]));
+    let (st, pack) = s.get("/sticker-packs/847199849233514549", &b).await;
+    assert_eq!(st, 200, "{pack}");
+    assert_eq!((pack["stickers"][0]["id"].clone(), pack["stickers"][0]["pack_id"].clone()), (json!("749054660769218631"), json!("847199849233514549")));
+    let (st, one) = s.get("/stickers/749054660769218631", &b).await;
+    assert_eq!((st.as_u16(), one["type"].clone()), (200, json!(1)));
 
     // Summaries are always empty here.
     let (st, v) = s.get(&format!("/channels/{ch}/summaries"), &b).await;

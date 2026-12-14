@@ -79,6 +79,12 @@ fn ids(v: &[i64]) -> Vec<String> {
     v.iter().map(|i| i.to_string()).collect()
 }
 
+/// Who is being rung, keyed by user id. Newer clients read this in place of `ringing`
+/// (only its keys) and reset the gateway connection when it is missing.
+fn ongoing_rings(v: &[i64]) -> Value {
+    Value::Object(v.iter().map(|i| (i.to_string(), json!({}))).collect())
+}
+
 /// The CALL_CREATE payload for a channel's active call, if any.
 pub async fn call_json(state: &State, channel_id: i64) -> ApiResult<Option<Value>> {
     let Some(c) = call_row(state, channel_id).await? else { return Ok(None) };
@@ -88,6 +94,7 @@ pub async fn call_json(state: &State, channel_id: i64) -> ApiResult<Option<Value
         "message_id": c.message_id.to_string(),
         "region": c.region,
         "ringing": ids(&c.ringing),
+        "ongoing_rings": ongoing_rings(&c.ringing),
         "voice_states": states,
         "embedded_activities": [],
     })))
@@ -120,7 +127,7 @@ async fn update_call(state: &State, recipients: &[i64], c: &CallRow) {
     state.dispatch(
         Target::Users(recipients.to_vec()),
         "CALL_UPDATE",
-        json!({"channel_id": c.channel_id.to_string(), "message_id": c.message_id.to_string(), "region": c.region, "ringing": ids(&c.ringing)}),
+        json!({"channel_id": c.channel_id.to_string(), "message_id": c.message_id.to_string(), "region": c.region, "ringing": ids(&c.ringing), "ongoing_rings": ongoing_rings(&c.ringing)}),
     );
 }
 

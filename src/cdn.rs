@@ -143,6 +143,9 @@ async fn external(AxState(state): AxState<State>, Path((sig, enc, _name)): Path<
 
 async fn sticker_file(AxState(state): AxState<State>, Path(file): Path<String>) -> Response {
     let Ok(id) = file.split('.').next().unwrap_or("").parse::<u64>() else { return not_found() };
+    if id == crate::api::stickers::WAVE_STICKER_ID as u64 {
+        return ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "public, max-age=86400"), (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], crate::api::stickers::WAVE_LOTTIE).into_response();
+    }
     match state.storage.get(&format!("stickers/{id}")).await {
         Ok(Some(d)) => serve(d),
         _ => not_found(),

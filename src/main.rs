@@ -73,6 +73,15 @@ async fn main() -> anyhow::Result<()> {
     if state.cfg.sms.provider == "log" {
         tracing::warn!("sms.provider is \"log\": verification codes are written to this log instead of being texted");
     }
+    // Voice states belong to gateway sessions, and a lone node starts with none, so
+    // anything left from before a restart is someone who is no longer connected (the
+    // web client would show them "in voice" forever). A shared bus means other nodes
+    // may still hold live sessions, so their states are left alone.
+    if !state.bus.shared() {
+        if let Err(e) = dcb::api::voice::clear_after_restart(&state).await {
+            tracing::warn!("clearing voice states left from before the restart failed: {e:?}");
+        }
+    }
     let mut tasks = tokio::task::JoinSet::new();
 
     // Housekeeping: drop idle rate limit buckets and abandoned uploads.

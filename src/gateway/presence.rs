@@ -213,6 +213,9 @@ impl Presences {
             "activities": activities,
             "client_status": client_status,
             "broadcast": null,
+            // The web client keeps the newest of a user's presences by this and stops
+            // with "reading 'status'" at READY_SUPPLEMENTAL when it is missing.
+            "processed_at_timestamp": chrono::Utc::now().timestamp_millis(),
         });
         if let Some(g) = guild_id {
             v["guild_id"] = json!(g.to_string());

@@ -48,6 +48,42 @@ impl StickerRow {
 
 const COLUMNS: &str = "id, guild_id, name, description, tags, format_type, user_id, available";
 
+/// The one built-in sticker pack. The web client's "Wave to …" button in a new DM sends this
+/// sticker by an id it has built in, and fetches the pack by Discord's id to draw it, so both
+/// keep Discord's ids. Anyone can send it, as on Discord.
+pub const STANDARD_PACK_ID: i64 = 847199849233514549;
+pub const WAVE_STICKER_ID: i64 = 749054660769218631;
+/// A small Lottie animation of a waving hand, served by the CDN as `/stickers/{WAVE_STICKER_ID}.json`.
+pub const WAVE_LOTTIE: &[u8] = include_bytes!("../../assets/wave-sticker.json");
+
+pub fn standard_sticker(id: i64) -> Option<Value> {
+    (id == WAVE_STICKER_ID).then(|| {
+        json!({
+            "id": WAVE_STICKER_ID.to_string(),
+            "pack_id": STANDARD_PACK_ID.to_string(),
+            "name": "Wave",
+            "description": "Say hi!",
+            "tags": "wave, hello, hi, hey",
+            "type": 1,
+            "format_type": 3,
+            "sort_value": 0,
+            "available": true,
+        })
+    })
+}
+
+pub fn standard_pack() -> Value {
+    json!({
+        "id": STANDARD_PACK_ID.to_string(),
+        "name": "Greetings",
+        "description": "Built-in stickers for saying hi.",
+        "sku_id": STANDARD_PACK_ID.to_string(),
+        "cover_sticker_id": WAVE_STICKER_ID.to_string(),
+        "banner_asset_id": null,
+        "stickers": [standard_sticker(WAVE_STICKER_ID)],
+    })
+}
+
 pub async fn guild_stickers(db: &sqlx::PgPool, guild_id: i64) -> sqlx::Result<Vec<StickerRow>> {
     sqlx::query_as(&format!("SELECT {COLUMNS} FROM stickers WHERE guild_id = $1 ORDER BY id")).bind(guild_id).fetch_all(db).await
 }
@@ -65,6 +101,7 @@ pub fn routes() -> Router<State> {
         .route("/guilds/{guild_id}/stickers", get(list).post(create))
         .route("/guilds/{guild_id}/stickers/{sticker_id}", get(get_one).patch(patch).delete(remove))
         .route("/stickers/{sticker_id}", get(get_any))
+        .route("/sticker-packs/{pack_id}", get(get_pack))
 }
 
 fn unknown() -> ApiError {
@@ -100,8 +137,19 @@ async fn get_one(AxState(state): AxState<State>, Auth(me): Auth, Path((guild_id,
 }
 
 async fn get_any(AxState(state): AxState<State>, Auth(_me): Auth, Path(sid): Path<String>) -> ApiResult<Json<Value>> {
-    let s = sticker(&state.db, parse_id("sticker_id", &sid)?).await?.ok_or_else(unknown)?;
+    let id = parse_id("sticker_id", &sid)?;
+    if let Some(s) = standard_sticker(id) {
+        return Ok(Json(s));
+    }
+    let s = sticker(&state.db, id).await?.ok_or_else(unknown)?;
     Ok(Json(s.json()))
+}
+
+async fn get_pack(Auth(_me): Auth, Path(pack_id): Path<String>) -> ApiResult<Json<Value>> {
+    if pack_id.parse::<i64>().ok() != Some(STANDARD_PACK_ID) {
+        return Err(ApiError::coded(StatusCode::NOT_FOUND, 10061, "Unknown Sticker Pack"));
+    }
+    Ok(Json(standard_pack()))
 }
 
 async fn create(AxState(state): AxState<State>, Auth(me): Auth, AuditReason(reason): AuditReason, Path(guild_id): Path<String>, mut mp: Multipart) -> ApiResult<Json<Value>> {
@@ -224,7 +272,12 @@ pub async fn message_items(state: &State, user_id: i64, channel_guild: Option<i6
     }
     let mut out = vec![];
     for raw in ids {
-        let s = sticker(&state.db, parse_id("sticker_ids", raw)?).await?.ok_or_else(|| ApiError::coded(StatusCode::BAD_REQUEST, 50081, "Invalid sticker sent"))?;
+        let id = parse_id("sticker_ids", raw)?;
+        if id == WAVE_STICKER_ID {
+            out.push(json!({"id": raw, "name": "Wave", "format_type": 3}));
+            continue;
+        }
+        let s = sticker(&state.db, id).await?.ok_or_else(|| ApiError::coded(StatusCode::BAD_REQUEST, 50081, "Invalid sticker sent"))?;
         if channel_guild != Some(s.guild_id) {
             let member = crate::db::member(&state.db, s.guild_id, user_id).await?.is_some();
             if !can_external || !member {

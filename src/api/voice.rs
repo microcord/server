@@ -256,6 +256,19 @@ pub async fn gateway_update(state: &State, user_id: i64, session_id: &str, d: &V
     Ok(())
 }
 
+/// Drops every voice state and ongoing call: run at start-up on a single node, when no
+/// session from before can still be connected.
+pub async fn clear_after_restart(state: &State) -> ApiResult<()> {
+    let mut tx = state.db.begin().await?;
+    for table in ["voice_states", "private_voice_states", "lobby_voice_states"] {
+        sqlx::query(&format!("DELETE FROM {table}")).execute(&mut *tx).await?;
+    }
+    sqlx::query("UPDATE call_messages SET ended_at = now() WHERE ended_at IS NULL AND message_id IN (SELECT message_id FROM calls)").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM calls").execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Takes the user out of every guild voice channel this session joined.
 async fn leave_guilds(state: &State, user_id: i64, session_id: &str) -> ApiResult<()> {
     let rows: Vec<VoiceRow> = sqlx::query_as(&format!("{SELECT} WHERE v.user_id = $1 AND v.session_id = $2")).bind(user_id).bind(session_id).fetch_all(&state.db).await?;
