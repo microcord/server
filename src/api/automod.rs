@@ -676,6 +676,7 @@ async fn alert(state: &State, c: &Source<'_>, channel_id: i64, rule: &str, keywo
             message_reference: None,
             webhook_id: None,
             author_override: None,
+            extra: None,
         })
         .await?;
     if let (Some(src_ch), Some(src_msg)) = (c.channel_id, c.message_id) {
@@ -880,6 +881,7 @@ async fn notify_incident(state: &State, g: &crate::models::GuildRow, author: i64
             message_reference: None,
             webhook_id: None,
             author_override: None,
+            extra: None,
         })
         .await?;
     let mut v = crate::views::messages_json(state, &[row]).await?.remove(0);

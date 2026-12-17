@@ -350,6 +350,13 @@ client, and `scripts/compat/webrtc_voice.py` has an aiortc peer and a discord.py
 both ways (start dcb with `DCB__VOICE__DAVE=false` and `voice.udp_public_ip` set to a
 non-loopback address, since aiortc skips loopback candidates).
 
+## End-to-end encrypted group DMs
+
+Turn on `[e2ee] enabled = true` to let modified clients make post-quantum end-to-end
+encrypted group DMs (MLS, RFC 9420, with the X-Wing ciphersuite). They are normal
+group DMs, so the official app lists them and shows `[Encrypted message]`. The
+protocol for client authors is in [docs/e2ee.md](docs/e2ee.md).
+
 ## Tests
 
 ```sh

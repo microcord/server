@@ -537,6 +537,7 @@ async fn execute(
             message_reference: None,
             webhook_id: Some(h.id),
             author_override: Some(h.author(b.username.as_deref(), avatar)),
+            extra: None,
         })
         .await?;
     if !row.mentions.is_empty() {

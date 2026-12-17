@@ -252,7 +252,21 @@ pub async fn build_attachments(
     user_id: i64,
     channel_id: i64,
     refs: Option<Vec<AttachmentRef>>,
+    inline: Vec<InlineFile>,
+) -> ApiResult<Vec<Value>> {
+    build_attachments_as(state, user_id, channel_id, refs, inline, false).await
+}
+
+/// Like `build_attachments`; with `opaque`, every file is end-to-end encrypted, so
+/// it is stored as `encrypted.bin` and nothing is read from it or kept about it
+/// but its size.
+pub async fn build_attachments_as(
+    state: &State,
+    user_id: i64,
+    channel_id: i64,
+    refs: Option<Vec<AttachmentRef>>,
     mut inline: Vec<InlineFile>,
+    opaque: bool,
 ) -> ApiResult<Vec<Value>> {
     let mut refs = refs.unwrap_or_default();
     // Inline files that the payload doesn't mention still become attachments.
@@ -289,7 +303,7 @@ pub async fn build_attachments(
             return Err(ApiError::field(&format!("attachments.{i}"), "ATTACHMENT_NOT_FOUND", "Unknown attachment"));
         };
         let aid = state.next_id();
-        let filename = clean_filename(&original);
+        let filename = if opaque { crate::e2ee::ATTACHMENT_NAME.to_string() } else { clean_filename(&original) };
         state
             .storage
             .put(&format!("attachments/{channel_id}/{aid}/{filename}"), &data)
@@ -302,8 +316,12 @@ pub async fn build_attachments(
             "size": data.len(),
             "url": url,
             "proxy_url": url,
-            "content_type": sniff(&data).split(';').next().unwrap_or("application/octet-stream"),
+            "content_type": if opaque { "application/octet-stream" } else { sniff(&data).split(';').next().unwrap_or("application/octet-stream") },
         });
+        if opaque {
+            out.push(a);
+            continue;
+        }
         if let Some((w, h)) = image_size(&data) {
             a["width"] = json!(w);
             a["height"] = json!(h);

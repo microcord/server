@@ -123,6 +123,30 @@ enabled = true
 users = []                             # usernames or user ids that are always admins, e.g. ["manti"]
 session_hours = 12                     # how long a panel login lasts
 
+[e2ee]
+# Post-quantum end-to-end encrypted group DMs (MLS with X-Wing: ML-KEM-768 + X25519).
+# Encrypted chats are normal group DMs, so the official app still lists them and
+# shows placeholder_text for each message. Modified clients use the routes under
+# /api/v9/microcord/e2ee/ and decrypt. The server never sees a message. Spec for
+# client authors: docs/e2ee.md.
+enabled = false
+ciphersuites = ["MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519"]
+require_post_quantum = true            # refuse suites without a post-quantum key exchange
+max_devices_per_user = 10
+key_packages_per_device = 200
+key_packages_low = 10                  # warn a device's sessions below this many
+key_package_max_bytes = 8192
+handshake_max_bytes = 1048576          # commits, welcomes and group info
+ciphertext_max_bytes = 131072          # one encrypted message
+placeholder_text = "[Encrypted message]"
+refuse_plaintext = true                # refuse plain messages in encrypted chats
+require_devices_to_add = true          # refuse adding people who have no encryption devices
+plaintext_mentions = true              # let clients send plain mention ids so pings work
+handshake_retention_days = 0           # 0 keeps commits as long as the chat
+external_sender_seed = ""              # empty: derived from security.token_secret
+claims_per_minute = 60
+commits_per_10s = 20
+
 [limits]
 message_length = 2000
 guilds_per_user = 100

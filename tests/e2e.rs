@@ -3980,6 +3980,9 @@ async fn automod_spam_presets_raids_and_quarantine() {
 #[path = "support/dave.rs"]
 mod dave;
 
+#[path = "support/e2ee.rs"]
+mod e2ee;
+
 #[tokio::test]
 async fn gateway_requests_remote_commands_and_reaction_batches() {
     use reqwest::Method as M;

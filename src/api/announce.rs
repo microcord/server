@@ -116,6 +116,7 @@ async fn post_system(state: &State, guild_id: i64, channel_id: i64, author: i64,
             message_reference: None,
             webhook_id: None,
             author_override: None,
+            extra: None,
         })
         .await?;
     let mut v = crate::views::messages_json(state, std::slice::from_ref(&row)).await?.remove(0);
@@ -179,6 +180,7 @@ async fn crosspost(AxState(state): AxState<State>, Auth(me): Auth, Path((channel
                     "id": h.id.to_string(), "username": h.name, "discriminator": "0000", "global_name": null,
                     "avatar": h.avatar, "bot": true, "public_flags": 0, "flags": 0
                 })),
+                extra: None,
             })
             .await?;
         let mut cv = crate::views::messages_json(&state, std::slice::from_ref(&copy)).await?.remove(0);

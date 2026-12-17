@@ -1198,6 +1198,7 @@ async fn post_message(state: &State, ix: &InteractionRow, d: &Value, files: Vec<
             message_reference,
             webhook_id: Some(app.id),
             author_override: None,
+            extra: None,
         })
         .await?;
     sqlx::query("UPDATE messages SET components = $2, extra = $3 WHERE id = $1").bind(row.id).bind(sqlx::types::Json(&components)).bind(sqlx::types::Json(&extra)).execute(&state.db).await?;

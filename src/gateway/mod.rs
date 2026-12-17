@@ -211,6 +211,8 @@ pub struct Session {
     auth_hash: StdMutex<String>,
     /// Guilds whose member lists will be sent again shortly (changes are batched).
     lists_pending: StdMutex<HashSet<i64>>,
+    /// The client asked for MICROCORD_E2EE_* events (Identify `microcord.e2ee`).
+    pub e2ee: AtomicBool,
 }
 
 /// Bus event (never sent to clients) that ends gateway sessions whose auth session was logged out.
@@ -239,6 +241,7 @@ impl Session {
             reactions: StdMutex::new(HashMap::new()),
             auth_hash: StdMutex::new(String::new()),
             lists_pending: StdMutex::new(HashSet::new()),
+            e2ee: AtomicBool::new(false),
             info: StdMutex::new(SessionInfo { client_info: json!({"client": "web", "os": "unknown", "version": 0}), status: "online".into(), activities: json!([]) }),
         }
     }
@@ -735,6 +738,9 @@ impl Conn {
 
         let session_id = format!("{:032x}", rand::random::<u128>());
         let sess = Arc::new(Session::new(session_id.clone(), user.id, caps));
+        let wants_e2ee = self.state.cfg.e2ee.enabled
+            && d.get("microcord").and_then(|m| m.get("e2ee")).and_then(|v| v.as_u64()).unwrap_or(0) >= 1;
+        sess.e2ee.store(wants_e2ee, Ordering::Relaxed);
         // Subscribe before building READY so nothing that happens meanwhile is lost.
         let bus_rx = self.state.bus.subscribe();
         sess.attach(self.conn_id, self.tx.clone()).await;
@@ -759,6 +765,9 @@ impl Conn {
         let cap = self.state.cfg.gateway.resume_buffer;
         let mut ready_payload = built.ready;
         ready_payload["auth_session_id_hash"] = json!(auth_hash);
+        if wants_e2ee {
+            ready_payload["microcord_e2ee"] = crate::e2ee::ready_block(&self.state, user.id).await;
+        }
         sess.push("READY", ready_payload, cap).await;
         if let Some(s) = built.supplemental {
             sess.push("READY_SUPPLEMENTAL", s, cap).await;
@@ -857,6 +866,7 @@ impl Conn {
             return Ok(());
         };
         let sess = Arc::new(Session::new(sid.to_string(), user_id, Caps(st["caps"].as_u64().unwrap_or(0))));
+        sess.e2ee.store(st["e2ee"].as_bool().unwrap_or(false), Ordering::Relaxed);
         {
             let mut r = sess.routing.lock().unwrap();
             let ids = |k: &str| -> HashSet<i64> { st[k].as_array().into_iter().flatten().filter_map(id_of).collect() };
@@ -921,7 +931,7 @@ pub(crate) async fn hand_off(state: &State, sess: &Arc<Session>, client_seq: u64
     let presence = state.gateway.presences.local(sess.user_id).map(|(s, a)| json!({"status": s, "activities": a}));
     let client_info = sess.info.lock().unwrap().client_info.clone();
     sess.close();
-    Some(json!({"seq": seq, "caps": sess.caps.0, "events": events, "guilds": guilds, "friends": friends, "lists": lists, "presence": presence, "client_info": client_info}))
+    Some(json!({"seq": seq, "caps": sess.caps.0, "e2ee": sess.e2ee.load(Ordering::Relaxed), "events": events, "guilds": guilds, "friends": friends, "lists": lists, "presence": presence, "client_info": client_info}))
 }
 
 fn id_of(v: &Value) -> Option<i64> {
@@ -1095,6 +1105,10 @@ async fn route(state: &State, sess: &Arc<Session>, ev: Event) {
             drop(i);
             sess.close();
         }
+        return;
+    }
+    // Only clients that opted in at Identify see the encryption events.
+    if name.starts_with("MICROCORD_E2EE_") && !sess.e2ee.load(Ordering::Relaxed) {
         return;
     }
     let mut deliver = match &ev.target {

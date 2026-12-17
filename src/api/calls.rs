@@ -222,6 +222,7 @@ async fn start_call(state: &State, recipients: &[i64], channel_id: i64, user_id:
             message_reference: None,
             webhook_id: None,
             author_override: None,
+            extra: None,
         })
         .await?;
     sqlx::query("INSERT INTO call_messages (message_id, channel_id, participants) VALUES ($1, $2, $3)").bind(id).bind(channel_id).bind(vec![user_id]).execute(&state.db).await?;

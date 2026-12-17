@@ -407,9 +407,11 @@ pub struct ChannelRow {
     pub default_reaction_emoji: Option<sqlx::types::Json<Value>>,
     pub default_sort_order: Option<i16>,
     pub default_forum_layout: i16,
+    /// Set on an end-to-end encrypted group DM: its MLS ciphersuite.
+    pub e2ee_ciphersuite: Option<i32>,
 }
 
-pub const CHANNEL_COLUMNS: &str = "id, type, guild_id, position, name, topic, nsfw, last_message_id, last_pin_timestamp, bitrate, user_limit, rate_limit_per_user, parent_id, owner_id, icon, flags, permission_overwrites, archived, archive_timestamp, auto_archive_duration, locked, invitable, message_count, total_message_sent, member_count, applied_tags, available_tags, default_auto_archive_duration, default_thread_rate_limit_per_user, default_reaction_emoji, default_sort_order, default_forum_layout";
+pub const CHANNEL_COLUMNS: &str = "id, type, guild_id, position, name, topic, nsfw, last_message_id, last_pin_timestamp, bitrate, user_limit, rate_limit_per_user, parent_id, owner_id, icon, flags, permission_overwrites, archived, archive_timestamp, auto_archive_duration, locked, invitable, message_count, total_message_sent, member_count, applied_tags, available_tags, default_auto_archive_duration, default_thread_rate_limit_per_user, default_reaction_emoji, default_sort_order, default_forum_layout, e2ee_ciphersuite";
 
 impl ChannelRow {
     pub fn overwrites(&self) -> &[Overwrite] {
@@ -494,6 +496,9 @@ impl ChannelRow {
             o.insert("name".into(), json!(self.name));
             o.insert("icon".into(), json!(self.icon));
             o.insert("owner_id".into(), opt_id_str(self.owner_id));
+            if let Some(cs) = self.e2ee_ciphersuite {
+                o.insert("microcord_e2ee".into(), crate::e2ee::channel_json(self.id, cs));
+            }
         }
         v
     }

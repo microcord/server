@@ -198,6 +198,7 @@ pub async fn post_join_message(state: &State, gid: i64, user_id: i64) -> ApiResu
                     sticker_items: serde_json::json!([]),
                     webhook_id: None,
                     author_override: None,
+                    extra: None,
                     message_reference: None,
                 })
                 .await;

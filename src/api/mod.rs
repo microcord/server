@@ -73,6 +73,7 @@ pub mod app_identities;
 pub mod invite_targets;
 pub mod entitlements;
 pub mod client_compat;
+pub mod e2ee;
 
 use std::time::Duration;
 
@@ -286,6 +287,7 @@ fn routes() -> Router<State> {
         .merge(discovery::routes())
         .merge(lobbies::routes())
         .merge(app_widgets::routes())
+        .merge(e2ee::routes())
 }
 
 pub fn router(state: State) -> Router {

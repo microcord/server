@@ -270,6 +270,7 @@ async fn from_message(
             message_reference: Some(json!({"type": 0, "channel_id": a.ch.id.to_string(), "message_id": mid.to_string(), "guild_id": gid.to_string()})),
             webhook_id: None,
             author_override: None,
+            extra: None,
         })
         .await?;
     sqlx::query("UPDATE messages SET flags = flags | $2 WHERE id = $1").bind(mid).bind(HAS_THREAD).execute(&state.db).await?;
@@ -331,6 +332,7 @@ async fn create(
                 message_reference: Some(json!({"type": 0, "channel_id": t.id.to_string(), "guild_id": gid.to_string()})),
                 webhook_id: None,
                 author_override: None,
+                extra: None,
             })
             .await?;
         let mut mv = crate::views::messages_json(&state, std::slice::from_ref(&row)).await?.remove(0);
@@ -404,6 +406,7 @@ async fn forum_post(
             message_reference: None,
             webhook_id: None,
             author_override: None,
+            extra: None,
         })
         .await?;
     sqlx::query("UPDATE channels SET last_message_id = $2 WHERE id = $1").bind(a.ch.id).bind(t.id).execute(&state.db).await?;

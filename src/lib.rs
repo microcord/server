@@ -11,6 +11,7 @@ pub mod cdn;
 pub mod client_ip;
 pub mod config;
 pub mod db;
+pub mod e2ee;
 pub mod error;
 pub mod gateway;
 pub mod health;

@@ -45,6 +45,7 @@ pub struct Config {
     pub automod: AutomodConfig,
     pub sms: SmsConfig,
     pub admin: AdminConfig,
+    pub e2ee: E2eeConfig,
 }
 
 impl Default for Config {
@@ -73,6 +74,7 @@ impl Default for Config {
             automod: AutomodConfig::default(),
             sms: SmsConfig::default(),
             admin: AdminConfig::default(),
+            e2ee: E2eeConfig::default(),
         }
     }
 }
@@ -368,6 +370,72 @@ pub struct AdminConfig {
 impl Default for AdminConfig {
     fn default() -> Self {
         Self { enabled: true, users: vec![], session_hours: 12 }
+    }
+}
+
+/// Post-quantum end-to-end encrypted group DMs (MLS). See docs/e2ee.md.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct E2eeConfig {
+    /// Serve /microcord/e2ee/ and accept encrypted group DMs.
+    pub enabled: bool,
+    /// MLS ciphersuites a new encrypted channel may use, by name or number.
+    /// The first is what clients are told to prefer.
+    pub ciphersuites: Vec<String>,
+    /// Refuse any ciphersuite without a post-quantum key exchange.
+    pub require_post_quantum: bool,
+    pub max_devices_per_user: i64,
+    /// Unclaimed key packages kept per device; uploads past this are refused.
+    pub key_packages_per_device: i64,
+    /// When a device has fewer unclaimed key packages than this, its sessions get
+    /// MICROCORD_E2EE_KEY_PACKAGES_LOW.
+    pub key_packages_low: i64,
+    pub key_package_max_bytes: usize,
+    /// Largest MLS message (commit, welcome, group info) accepted.
+    pub handshake_max_bytes: usize,
+    /// Largest encrypted message body accepted.
+    pub ciphertext_max_bytes: usize,
+    /// What an encrypted message's `content` reads as, for clients that can't decrypt.
+    pub placeholder_text: String,
+    /// Refuse plain messages in an encrypted channel.
+    pub refuse_plaintext: bool,
+    /// Refuse adding someone to an encrypted channel who has no encryption devices.
+    pub require_devices_to_add: bool,
+    /// Let clients send plain mention ids with an encrypted message so pings work.
+    pub plaintext_mentions: bool,
+    /// Days to keep commits and proposals; 0 keeps them as long as the channel.
+    pub handshake_retention_days: u32,
+    /// Hex-encoded 32-byte Ed25519 seed for the server's MLS external sender. Empty
+    /// derives one from security.token_secret, so every node agrees. Changing either
+    /// stops the server from removing people from existing groups.
+    pub external_sender_seed: String,
+    /// Key package claims per user per minute.
+    pub claims_per_minute: u32,
+    /// Commits per channel per 10 seconds.
+    pub commits_per_10s: u32,
+}
+
+impl Default for E2eeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ciphersuites: vec!["MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519".into()],
+            require_post_quantum: true,
+            max_devices_per_user: 10,
+            key_packages_per_device: 200,
+            key_packages_low: 10,
+            key_package_max_bytes: 8192,
+            handshake_max_bytes: 1 << 20,
+            ciphertext_max_bytes: 131_072,
+            placeholder_text: "[Encrypted message]".into(),
+            refuse_plaintext: true,
+            require_devices_to_add: true,
+            plaintext_mentions: true,
+            handshake_retention_days: 0,
+            external_sender_seed: String::new(),
+            claims_per_minute: 60,
+            commits_per_10s: 20,
+        }
     }
 }
 

@@ -307,6 +307,7 @@ async fn group_notice(state: &State, channel_id: i64, to: &[i64], author: i64, k
             message_reference: None,
             webhook_id: None,
             author_override: None,
+            extra: None,
         })
         .await?;
     sqlx::query("UPDATE channels SET last_message_id = $2 WHERE id = $1").bind(channel_id).bind(id).execute(&state.db).await?;
@@ -320,6 +321,11 @@ async fn group_notice(state: &State, channel_id: i64, to: &[i64], author: i64, k
 pub(super) async fn leave_group(state: &State, a: &Access, user_id: i64, actor: i64, silent: bool) -> ApiResult<()> {
     super::calls::recipient_removed(state, a.ch.id, user_id).await?;
     sqlx::query("DELETE FROM channel_recipients WHERE channel_id = $1 AND user_id = $2").bind(a.ch.id).bind(user_id).execute(&state.db).await?;
+    if a.ch.e2ee_ciphersuite.is_some() {
+        // The server asks the remaining members to drop that user's devices
+        // from the MLS group; the next commit must include the removal.
+        crate::e2ee::on_recipient_removed(state, a.ch.id, user_id).await?;
+    }
     let remaining: Vec<i64> = a.recipients.iter().copied().filter(|r| *r != user_id).collect();
     let users = crate::db::users(&state.db, &a.recipients).await?;
     state.dispatch_user(user_id, "CHANNEL_DELETE", super::users::private_channel_json(&a.ch, &a.recipients, &users, user_id));
@@ -364,6 +370,9 @@ async fn add_recipient(
     }
     if a.recipients.len() >= 10 {
         return Err(ApiError::coded(StatusCode::BAD_REQUEST, 30011, "Maximum number of group DM recipients reached (10)"));
+    }
+    if a.ch.e2ee_ciphersuite.is_some() && state.cfg.e2ee.require_devices_to_add {
+        crate::e2ee::require_devices(&state, "user_id", &[uid]).await?;
     }
     sqlx::query("INSERT INTO channel_recipients (channel_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING").bind(a.ch.id).bind(uid).execute(&state.db).await?;
     let mut all = a.recipients.clone();

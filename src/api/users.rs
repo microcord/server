@@ -369,6 +369,9 @@ struct CreateDm {
     recipient_id: Option<i64>,
     #[serde(default)]
     recipients: Option<Vec<String>>,
+    /// Asks for an end-to-end encrypted group DM (see docs/e2ee.md).
+    #[serde(default)]
+    microcord_e2ee: Option<Value>,
 }
 
 async fn create_dm(AxState(state): AxState<State>, Auth(me): Auth, Json(body): Json<CreateDm>) -> ApiResult<Json<Value>> {
@@ -379,7 +382,11 @@ async fn create_dm(AxState(state): AxState<State>, Auth(me): Auth, Json(body): J
     };
     // Listing yourself among the recipients makes a group even with one other person.
     let force_group = body.recipients.is_some() && targets.contains(&me.id);
-    Ok(Json(create_private(&state, &me, targets, force_group).await?))
+    let suite = match &body.microcord_e2ee {
+        Some(v) if !v.is_null() => Some(crate::e2ee::requested_suite(&state, v)?),
+        _ => None,
+    };
+    Ok(Json(create_private_as(&state, &me, targets, force_group, suite).await?))
 }
 
 #[derive(Deserialize)]
@@ -393,7 +400,14 @@ async fn group_dm_shell(AxState(state): AxState<State>, Auth(me): Auth, Json(b):
     Ok(Json(create_private(&state, &me, vec![b.recipient_id], true).await?))
 }
 
-pub async fn create_private(state: &State, me: &UserRow, mut targets: Vec<i64>, force_group: bool) -> ApiResult<Value> {
+pub async fn create_private(state: &State, me: &UserRow, targets: Vec<i64>, force_group: bool) -> ApiResult<Value> {
+    create_private_as(state, me, targets, force_group, None).await
+}
+
+/// `suite` set: an end-to-end encrypted group DM. These are always new group
+/// DMs (even with one other person), never reused, and every member needs at
+/// least one encryption device.
+pub async fn create_private_as(state: &State, me: &UserRow, mut targets: Vec<i64>, force_group: bool, suite: Option<i32>) -> ApiResult<Value> {
     targets.retain(|t| *t != me.id);
     targets.sort_unstable();
     targets.dedup();
@@ -405,7 +419,12 @@ pub async fn create_private(state: &State, me: &UserRow, mut targets: Vec<i64>, 
         return Err(ApiError::unknown_user());
     }
 
-    let is_group = force_group || targets.len() != 1;
+    if suite.is_some() {
+        let mut everyone = targets.clone();
+        everyone.push(me.id);
+        crate::e2ee::require_devices(state, "recipients", &everyone).await?;
+    }
+    let is_group = force_group || targets.len() != 1 || suite.is_some();
     if !is_group {
         // Reuse an existing DM between the two users.
         let existing: Option<i64> = sqlx::query_scalar(
@@ -429,11 +448,12 @@ pub async fn create_private(state: &State, me: &UserRow, mut targets: Vec<i64>, 
     let kind = if is_group { channel_type::GROUP_DM } else { channel_type::DM };
     let mut tx = state.db.begin().await?;
     let ch = sqlx::query_as::<_, ChannelRow>(&format!(
-        "INSERT INTO channels (id, type, owner_id) VALUES ($1, $2, $3) RETURNING {CHANNEL_COLUMNS}"
+        "INSERT INTO channels (id, type, owner_id, e2ee_ciphersuite) VALUES ($1, $2, $3, $4) RETURNING {CHANNEL_COLUMNS}"
     ))
     .bind(id)
     .bind(kind)
     .bind(if is_group { Some(me.id) } else { None })
+    .bind(suite)
     .fetch_one(&mut *tx)
     .await?;
     let mut all = targets.clone();

@@ -127,6 +127,9 @@ struct CreateMessage {
     sticker_ids: Option<Vec<String>>,
     #[serde(default)]
     attachments: Option<Vec<super::uploads::AttachmentRef>>,
+    /// An end-to-end encrypted message (see docs/e2ee.md).
+    #[serde(default)]
+    microcord_e2ee: Option<Value>,
     poll: Option<Value>,
     /// Buttons and menus; only bots may send them.
     #[serde(default)]
@@ -241,7 +244,25 @@ async fn create_message(
         }
     }
 
-    let content = b.content.clone().unwrap_or_default();
+    let encrypted = crate::e2ee::prepare_message(
+        &state,
+        &a.ch,
+        &a.recipients,
+        b.microcord_e2ee.as_ref(),
+        crate::e2ee::PlainParts {
+            content: b.content.as_deref().is_some_and(|c| !c.is_empty()),
+            embeds: b.embeds.as_ref().is_some_and(|e| !e.is_empty()) || b.embed.as_ref().is_some_and(|e| !e.is_null()),
+            stickers: b.sticker_ids.as_ref().is_some_and(|s| !s.is_empty()),
+            poll: b.poll.as_ref().is_some_and(|p| !p.is_null()),
+            components: b.components.as_ref().is_some_and(|c| !c.is_empty()),
+            tts: b.tts.unwrap_or(false),
+        },
+    )
+    .await?;
+    let content = match &encrypted {
+        Some(_) => state.cfg.e2ee.placeholder_text.clone(),
+        None => b.content.clone().unwrap_or_default(),
+    };
     let mut embeds = b.embeds.clone().unwrap_or_default();
     if let Some(e) = b.embed.clone() {
         embeds.push(e);
@@ -369,6 +390,9 @@ async fn create_message(
     } else {
         users.retain(|u| a.recipients.contains(u));
     }
+    if let Some(p) = &encrypted {
+        users.extend(p.mentions.iter().copied());
+    }
     users.sort_unstable();
     users.dedup();
 
@@ -397,7 +421,7 @@ async fn create_message(
         Some(ids) if !ids.is_empty() => super::stickers::message_items(&state, me.id, a.ch.guild_id, ids, a.has(perm::USE_EXTERNAL_STICKERS)).await?,
         _ => vec![],
     };
-    let attachments = super::uploads::build_attachments(&state, me.id, a.ch.id, b.attachments.clone(), files).await?;
+    let attachments = super::uploads::build_attachments_as(&state, me.id, a.ch.id, b.attachments.clone(), files, encrypted.is_some()).await?;
     let row = state
         .messages
         .insert(NewMessage {
@@ -419,6 +443,7 @@ async fn create_message(
             webhook_id: None,
             author_override: None,
             message_reference,
+            extra: encrypted.as_ref().map(|p| p.extra.clone()),
         })
         .await?;
 
@@ -476,7 +501,7 @@ async fn create_message(
     if channel_type::is_thread(a.ch.kind) {
         super::threads::on_message(&state, &a.ch, me.id).await?;
     }
-    if a.ch.guild_id.is_none() || a.has(perm::EMBED_LINKS) {
+    if (a.ch.guild_id.is_none() || a.has(perm::EMBED_LINKS)) && a.ch.e2ee_ciphersuite.is_none() {
         crate::unfurl::spawn(&state, a.target(), a.ch.guild_id, a.ch.id, row.id, row.content.clone(), row.flags as i64);
     }
     Ok(Json(v))
@@ -491,6 +516,8 @@ struct EditMessage {
     attachments: Option<Vec<super::uploads::AttachmentRef>>,
     #[serde(default, with = "super::users::double_option")]
     components: Option<Option<Vec<Value>>>,
+    #[serde(default)]
+    microcord_e2ee: Option<Value>,
 }
 
 async fn edit_message(
@@ -503,7 +530,8 @@ async fn edit_message(
     let mid = parse_id("message_id", &message_id)?;
     let m = state.messages.get(a.ch.id, mid).await?.ok_or_else(ApiError::unknown_message)?;
     let own = m.author_id == me.id;
-    if (b.content.is_some() || b.embeds.is_some() || b.attachments.is_some() || b.components.is_some()) && !own {
+    let encrypted = crate::e2ee::prepare_edit(&state, &a.ch, &a.recipients, b.microcord_e2ee.as_ref(), b.content.is_some() || b.embeds.is_some()).await?;
+    if (b.content.is_some() || b.embeds.is_some() || b.attachments.is_some() || b.components.is_some() || encrypted.is_some()) && !own {
         return Err(ApiError::coded(StatusCode::FORBIDDEN, 50005, "Cannot edit a message authored by another user"));
     }
     if b.flags.is_some() && !own && !a.has(perm::MANAGE_MESSAGES) {
@@ -542,6 +570,21 @@ async fn edit_message(
         .update_content(a.ch.id, mid, b.content.clone(), mentions, flags)
         .await?
         .ok_or_else(ApiError::unknown_message)?;
+    if let Some(p) = &encrypted {
+        let mut mentions = p.mentions.clone();
+        // Edits never remove the original reply ping.
+        for u in &m.mentions {
+            if !mentions.contains(u) && m.kind == 19 {
+                mentions.push(*u);
+            }
+        }
+        sqlx::query("UPDATE messages SET extra = COALESCE(extra, '{}'::jsonb) || $2, edited_timestamp = now(), mentions = $3 WHERE id = $1")
+            .bind(mid)
+            .bind(sqlx::types::Json(&p.extra))
+            .bind(&mentions)
+            .execute(&state.db)
+            .await?;
+    }
     if let Some(e) = b.embeds {
         if own {
             sqlx::query("UPDATE messages SET embeds = $2 WHERE id = $1").bind(mid).bind(sqlx::types::Json(Value::Array(e))).execute(&state.db).await?;
@@ -571,7 +614,7 @@ async fn edit_message(
         event["guild_id"] = json!(gid.to_string());
     }
     state.dispatch(a.target(), "MESSAGE_UPDATE", event);
-    if (b.content.is_some() || b.flags.is_some()) && (a.ch.guild_id.is_none() || a.has(perm::EMBED_LINKS)) {
+    if (b.content.is_some() || b.flags.is_some()) && (a.ch.guild_id.is_none() || a.has(perm::EMBED_LINKS)) && a.ch.e2ee_ciphersuite.is_none() {
         crate::unfurl::spawn(&state, a.target(), a.ch.guild_id, a.ch.id, row.id, row.content.clone(), row.flags as i64);
     }
     Ok(Json(v))

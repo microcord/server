@@ -318,6 +318,7 @@ async fn finalize(state: &State, message_id: i64) -> ApiResult<()> {
             message_reference: Some(json!({"type": 0, "message_id": message_id.to_string(), "channel_id": channel_id.to_string(), "guild_id": ch.guild_id.map(|g| g.to_string())})),
             webhook_id: None,
             author_override: None,
+            extra: None,
         })
         .await?;
     let mut ev = crate::views::messages_json(state, &[result]).await?.remove(0);
